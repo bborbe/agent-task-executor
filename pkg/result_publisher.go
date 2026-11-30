@@ -905,12 +905,16 @@ func (p *resultPublisher) publishFailure(
 	// read happens later in this same call (logTailBlock), while the entry still
 	// exists; the deferred release is what makes the entry disappear once the
 	// publish returns.
-	if p.logCapture != nil {
-		defer p.logCapture.Release(jobName)
-	}
 	if p.dedupe.checkDedupe(jobName) {
 		glog.V(2).Infof("event=zombie_dedupe job=%s task=%s", jobName, task.TaskIdentifier)
 		return nil
+	}
+	// Released on every return path below — erroring or successful — but only by the
+	// writer that actually claimed the job. A DEDUPED writer must not release: it
+	// returned above, before this defer, because the claiming writer may still be
+	// composing its tail from the very buffer a release would drop.
+	if p.logCapture != nil {
+		defer p.logCapture.Release(jobName)
 	}
 	// Claim the job BEFORE publishing, not after. A failed Job reaches more than one
 	// writer — the Job-condition path and the pod-state path both call PublishFailure
