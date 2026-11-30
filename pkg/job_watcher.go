@@ -60,6 +60,7 @@ func NewJobWatcher(
 	publisher ResultPublisher,
 	claimReleaser ClaimReleaser,
 	currentDateTimeGetter libtime.CurrentDateTimeGetter,
+	opts ...JobWatcherOption,
 ) JobWatcher {
 	w := &jobWatcher{
 		kubeClient:            kubeClient,
@@ -72,10 +73,23 @@ func NewJobWatcher(
 		startedAt:             currentDateTimeGetter.Now(),
 		newNamespaceInformer:  newJobWatcherNamespaceInformer,
 	}
+	for _, opt := range opts {
+		opt(w)
+	}
 	w.watched = map[libk8s.Namespace]bool{namespace: true}
 	w.synced = map[libk8s.Namespace]bool{namespace: true}
 	w.informers = map[libk8s.Namespace]jobWatcherNamespaceInformer{}
 	return w
+}
+
+// JobWatcherOption configures a JobWatcher.
+type JobWatcherOption func(*jobWatcher)
+
+// WithJobWatcherLogCapture makes the watcher start a log capture when a
+// spawned Job's pod reaches Running and release it when the Job reaches a
+// terminal state. A nil capture leaves the watcher's behaviour unchanged.
+func WithJobWatcherLogCapture(capture LogCapture) JobWatcherOption {
+	return func(w *jobWatcher) { w.logCapture = capture }
 }
 
 type jobWatcher struct {
@@ -94,6 +108,10 @@ type jobWatcher struct {
 	synced                map[libk8s.Namespace]bool
 	informers             map[libk8s.Namespace]jobWatcherNamespaceInformer
 	newNamespaceInformer  func(kubernetes.Interface, libk8s.Namespace) (jobWatcherNamespaceInformer, error)
+	// logCapture streams a running Job pod's log so the failure publish can
+	// compose a tail after the container has terminated. Nil when no capture is
+	// wired, and the watcher's behaviour is then unchanged.
+	logCapture LogCapture
 }
 
 const (
@@ -302,6 +320,24 @@ func (w *jobWatcher) startNamespaceInformer(
 			}
 			w.HandlePod(ctx, pod)
 		},
+		DeleteFunc: func(obj interface{}) {
+			pod, ok := obj.(*corev1.Pod)
+			if !ok {
+				// A tombstone is exactly the informer-gap delivery this row
+				// targets: the pod is gone before its Job's terminal event was
+				// seen, so skipping it would disable the fallback in the one case
+				// it exists for.
+				tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+				if !ok {
+					return
+				}
+				pod, ok = tombstone.Obj.(*corev1.Pod)
+				if !ok {
+					return
+				}
+			}
+			w.releaseLogCapture(ownerJobName(pod))
+		},
 	}); err != nil {
 		return errors.Wrapf(ctx, err, "add pod event handler for namespace %s", namespace)
 	}
@@ -488,11 +524,24 @@ func (w *jobWatcher) HandleJob(ctx context.Context, job *batchv1.Job) {
 		)
 		w.releaseClaim(ctx, taskID, job.Name)
 		w.handleTerminal(ctx, taskID, job, reason, true)
+		w.releaseLogCapture(job.Name)
 		return
 	}
 	if IsJobSucceeded(job) {
 		w.handleSucceededJob(ctx, namespace, taskID, job)
+		w.releaseLogCapture(job.Name)
 	}
+}
+
+// releaseLogCapture stops the log capture for jobName, if one is running. It is
+// idempotent: the failure path already releases inside PublishFailure, so this
+// call is the success path's release and the cleanup for a failure that never
+// published (a stale re-delivery whose task left the store).
+func (w *jobWatcher) releaseLogCapture(jobName string) {
+	if w.logCapture == nil || jobName == "" {
+		return
+	}
+	w.logCapture.Release(jobName)
 }
 
 // handleSucceededJob records a succeeded Job and clears its task's current_job.
@@ -1020,14 +1069,25 @@ func jobFailedCondition(job *batchv1.Job) (string, bool) {
 // task from the TaskStore — the Job-condition path or the deadline sweeper
 // performs the final delete when terminal state is observed.
 func (w *jobWatcher) HandlePod(ctx context.Context, pod *corev1.Pod) {
-	if !w.namespaceReady(libk8s.Namespace(pod.Namespace)) {
-		return
-	}
 	taskIDStr, ok := pod.Labels["agent.benjamin-borbe.de/task-id"]
 	if !ok || taskIDStr == "" {
 		return
 	}
 	taskID := lib.TaskIdentifier(taskIDStr)
+
+	// Started ahead of the cache-sync barrier below: the initial LIST delivers
+	// pods while the informer is still draining, and a pod already Running in
+	// that window is exactly the one the deadline will terminate first. Starting
+	// a capture reads no cache, and Start is idempotent per job name.
+	if pod.Status.Phase == corev1.PodRunning && w.logCapture != nil {
+		if jobName := ownerJobName(pod); jobName != "" {
+			w.logCapture.Start(ctx, taskID, pod.Namespace, pod.Name, jobName)
+		}
+	}
+
+	if !w.namespaceReady(libk8s.Namespace(pod.Namespace)) {
+		return
+	}
 
 	reason := classifyPodFailure(pod)
 	if reason == "" {

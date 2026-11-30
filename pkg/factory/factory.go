@@ -68,6 +68,7 @@ func CreateJobWatcher(
 	publisher pkg.ResultPublisher,
 	claimReleaser pkg.ClaimReleaser,
 	currentDateTimeGetter libtime.CurrentDateTimeGetter,
+	logCapture pkg.LogCapture,
 ) pkg.JobWatcher {
 	return pkg.NewJobWatcher(
 		kubeClient,
@@ -77,6 +78,7 @@ func CreateJobWatcher(
 		publisher,
 		claimReleaser,
 		currentDateTimeGetter,
+		pkg.WithJobWatcherLogCapture(logCapture),
 	)
 }
 

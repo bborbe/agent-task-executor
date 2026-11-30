@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [026-bug-capture-run-once-log-before-container-termination]
+summary: 'Wired the per-Job log capture into the Job watcher and failure publish: watcher starts on Running pod and releases at terminal/delete, publisher composes the captured tail before the API fallback, with one shared capture built in main.go.'
+execution_id: agent-task-executor-log-capture-exec-071-spec-026-capture-lifecycle-wiring
+dark-factory-version: v0.198.17
 created: "2026-11-30T17:25:00Z"
 queued: "2026-11-30T17:01:35Z"
+started: "2026-11-30T17:14:57Z"
+completed: "2026-11-30T17:22:50Z"
 ---
 
 # Wire the log capture into the pod and Job lifecycle and the failure publish

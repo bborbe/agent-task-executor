@@ -373,12 +373,14 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		)
 	}
 
+	logCapture := pkg.NewLogCapture(kubeClient)
 	resultPublisher := pkg.NewResultPublisher(
 		syncProducer,
 		a.TopicPrefix,
 		currentDateTimeGetter,
 		claimRefClientFactory,
 		pkg.NewPodLogReader(kubeClient),
+		pkg.WithResultPublisherLogCapture(logCapture),
 	)
 	taskStore := pkg.NewTaskStore()
 
@@ -444,6 +446,7 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		resultPublisher,
 		taskEventHandler,
 		currentDateTimeGetter,
+		logCapture,
 	)
 
 	zombieSweeper := factory.CreateZombieSweeper(
