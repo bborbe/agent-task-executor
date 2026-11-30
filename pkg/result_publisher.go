@@ -790,8 +790,18 @@ const storeMissFailureNoteOther = "- **Note:** this record was not in the execut
 //
 // The raw log is redacted HERE, before the section string is composed: an
 // unredacted value must never have a moment where it could be logged, returned
-// or written. A nil reader and nil capture (log capture off) or a nil pod (a
-// failure class that carries none) yields no block. A read failure is logged at
+// or written. A nil reader and nil capture (log capture off) yields no block.
+// A nil pod disables only the API fallback, never the capture: the deadline
+// class deletes the pod about a second BEFORE it stamps the Job's
+// DeadlineExceeded condition, so a nil pod is the normal state for exactly the
+// class whose tail matters most, and the capture is keyed by job name and needs
+// no pod. Gating the capture on the pod — as this function first did — made the
+// whole mechanism inert for `deadline_exceeded`: measured on nuke dev
+// 2026-11-30, job `egress-probe-a594b168-20261130203351` failed at its deadline
+// with `log_capture_started`/`log_capture_released` in the executor log, a
+// populated buffer, no pod left to read, and no `log_tail_unavailable` line —
+// the early nil-pod return had discarded the capture before it was consulted.
+// A read failure is logged at
 // V(1) and swallowed — the failure record is the point, and losing it to a
 // logging failure would be the worse outcome. Redaction and fencing happen here
 // only, so there is still exactly one composition point.
@@ -804,9 +814,6 @@ func (p *resultPublisher) logTailBlock(
 	if p.podLogReader == nil && p.logCapture == nil {
 		return ""
 	}
-	if pod == nil {
-		return ""
-	}
 	tail := ""
 	buffered := false
 	if p.logCapture != nil {
@@ -815,7 +822,7 @@ func (p *resultPublisher) logTailBlock(
 		}
 	}
 	if !buffered {
-		if p.podLogReader == nil {
+		if p.podLogReader == nil || pod == nil {
 			return ""
 		}
 		read, err := p.podLogReader.Tail(ctx, pod.Namespace, pod.Name)

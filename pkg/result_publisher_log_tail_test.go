@@ -194,3 +194,61 @@ var _ = Describe("PublishFailure log tail read failures", func() {
 		Expect(updateCmd.Body.Section).NotTo(ContainSubstring("Log tail"))
 	})
 })
+
+// The deadline class deletes the pod about a second BEFORE it stamps the Job's
+// DeadlineExceeded condition, so a nil pod is the normal state at publish time
+// for exactly the class whose tail matters most. Gating the capture on the pod
+// made the whole mechanism inert there: measured on nuke dev 2026-11-30, the
+// Job failed at its deadline with the capture started and released, a populated
+// buffer, and no pod left to read.
+var _ = Describe("PublishFailure log tail when the pod is already gone", func() {
+	var f *logTailFixture
+	var capture *mocks.FakeLogCapture
+
+	BeforeEach(func() {
+		f = newLogTailFixture()
+		capture = &mocks.FakeLogCapture{}
+		currentDateTime := libtime.NewCurrentDateTime()
+		currentDateTime.SetNow(libtimetest.ParseDateTime("2026-04-18T12:00:00Z"))
+		f.pub = pkg.NewResultPublisher(
+			f.producer,
+			base.TopicPrefix("develop"),
+			currentDateTime,
+			nil,
+			f.reader,
+			pkg.WithResultPublisherLogCapture(capture),
+		)
+	})
+
+	It("writes the captured tail when the pod is already gone", func() {
+		capture.TailReturns("curl: (28) Failed to connect: Timeout was reached", true)
+
+		Expect(
+			f.pub.PublishFailure(
+				context.Background(), f.task, "job-nopod", "deadline_exceeded", nil,
+			),
+		).To(Succeed())
+
+		Expect(capture.TailCallCount()).To(Equal(1))
+		Expect(capture.TailArgsForCall(0)).To(Equal("job-nopod"))
+		// The API read needs a pod, so it must not run at all.
+		Expect(f.reader.TailCallCount()).To(Equal(0))
+		_, updateCmd := decodeUpdateFrontmatterCommand(f.producer.messages[0])
+		Expect(updateCmd.Body.Section).To(ContainSubstring("Log tail"))
+		Expect(updateCmd.Body.Section).To(ContainSubstring("curl: (28) Failed to connect"))
+	})
+
+	It("writes no log block when the capture holds no output and no pod is left", func() {
+		capture.TailReturns("", true)
+
+		Expect(
+			f.pub.PublishFailure(
+				context.Background(), f.task, "job-nopod", "deadline_exceeded", nil,
+			),
+		).To(Succeed())
+
+		Expect(f.reader.TailCallCount()).To(Equal(0))
+		_, updateCmd := decodeUpdateFrontmatterCommand(f.producer.messages[0])
+		Expect(updateCmd.Body.Section).NotTo(ContainSubstring("Log tail"))
+	})
+})
