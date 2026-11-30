@@ -1,7 +1,9 @@
 ---
-status: draft
-kind: bug
-created: "2026-11-30"
+status: prompted
+approved: "2026-11-30T16:09:52Z"
+generating: "2026-11-30T17:00:13Z"
+prompted: "2026-11-30T17:00:13Z"
+branch: dark-factory/bug-capture-run-once-log-before-container-termination
 ---
 
 ## Summary
