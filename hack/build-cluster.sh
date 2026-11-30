@@ -103,7 +103,8 @@ case "${SOURCE_DATE_EPOCH}" in
 *$'\n'*) die "SOURCE_DATE_EPOCH contains a newline, which is not allowed" ;;
 esac
 
-JOB_NAME="build-$(printf '%s' "${TAG}" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9.-]/-/g')"
+IMAGE_SHORT="$(printf '%s' "${IMAGE}" | sed -e 's|.*/||' | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9.-]/-/g')"
+JOB_NAME="build-${IMAGE_SHORT}-$(printf '%s' "${TAG}" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9.-]/-/g')"
 JOB_NAME="${JOB_NAME:0:63}"
 # Truncation can leave a trailing '.' or '-', which is not a valid DNS-1123 name.
 JOB_NAME="$(printf '%s' "${JOB_NAME}" | sed -e 's/[-.]*$//')"
