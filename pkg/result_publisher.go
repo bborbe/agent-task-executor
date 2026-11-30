@@ -358,6 +358,27 @@ func (d *ttlDedupe) recordDedupe(jobName string) {
 	d.seen[jobName] = now
 }
 
+// forgetDedupe drops the entry for jobName so a later publish for the same job is
+// not suppressed. It is the release half of a claim taken by recordDedupe at the
+// start of a publish: the claim suppresses a second writer racing the first, and
+// dropping it on an error return keeps the retry path alive. Without it a publish
+// whose trigger_count increment failed would leave the job claimed for the whole
+// TTL and the next cycle's retry would be silently swallowed.
+func (d *ttlDedupe) forgetDedupe(jobName string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, ok := d.seen[jobName]; !ok {
+		return
+	}
+	delete(d.seen, jobName)
+	for i, name := range d.order {
+		if name == jobName {
+			d.order = append(d.order[:i], d.order[i+1:]...)
+			return
+		}
+	}
+}
+
 // resultPublisher implements ResultPublisher by sending CQRS command objects to Kafka.
 type resultPublisher struct {
 	commandObjectSender cdb.CommandObjectSender
@@ -891,6 +912,15 @@ func (p *resultPublisher) publishFailure(
 		glog.V(2).Infof("event=zombie_dedupe job=%s task=%s", jobName, task.TaskIdentifier)
 		return nil
 	}
+	// Claim the job BEFORE publishing, not after. A failed Job reaches more than one
+	// writer — the Job-condition path and the pod-state path both call PublishFailure
+	// for the same job, and the store-miss path does too — and they race: measured on
+	// nuke dev 2026-11-30, job egress-probe-442591c0-20261130212448 published a
+	// tail-carrying body at 21:35:19.20 and a note-only store-miss body 0.8 s later
+	// that replaced it, because the key was recorded only after the first send
+	// returned. The claim is dropped on every error return below, so the retry
+	// semantics the increment depends on are unchanged.
+	p.dedupe.recordDedupe(jobName)
 
 	now := p.currentDateTime.Now().UTC().Format(time.RFC3339)
 	section := fmt.Sprintf(
@@ -911,6 +941,7 @@ func (p *resultPublisher) publishFailure(
 		},
 	}
 	if err := p.publishRaw(ctx, taskcmd.UpdateFrontmatterCommandOperation, updateCmd); err != nil {
+		p.dedupe.forgetDedupe(jobName)
 		return errors.Wrapf(
 			ctx,
 			err,
@@ -926,6 +957,7 @@ func (p *resultPublisher) publishFailure(
 		Delta:          1,
 	}
 	if err := p.publishRaw(ctx, taskcmd.IncrementFrontmatterCommandOperation, incrementCmd); err != nil {
+		p.dedupe.forgetDedupe(jobName)
 		return errors.Wrapf(
 			ctx,
 			err,
@@ -934,11 +966,15 @@ func (p *resultPublisher) publishFailure(
 		)
 	}
 
-	// Record dedupe only after BOTH publishes succeed. If the increment fails,
-	// the next cycle re-sends both messages — the duplicate current_job=""
-	// write is idempotent (writing empty to already-empty is a no-op visually),
-	// and the retry allows trigger_count to eventually bump so the controller's
-	// increment executor clears assignee at the cap.
+	// Refresh the claim taken at entry so its TTL runs from the completed publish
+	// rather than from the moment it started. The claim already suppresses a second
+	// writer; the refresh only lengthens the window it covers.
+	//
+	// The claim is what makes the retry path safe: both error returns above drop it,
+	// so a publish whose increment failed is retried on the next cycle — the
+	// duplicate current_job="" write is idempotent (writing empty to already-empty
+	// is a no-op visually), and the retry allows trigger_count to eventually bump so
+	// the controller's increment executor clears assignee at the cap.
 	//
 	// Order between the update and the increment is NOT guaranteed: they are two
 	// independent commands and nothing keys them to one partition. When the
