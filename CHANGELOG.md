@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.72.1
 
 - fix: **`v0.72.0`'s log capture was inert for the `deadline_exceeded` class, because `logTailBlock` returned early on a nil pod before consulting the per-Job capture.** The Job controller deletes the pod about a second BEFORE it stamps the Job's `DeadlineExceeded` condition (the same ordering `crashFailureUpdates` already documents), so a nil pod is the normal state at publish time for exactly the class the capture exists to serve. Measured on nuke dev 2026-11-30, job `egress-probe-a594b168-20261130203351`: the executor logged `log_capture_started` and `log_capture_released` for the job, the buffer held the run's output, no pod remained to read, and the failure record carried no `- **Log tail:**` — with no `log_tail_unavailable` line either, which is the signature of the early return rather than a failed stream. The capture is keyed by Job name and needs no pod, so it is now consulted first and only the API fallback requires one; a nil pod therefore no longer discards a buffer already in memory. Change set: `pkg/result_publisher.go`, `pkg/result_publisher_log_tail_test.go`, `CHANGELOG.md`.
 
