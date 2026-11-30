@@ -1,7 +1,8 @@
 ---
-spec: ["026-bug-capture-run-once-log-before-container-termination"]
-status: draft
+status: approved
+spec: [026-bug-capture-run-once-log-before-container-termination]
 created: "2026-11-30T17:25:00Z"
+queued: "2026-11-30T17:01:35Z"
 ---
 
 # Wire the log capture into the pod and Job lifecycle and the failure publish

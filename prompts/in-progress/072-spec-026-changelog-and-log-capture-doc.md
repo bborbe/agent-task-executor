@@ -1,7 +1,8 @@
 ---
-spec: ["026-bug-capture-run-once-log-before-container-termination"]
-status: draft
+status: approved
+spec: [026-bug-capture-run-once-log-before-container-termination]
 created: "2026-11-30T17:30:00Z"
+queued: "2026-11-30T17:01:38Z"
 ---
 
 # Record the fix: changelog entry and the log-capture document

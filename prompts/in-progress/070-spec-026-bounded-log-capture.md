@@ -1,7 +1,8 @@
 ---
-spec: ["026-bug-capture-run-once-log-before-container-termination"]
-status: draft
+status: approved
+spec: [026-bug-capture-run-once-log-before-container-termination]
 created: "2026-11-30T17:20:00Z"
+queued: "2026-11-30T17:01:27Z"
 ---
 
 # Capture a running Job pod's log into a bounded per-Job buffer
