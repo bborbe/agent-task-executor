@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [026-bug-capture-run-once-log-before-container-termination]
+summary: Added an Unreleased fix bullet for the run-once log-capture fix and created docs/log-capture.md; ROOTDIR=/workspace make precommit exited 0.
+execution_id: agent-task-executor-log-capture-exec-072-spec-026-changelog-and-log-capture-doc
+dark-factory-version: v0.198.17
 created: "2026-11-30T17:30:00Z"
 queued: "2026-11-30T17:01:38Z"
+started: "2026-11-30T17:22:51Z"
+completed: "2026-11-30T17:31:03Z"
 ---
 
 # Record the fix: changelog entry and the log-capture document
