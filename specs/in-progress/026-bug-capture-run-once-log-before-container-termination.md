@@ -1,8 +1,9 @@
 ---
-status: prompted
+status: verifying
 approved: "2026-11-30T16:09:52Z"
 generating: "2026-11-30T17:00:13Z"
 prompted: "2026-11-30T17:00:13Z"
+verifying: "2026-11-30T17:31:03Z"
 branch: dark-factory/bug-capture-run-once-log-before-container-termination
 ---
 
