@@ -266,14 +266,18 @@ type ResultPublisher interface {
 //
 // podLogReader may be nil, in which case no log tail is captured and every
 // failure section is composed exactly as it was before the tail feature.
+//
+// A nil capture (the default) leaves the tail behaviour exactly as it was before
+// the capture: every publish falls back to podLogReader or writes no tail.
 func NewResultPublisher(
 	syncProducer libkafka.SyncProducer,
 	topicPrefix base.TopicPrefix,
 	currentDateTime libtime.CurrentDateTimeGetter,
 	claimRefClientFactory ClaimRefClientFactory,
 	podLogReader PodLogReader,
+	opts ...ResultPublisherOption,
 ) ResultPublisher {
-	return &resultPublisher{
+	p := &resultPublisher{
 		commandObjectSender: cdb.NewCommandObjectSender(
 			syncProducer,
 			topicPrefix,
@@ -284,6 +288,21 @@ func NewResultPublisher(
 		podLogReader:          podLogReader,
 		dedupe:                newDedupe(dedupeCapacity, currentDateTime),
 	}
+	for _, opt := range opts {
+		opt(p)
+	}
+	return p
+}
+
+// ResultPublisherOption configures a ResultPublisher.
+type ResultPublisherOption func(*resultPublisher)
+
+// WithResultPublisherLogCapture makes the publisher compose a failure's log
+// tail from the per-Job capture when one exists, falling back to the
+// PodLogReader otherwise. A nil capture leaves every publish exactly as it was
+// before the capture.
+func WithResultPublisherLogCapture(capture LogCapture) ResultPublisherOption {
+	return func(p *resultPublisher) { p.logCapture = capture }
 }
 
 // ttlDedupe implements a minimal TTL'd LRU with RWMutex for publish-layer dedupe.
@@ -350,6 +369,11 @@ type resultPublisher struct {
 	// podLogReader reads the failed pod's log tail at publish time. Nil means
 	// log capture is off, and every publish then behaves exactly as before.
 	podLogReader PodLogReader
+	// logCapture holds the running Job pod's log, captured while the container
+	// ran. It is consulted before podLogReader because by publish time the
+	// container is terminated and the API refuses the read. Nil means no capture
+	// is wired and every publish behaves exactly as before.
+	logCapture LogCapture
 	// reasonStoreOnce guards the lazy construction below. PublishFailure is
 	// called from more than one goroutine (the Job and Pod informers), and the
 	// precommit gate runs with -race=false, so an unguarded nil-check would ship
@@ -758,28 +782,51 @@ const storeMissFailureNoteOther = "- **Note:** this record was not in the execut
 // logTailBlock returns the fenced `- **Log tail:**` block for the failed pod's
 // log, or "" when there is no tail to write.
 //
+// The capture is consulted first because the container is terminated by publish
+// time: the API read fails then, but the capture still holds the tail it read
+// while the container ran. The API read is the fallback for a capture that never
+// started (an executor restart, a pod that never reached Running). A capture
+// that exists but holds no output yields no block and does not fall back.
+//
 // The raw log is redacted HERE, before the section string is composed: an
 // unredacted value must never have a moment where it could be logged, returned
-// or written. A nil reader (log capture off) or a nil pod (a failure class that
-// carries none) yields no block. A read failure is logged at V(1) and
-// swallowed — the failure record is the point, and losing it to a logging
-// failure would be the worse outcome.
+// or written. A nil reader and nil capture (log capture off) or a nil pod (a
+// failure class that carries none) yields no block. A read failure is logged at
+// V(1) and swallowed — the failure record is the point, and losing it to a
+// logging failure would be the worse outcome. Redaction and fencing happen here
+// only, so there is still exactly one composition point.
 func (p *resultPublisher) logTailBlock(
 	ctx context.Context,
 	task lib.Task,
 	jobName string,
 	pod *corev1.Pod,
 ) string {
-	if p.podLogReader == nil || pod == nil {
+	if p.podLogReader == nil && p.logCapture == nil {
 		return ""
 	}
-	tail, err := p.podLogReader.Tail(ctx, pod.Namespace, pod.Name)
-	if err != nil {
-		glog.V(1).Infof(
-			"event=log_tail_unavailable task=%s job=%s pod=%s/%s error=%v",
-			task.TaskIdentifier, jobName, pod.Namespace, pod.Name, err,
-		)
+	if pod == nil {
 		return ""
+	}
+	tail := ""
+	buffered := false
+	if p.logCapture != nil {
+		if captured, ok := p.logCapture.Tail(jobName); ok {
+			tail, buffered = captured, true
+		}
+	}
+	if !buffered {
+		if p.podLogReader == nil {
+			return ""
+		}
+		read, err := p.podLogReader.Tail(ctx, pod.Namespace, pod.Name)
+		if err != nil {
+			glog.V(1).Infof(
+				"event=log_tail_unavailable task=%s job=%s pod=%s/%s error=%v",
+				task.TaskIdentifier, jobName, pod.Namespace, pod.Name, err,
+			)
+			return ""
+		}
+		tail = read
 	}
 	tail = strings.TrimRight(redactLog(tail), "\n")
 	if tail == "" {
@@ -826,6 +873,13 @@ func (p *resultPublisher) publishFailure(
 	note string,
 	pod *corev1.Pod,
 ) error {
+	// Released on every return path below — deduped, erroring, or successful. The
+	// read happens later in this same call (logTailBlock), while the entry still
+	// exists; the deferred release is what makes the entry disappear once the
+	// publish returns.
+	if p.logCapture != nil {
+		defer p.logCapture.Release(jobName)
+	}
 	if p.dedupe.checkDedupe(jobName) {
 		glog.V(2).Infof("event=zombie_dedupe job=%s task=%s", jobName, task.TaskIdentifier)
 		return nil
