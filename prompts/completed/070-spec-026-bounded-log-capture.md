@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [026-bug-capture-run-once-log-before-container-termination]
+summary: Added bounded per-Job pod log capture (LogCapture + logTailBuffer) with Kubernetes follow stream, generated fake, and 8 passing focused specs.
+execution_id: agent-task-executor-log-capture-exec-070-spec-026-bounded-log-capture
+dark-factory-version: v0.198.17
 created: "2026-11-30T17:20:00Z"
 queued: "2026-11-30T17:01:27Z"
+started: "2026-11-30T17:07:05Z"
+completed: "2026-11-30T17:14:56Z"
 ---
 
 # Capture a running Job pod's log into a bounded per-Job buffer

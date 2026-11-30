@@ -1,7 +1,7 @@
 ---
 spec: ["bug-bab89662fe73a8bf4a0014d6f78791b3"]
 status: draft
-created: "2026-11-19T09:21:48Z"
+created: "2026-11-30T17:08:49Z"
 ---
 
 # Pin the CRD conflict retry's re-Get contract
@@ -35,7 +35,7 @@ Read `pkg/k8s_connector_internal_test.go` for the adjacent `crdSpecEqual` specs 
 
 Read `/home/node/.claude/plugins/marketplaces/coding/docs/go-testing-guide.md` for the external-test-package and Ginkgo conventions this repo follows, and `/home/node/.claude/plugins/marketplaces/coding/docs/changelog-guide.md` for the entry shape, the `test:` conventional prefix, and the `## Unreleased` placement rule.
 
-The fix itself is already recorded in `CHANGELOG.md` under the released heading `## v0.18.12` (the bullet beginning "a concurrent rollout of the executors no longer kills the losers…"). This prompt adds test coverage only; it must not restate or re-implement that fix. The current changelog has no `## Unreleased` section — the top version heading is `## v0.67.0` — so requirement 3 creates one directly above it.
+The fix itself is already recorded in `CHANGELOG.md` under the released heading `## v0.18.12` (the bullet beginning "a concurrent rollout of the executors no longer kills the losers…"). This prompt adds test coverage only; it must not restate or re-implement that fix. The current changelog has no `## Unreleased` section — the top version heading is `## v0.71.2` — so requirement 3 creates one directly above it.
 
 Note on scope (open question for the human reviewer): the spec's Recommended Fix says "Deploy commit 9c9b454 … to nuke-dev". Deployment is an operator action against a live cluster and cannot be performed by this container agent, so it is deliberately excluded here. This prompt covers the only agent-executable residual: the regression pin.
 </context>
@@ -88,7 +88,7 @@ Note on scope (open question for the human reviewer): the spec's Recommended Fix
 
    `ctx` is set by the outer `Describe("K8sConnector")` `BeforeEach`. Every identifier used (`fake`, `rest`, `k8stesting`, `runtime`, `apierrors`, `stderrors`, `pkg`, `differingCRD`, `fakeBuilder`, `ctx`) is already imported or declared in this file — add no imports. The `"update CRD"` substring matches the wrap in `ensureCRD` (`errors.Wrapf(ctx, err, "update CRD")`).
 
-3. Add a `## Unreleased` section to `CHANGELOG.md` directly above the first `## v` heading. The preamble is `# Changelog`, a blank line, then the "All notable changes…" line; the first version heading is `## v0.67.0`. Do not create a second `## Unreleased` (there is none today), and do not touch any released heading. Put exactly one bullet in it, in the file's existing voice (`- <prefix>: **bold summary.** prose`), using the `test:` prefix from the changelog guide:
+3. Add a `## Unreleased` section to `CHANGELOG.md` directly above the first `## v` heading. The preamble is `# Changelog`, a blank line, then the "All notable changes…" line; the first version heading is `## v0.71.2`. Do not create a second `## Unreleased` (there is none today), and do not touch any released heading. Put exactly one bullet in it, in the file's existing voice (`- <prefix>: **bold summary.** prose`), using the `test:` prefix from the changelog guide:
 
    ```
    - test: **the CRD install path's conflict retry is pinned at the interleaving, not just the write count.** A retry only helps because each attempt re-reads `configs.agent.benjamin-borbe.de` and therefore writes a fresh `resourceVersion`; the previous assertion counted two `Update` actions, which a retry that replayed the object fetched before the loop would also satisfy. The spec now asserts `get, update, get, update`, and a second spec pins that an `Update` failing for a non-conflict reason surfaces as a wrapped `update CRD` error after exactly one attempt instead of being retried. No behaviour change.
@@ -103,22 +103,41 @@ Note on scope (open question for the human reviewer): the spec's Recommended Fix
 - Do NOT add a new test file and do NOT add another `RunSpecs`; the suite bootstrap is `pkg/suite_test.go`.
 - Do NOT duplicate the `crdSpecEqual` specs in `pkg/k8s_connector_internal_test.go`.
 - Do NOT attempt any cluster access or deployment. Nothing in this prompt is verifiable against a live cluster; deploying the already-shipped fix to a dev cluster is a separate operator action, not part of this change.
-- Do NOT run `go mod vendor`, and never use `-mod=vendor`.
+- Do NOT run `go mod vendor`, and never use `-mod=vendor`. The repo uses `-mod=mod`.
 - Do NOT commit — dark-factory handles git.
 - Existing tests must still pass.
 </constraints>
 
 <verification>
-Run from the repository root:
+Run from the repository root. The repository masks `.git` (`hideGit: true` in `.dark-factory.yaml`), so pass `GOFLAGS=-buildvcs=false` explicitly and never rely on a `git` command:
 
 ```bash
-go test -mod=mod -count=1 ./pkg/
-make precommit
+GOFLAGS=-buildvcs=false go test -mod=mod -count=1 ./pkg/
+GOFLAGS=-buildvcs=false make precommit
 grep -c '^## Unreleased$' CHANGELOG.md
 awk '/^## /{sec=$0} /conflict retry is pinned at the interleaving/{print sec}' CHANGELOG.md
 ```
 
 `make precommit` must pass. `grep -c '^## Unreleased$' CHANGELOG.md` must print `1`, and the `awk` line must print `## Unreleased` — together these prove the bullet landed in the unreleased section rather than under a released version.
 
-Then confirm the pin is real by mutating `ensureCRD` temporarily: move the `crds.Get(ctx, crdName, metav1.GetOptions{})` call outside the `retry.RetryOnConflict` closure (capture its result and error before the call and reuse them inside the closure), run `go test -mod=mod -count=1 ./pkg/`, and confirm the extended conflict spec fails (the `get` count is 1, not 2, and the recorded verbs are `get, update, update`). Revert the mutation and re-run `go test -mod=mod -count=1 ./pkg/` to green. Run the final `make precommit` only after the revert — a forgotten mutation makes the extended spec fail, so a green `make precommit` is itself the proof that the production file was restored.
+Then confirm the pin is real by mutating `ensureCRD` temporarily. Because `.git` is masked, there is no `git checkout` to undo the edit — back the file up first and restore from the backup:
+
+```bash
+cp pkg/k8s_connector.go /tmp/k8s_connector.go.orig
+```
+
+Edit `ensureCRD` so the `crds.Get(ctx, crdName, metav1.GetOptions{})` call is hoisted OUTSIDE the `retry.RetryOnConflict` closure (capture its result and error before the call and reuse them inside the closure), then run:
+
+```bash
+GOFLAGS=-buildvcs=false go test -mod=mod -count=1 ./pkg/
+```
+
+The extended conflict spec must fail: the `get` count is 1, not 2, and the recorded verbs are `get, update, update`. Restore the production file and re-run to green:
+
+```bash
+cp /tmp/k8s_connector.go.orig pkg/k8s_connector.go
+GOFLAGS=-buildvcs=false go test -mod=mod -count=1 ./pkg/
+```
+
+Run the final `GOFLAGS=-buildvcs=false make precommit` only after the restore — a forgotten mutation makes the extended spec fail, so a green `make precommit` is itself the proof that the production file was restored.
 </verification>
