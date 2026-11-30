@@ -238,6 +238,29 @@ var _ = Describe("PublishFailure log tail when the pod is already gone", func() 
 		Expect(updateCmd.Body.Section).To(ContainSubstring("curl: (28) Failed to connect"))
 	})
 
+	// A deduped writer returns before the deferred release, so it must not drop the
+	// buffer the claiming writer may still be composing from. Measured on nuke dev
+	// 2026-11-30: the second writer for a failed Job released the capture the first
+	// was still reading, which is how a tail-carrying body ended up replaced by a
+	// note-only one.
+	It("releases the capture once when a second publish for the same job is deduped", func() {
+		capture.TailReturns("curl: (7) Failed to connect", true)
+
+		Expect(
+			f.pub.PublishFailure(
+				context.Background(), f.task, "job-nopod", "deadline_exceeded", nil,
+			),
+		).To(Succeed())
+		Expect(
+			f.pub.PublishFailure(
+				context.Background(), f.task, "job-nopod", "deadline_exceeded", nil,
+			),
+		).To(Succeed())
+
+		Expect(capture.ReleaseCallCount()).To(Equal(1))
+		Expect(capture.TailCallCount()).To(Equal(1), "the deduped writer reads nothing")
+	})
+
 	It("writes no log block when the capture holds no output and no pod is left", func() {
 		capture.TailReturns("", true)
 
