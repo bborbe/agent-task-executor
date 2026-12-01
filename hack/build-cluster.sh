@@ -104,7 +104,13 @@ case "${SOURCE_DATE_EPOCH}" in
 esac
 
 IMAGE_SHORT="$(printf '%s' "${IMAGE}" | sed -e 's|.*/||' | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9.-]/-/g')"
-JOB_NAME="build-${IMAGE_SHORT}-$(printf '%s' "${TAG}" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9.-]/-/g')"
+TAG_SHORT="$(printf '%s' "${TAG}" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9.-]/-/g')"
+# The tag's tail carries the <branch>-<sha> that distinguishes two builds of the
+# same repo, so budget it against the room the image name leaves and keep the END.
+TAG_BUDGET=$(( 63 - 6 - ${#IMAGE_SHORT} - 1 ))
+if [ "${TAG_BUDGET}" -lt 8 ]; then TAG_BUDGET=8; fi
+if [ ${#TAG_SHORT} -gt "${TAG_BUDGET}" ]; then TAG_SHORT="${TAG_SHORT: -${TAG_BUDGET}}"; fi
+JOB_NAME="build-${IMAGE_SHORT}-${TAG_SHORT}"
 JOB_NAME="${JOB_NAME:0:63}"
 # Truncation can leave a trailing '.' or '-', which is not a valid DNS-1123 name.
 JOB_NAME="$(printf '%s' "${JOB_NAME}" | sed -e 's/[-.]*$//')"
