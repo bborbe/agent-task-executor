@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- chore: update github.com/IBM/sarama to v1.62.0, github.com/bborbe/agent to v0.150.0, github.com/bborbe/cqrs to v0.6.19, github.com/bborbe/cron to v1.9.13, github.com/bborbe/errors to v1.7.1, github.com/bborbe/http to v1.28.3, github.com/bborbe/k8s to v1.17.0, github.com/bborbe/kafka to v1.30.5, github.com/bborbe/log to v1.7.11, github.com/bborbe/metrics to v0.6.16, github.com/bborbe/run to v1.13.0, github.com/bborbe/sentry to v1.11.1, github.com/bborbe/service to v1.12.2, github.com/bborbe/time to v1.27.31, github.com/bborbe/validation to v1.5.13, github.com/bborbe/vault-cli to v0.203.1, github.com/onsi/ginkgo/v2 to v2.35.0
+
 ## v0.72.2
 
 - fix: **a later failure publish for the same Job could overwrite a record that already carried a log tail.** `publishFailure` recorded its per-job dedupe key only after both sends succeeded, so a second writer racing the first — the Job-condition path, the pod-state path and the store-miss path all publish for the same Job — saw no key and wrote a second `## Failure` section over the first. Measured on nuke dev 2026-11-30, job `egress-probe-442591c0-20261130212448`: a tail-carrying body landed at `21:35:19.20` and a note-only store-miss body 0.8 s later replaced it, leaving the record with no `- **Log tail:**` even though the capture had produced one. The key is now claimed at entry and dropped on both error returns (`forgetDedupe`), so the in-flight race is suppressed while the retry semantics the `trigger_count` increment depends on are unchanged — the existing "does NOT record dedupe when increment publish fails" spec still passes. Change set: `pkg/result_publisher.go`, `CHANGELOG.md`.
