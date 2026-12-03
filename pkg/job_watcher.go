@@ -1163,9 +1163,9 @@ func classifyPodFailure(pod *corev1.Pod) ZombieReason {
 		// mechanism schedules: measured on nuke dev 2026-12-03, a window-close kill
 		// published this reason, armed max_triggers: 3, and the cap cancelled the
 		// retryAfter=next_open redrive the window had just scheduled. Defer to the
-		// Job-condition path, which
-		// publishes deadline_exceeded and does not arm; the deadline sweeper covers
-		// the case where the Job condition is never observed.
+		// Job-condition path, which publishes deadline_exceeded and does not arm;
+		// the deadline sweeper covers the case where the Job condition is never
+		// observed.
 		if pod.DeletionTimestamp != nil {
 			return ""
 		}
