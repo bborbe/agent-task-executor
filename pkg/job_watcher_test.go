@@ -698,6 +698,38 @@ var _ = Describe("JobWatcher", func() {
 			Expect(calledReason).To(Equal("pod_crash_no_stdout"))
 		})
 
+		It("does NOT publish a crash for a PodFailed pod its Job is deleting", func() {
+			// A Job that reaches activeDeadlineSeconds is killed by the Job
+			// controller, which deletes the pod before it stamps DeadlineExceeded.
+			// The non-zero exit is the kill signal, not a crash: classifying it as
+			// pod_crash_no_stdout arms the trigger cap and cancels the next_open
+			// redrive the window had just scheduled (nuke dev, 2026-12-03). Defer to
+			// the Job-condition path, which publishes deadline_exceeded.
+			pod := makePod(
+				"pod-deadline-killed",
+				string(testTaskID),
+				corev1.PodFailed,
+				[]corev1.ContainerStatus{
+					{
+						State: corev1.ContainerState{
+							Terminated: &corev1.ContainerStateTerminated{
+								ExitCode: 137,
+							},
+						},
+					},
+				},
+				makeJobOwnerRef("my-job"),
+				"",
+			)
+			deleted := metav1.Now()
+			pod.DeletionTimestamp = &deleted
+			taskStore.Store(testTaskID, testTask)
+
+			watcher.HandlePod(ctx, pod)
+
+			Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
+		})
+
 		It("does NOT publish failure for healthy Running pod", func() {
 			pod := makePod(
 				"pod-running",

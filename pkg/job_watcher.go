@@ -1154,6 +1154,21 @@ func classifyPodFailure(pod *corev1.Pod) ZombieReason {
 		return ZombieReasonPodEvicted
 	}
 	if pod.Status.Phase == corev1.PodFailed {
+		// A Failed pod that is being deleted was terminated by its owner, not by
+		// its own exit. A Job that reaches activeDeadlineSeconds is killed by the
+		// Job controller, which deletes the pod first and stamps the Job's
+		// DeadlineExceeded condition about a second later — so the container's
+		// non-zero exit code here is the kill signal, not a crash. Classifying it
+		// as pod_crash_no_stdout arms the trigger cap on the very kill the window
+		// mechanism schedules: measured on nuke dev 2026-12-03, a window-close kill
+		// published this reason, armed max_triggers: 3, and the cap cancelled the
+		// retryAfter=next_open redrive the window had just scheduled. Defer to the
+		// Job-condition path, which publishes deadline_exceeded and does not arm;
+		// the deadline sweeper covers the case where the Job condition is never
+		// observed.
+		if pod.DeletionTimestamp != nil {
+			return ""
+		}
 		for _, cs := range pod.Status.ContainerStatuses {
 			if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
 				return ZombieReasonPodCrashNoStdout
