@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.72.3
 
 - fix: **a pod killed by its Job's `activeDeadlineSeconds` was classified `pod_crash_no_stdout`, arming the trigger cap on the very kill the window mechanism schedules.** The Job controller deletes the pod before it stamps the Job's `DeadlineExceeded` condition, so the pod informer's `classifyPodFailure` saw a `Failed` pod whose container exited non-zero (SIGTERM/SIGKILL) and called it a crash — a class that arms `max_triggers`. Measured on nuke dev 2026-12-03 (`agent-task-executor:v0.72.2`, job `trading-strategy-prototype-agent-prototyp-20261203044628` clamped to `activeDeadlineSeconds=811`): the 06:00 window-close kill logged `event=crash_arm_decision reason="pod_crash_no_stdout" decision=arm max_triggers=3`, and the record ended at `trigger_count: 3` with the cap having cleared the assignee and set `status: hold` — cancelling the `retryAfter=next_open` redrive the window had just scheduled. A `Failed` pod carrying a `DeletionTimestamp` was terminated by its owner, not by its own exit, so `classifyPodFailure` now returns no reason for it and defers to the Job-condition path, which publishes `deadline_exceeded` and does not arm; the deadline sweeper covers a Job condition that is never observed. A `Failed` pod without a `DeletionTimestamp` still classifies as `pod_crash_no_stdout`, unchanged. Change set: `pkg/job_watcher.go`, `pkg/job_watcher_test.go`, `CHANGELOG.md`.
 
