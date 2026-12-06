@@ -95,6 +95,30 @@ var _ = Describe("JobWatcher", func() {
 		}
 	}
 
+	makeNeverStartedPod := func(name, jobName, waitingReason, message string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "test-ns",
+				Labels: map[string]string{
+					"agent.benjamin-borbe.de/task-id": string(testTaskID),
+				},
+				OwnerReferences: []metav1.OwnerReference{{Kind: "Job", Name: jobName}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					State: corev1.ContainerState{
+						Waiting: &corev1.ContainerStateWaiting{
+							Reason:  waitingReason,
+							Message: message,
+						},
+					},
+				}},
+			},
+		}
+	}
+
 	Describe("HandleJob", func() {
 		It("records the success time even when the task is not in the store", func() {
 			completedAt := metav1.NewTime(time.Date(2026, 10, 21, 5, 55, 43, 0, time.UTC))
@@ -485,6 +509,137 @@ var _ = Describe("JobWatcher", func() {
 			_, _, _, calledReason, _ := fakePublisher.PublishFailureArgsForCall(0)
 			Expect(calledReason).To(Equal("deadline_exceeded"))
 		})
+
+		It("publishes the waiting reason when the pod never started before the deadline", func() {
+			job := makeJob("job-never-started", string(testTaskID), batchv1.JobCondition{
+				Type:    batchv1.JobFailed,
+				Status:  corev1.ConditionTrue,
+				Reason:  "DeadlineExceeded",
+				Message: "Job was active longer than specified deadline",
+			})
+			taskStore.Store(testTaskID, testTask)
+
+			watcher.HandlePod(ctx, makeNeverStartedPod(
+				"pod-never-started",
+				"job-never-started",
+				"CreateContainerConfigError",
+				`secret "go-version-check-agent" not found`,
+			))
+
+			watcher.HandleJob(ctx, job)
+
+			Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
+			_, _, _, calledReason, _ := fakePublisher.PublishFailureArgsForCall(0)
+			Expect(calledReason).To(Equal("pod_never_started (CreateContainerConfigError)"))
+		})
+
+		DescribeTable("publishes the waiting reason for every non-image blocking reason",
+			func(waitingReason string) {
+				jobName := "job-" + waitingReason
+				job := makeJob(jobName, string(testTaskID), batchv1.JobCondition{
+					Type:   batchv1.JobFailed,
+					Status: corev1.ConditionTrue,
+					Reason: "DeadlineExceeded",
+				})
+				taskStore.Store(testTaskID, testTask)
+
+				watcher.HandlePod(
+					ctx,
+					makeNeverStartedPod("pod-"+waitingReason, jobName, waitingReason, "boom"),
+				)
+				watcher.HandleJob(ctx, job)
+
+				Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
+				_, _, _, calledReason, _ := fakePublisher.PublishFailureArgsForCall(0)
+				Expect(calledReason).To(Equal("pod_never_started (" + waitingReason + ")"))
+			},
+			Entry("CreateContainerError", "CreateContainerError"),
+			Entry("RunContainerError", "RunContainerError"),
+			Entry("InvalidImageName", "InvalidImageName"),
+		)
+
+		It("keeps deadline_exceeded when the pod had started before the deadline", func() {
+			job := makeJob("job-ran", string(testTaskID), batchv1.JobCondition{
+				Type:   batchv1.JobFailed,
+				Status: corev1.ConditionTrue,
+				Reason: "DeadlineExceeded",
+			})
+			taskStore.Store(testTaskID, testTask)
+
+			watcher.HandlePod(ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pod-ran",
+					Namespace: "test-ns",
+					Labels: map[string]string{
+						"agent.benjamin-borbe.de/task-id": string(testTaskID),
+					},
+					OwnerReferences: []metav1.OwnerReference{{Kind: "Job", Name: "job-ran"}},
+				},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					ContainerStatuses: []corev1.ContainerStatus{{
+						State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+					}},
+				},
+			})
+
+			watcher.HandleJob(ctx, job)
+
+			Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
+			_, _, _, calledReason, _ := fakePublisher.PublishFailureArgsForCall(0)
+			Expect(calledReason).To(Equal("deadline_exceeded"))
+		})
+
+		It("ignores the transient ContainerCreating waiting reason", func() {
+			job := makeJob("job-creating", string(testTaskID), batchv1.JobCondition{
+				Type:   batchv1.JobFailed,
+				Status: corev1.ConditionTrue,
+				Reason: "DeadlineExceeded",
+			})
+			taskStore.Store(testTaskID, testTask)
+
+			watcher.HandlePod(ctx, makeNeverStartedPod(
+				"pod-creating",
+				"job-creating",
+				"ContainerCreating",
+				"",
+			))
+
+			watcher.HandleJob(ctx, job)
+
+			Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
+			_, _, _, calledReason, _ := fakePublisher.PublishFailureArgsForCall(0)
+			Expect(calledReason).To(Equal("deadline_exceeded"))
+		})
+
+		It(
+			"keeps the waiting reason when the pod moves to Failed before the Job condition",
+			func() {
+				job := makeJob("job-failed-phase", string(testTaskID), batchv1.JobCondition{
+					Type:   batchv1.JobFailed,
+					Status: corev1.ConditionTrue,
+					Reason: "DeadlineExceeded",
+				})
+				taskStore.Store(testTaskID, testTask)
+
+				pod := makeNeverStartedPod(
+					"pod-failed-phase",
+					"job-failed-phase",
+					"CreateContainerConfigError",
+					`secret "go-version-check-agent" not found`,
+				)
+				watcher.HandlePod(ctx, pod)
+				terminatedPod := pod.DeepCopy()
+				terminatedPod.Status.Phase = corev1.PodFailed
+				watcher.HandlePod(ctx, terminatedPod)
+
+				watcher.HandleJob(ctx, job)
+
+				Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
+				_, _, _, calledReason, _ := fakePublisher.PublishFailureArgsForCall(0)
+				Expect(calledReason).To(Equal("pod_never_started (CreateContainerConfigError)"))
+			},
+		)
 
 		It(
 			"maps an unresolvable-pod BackoffLimitExceeded to its condition plus the unresolved marker",

@@ -27,6 +27,12 @@ const (
 	ZombieReasonExecutorWatchLost ZombieReason = "executor_watch_lost"
 	ZombieReasonTypeMismatch      ZombieReason = "type_mismatch"
 	ZombieReasonPodOOMKilled      ZombieReason = "pod_oom_killed"
+	// ZombieReasonPodNeverStarted is published when a Job failed at its deadline
+	// but its pod never started: the container's own waiting reason
+	// (CreateContainerConfigError, ImagePullBackOff, …) is the cause, and the
+	// deadline is only what finally gave up on it. The formatted form is
+	// "pod_never_started (<waiting reason>)".
+	ZombieReasonPodNeverStarted ZombieReason = "pod_never_started"
 )
 
 // zombieReasonValues is the closed vocabulary as a slice, so ParseZombieReason
@@ -42,6 +48,7 @@ var zombieReasonValues = []ZombieReason{
 	ZombieReasonExecutorWatchLost,
 	ZombieReasonTypeMismatch,
 	ZombieReasonPodOOMKilled,
+	ZombieReasonPodNeverStarted,
 }
 
 // jobFailedConditionAliases maps the Kubernetes JobFailed condition reasons the

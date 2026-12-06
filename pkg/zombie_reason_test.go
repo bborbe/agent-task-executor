@@ -30,12 +30,19 @@ var _ = Describe("ZombieReason", func() {
 			Entry("executor_watch_lost", pkg.ZombieReasonExecutorWatchLost),
 			Entry("type_mismatch", pkg.ZombieReasonTypeMismatch),
 			Entry("pod_oom_killed", pkg.ZombieReasonPodOOMKilled),
+			Entry("pod_never_started", pkg.ZombieReasonPodNeverStarted),
 		)
 
 		It("parses the formatted backoffFailureReason form up to the first space", func() {
 			parsed, ok := pkg.ParseZombieReason("pod_oom_killed (OOMKilled/137)")
 			Expect(ok).To(BeTrue())
 			Expect(parsed).To(Equal(pkg.ZombieReasonPodOOMKilled))
+		})
+
+		It("parses the formatted never-started form up to the first space", func() {
+			parsed, ok := pkg.ParseZombieReason("pod_never_started (CreateContainerConfigError)")
+			Expect(ok).To(BeTrue())
+			Expect(parsed).To(Equal(pkg.ZombieReasonPodNeverStarted))
 		})
 
 		It("rejects a string outside the vocabulary", func() {
@@ -73,6 +80,9 @@ var _ = Describe("ZombieReason", func() {
 		})
 		It("returns pod_oom_killed for ZombieReasonPodOOMKilled", func() {
 			Expect(pkg.ZombieReasonPodOOMKilled.String()).To(Equal("pod_oom_killed"))
+		})
+		It("returns pod_never_started for ZombieReasonPodNeverStarted", func() {
+			Expect(pkg.ZombieReasonPodNeverStarted.String()).To(Equal("pod_never_started"))
 		})
 	})
 })
