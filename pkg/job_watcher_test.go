@@ -533,39 +533,30 @@ var _ = Describe("JobWatcher", func() {
 			Expect(calledReason).To(Equal("pod_never_started (CreateContainerConfigError)"))
 		})
 
-		It("publishes the waiting reason for every non-image blocking reason", func() {
-			for _, reason := range []string{
-				"CreateContainerError",
-				"RunContainerError",
-				"InvalidImageName",
-			} {
-				fakePublisher = &mocks.FakeResultPublisher{}
-				taskStore = pkg.NewTaskStore()
-				watcher = pkg.NewJobWatcher(
-					fakeKubeClient,
-					"test-ns",
-					pkg.NewEventHandlerConfig(),
-					taskStore,
-					fakePublisher,
-					nil,
-					currentDateTime,
-				)
-				taskStore.Store(testTaskID, testTask)
-				jobName := "job-" + reason
+		DescribeTable("publishes the waiting reason for every non-image blocking reason",
+			func(waitingReason string) {
+				jobName := "job-" + waitingReason
 				job := makeJob(jobName, string(testTaskID), batchv1.JobCondition{
 					Type:   batchv1.JobFailed,
 					Status: corev1.ConditionTrue,
 					Reason: "DeadlineExceeded",
 				})
+				taskStore.Store(testTaskID, testTask)
 
-				watcher.HandlePod(ctx, makeNeverStartedPod("pod-"+reason, jobName, reason, "boom"))
+				watcher.HandlePod(
+					ctx,
+					makeNeverStartedPod("pod-"+waitingReason, jobName, waitingReason, "boom"),
+				)
 				watcher.HandleJob(ctx, job)
 
-				Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1), reason)
+				Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
 				_, _, _, calledReason, _ := fakePublisher.PublishFailureArgsForCall(0)
-				Expect(calledReason).To(Equal("pod_never_started ("+reason+")"), reason)
-			}
-		})
+				Expect(calledReason).To(Equal("pod_never_started (" + waitingReason + ")"))
+			},
+			Entry("CreateContainerError", "CreateContainerError"),
+			Entry("RunContainerError", "RunContainerError"),
+			Entry("InvalidImageName", "InvalidImageName"),
+		)
 
 		It("keeps deadline_exceeded when the pod had started before the deadline", func() {
 			job := makeJob("job-ran", string(testTaskID), batchv1.JobCondition{
