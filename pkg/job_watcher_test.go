@@ -558,6 +558,37 @@ var _ = Describe("JobWatcher", func() {
 			Entry("InvalidImageName", "InvalidImageName"),
 		)
 
+		It("keeps the waiting reason when a never-started container is reported Terminated", func() {
+			job := makeJob("job-terminated", string(testTaskID), batchv1.JobCondition{
+				Type:   batchv1.JobFailed,
+				Status: corev1.ConditionTrue,
+				Reason: "DeadlineExceeded",
+			})
+			taskStore.Store(testTaskID, testTask)
+
+			pod := makeNeverStartedPod(
+				"pod-terminated",
+				"job-terminated",
+				"CreateContainerConfigError",
+				`secret "go-version-check-agent" not found`,
+			)
+			watcher.HandlePod(ctx, pod)
+			terminatedPod := pod.DeepCopy()
+			terminatedPod.Status.ContainerStatuses[0].State = corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{
+					Reason:   "ContainerStatusUnknown",
+					ExitCode: 137,
+				},
+			}
+			watcher.HandlePod(ctx, terminatedPod)
+
+			watcher.HandleJob(ctx, job)
+
+			Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
+			_, _, _, calledReason, _ := fakePublisher.PublishFailureArgsForCall(0)
+			Expect(calledReason).To(Equal("pod_never_started (CreateContainerConfigError)"))
+		})
+
 		It("keeps deadline_exceeded when the pod had started before the deadline", func() {
 			job := makeJob("job-ran", string(testTaskID), batchv1.JobCondition{
 				Type:   batchv1.JobFailed,
