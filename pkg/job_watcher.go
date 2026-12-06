@@ -79,6 +79,7 @@ func NewJobWatcher(
 	w.watched = map[libk8s.Namespace]bool{namespace: true}
 	w.synced = map[libk8s.Namespace]bool{namespace: true}
 	w.informers = map[libk8s.Namespace]jobWatcherNamespaceInformer{}
+	w.neverStarted = map[string]waitingReason{}
 	return w
 }
 
@@ -112,6 +113,23 @@ type jobWatcher struct {
 	// compose a tail after the container has terminated. Nil when no capture is
 	// wired, and the watcher's behaviour is then unchanged.
 	logCapture LogCapture
+	// neverStartedMu guards neverStarted, which is written from the Pod informer
+	// and read from the Job informer.
+	neverStartedMu sync.Mutex
+	// neverStarted remembers the container waiting reason of a Job whose pod
+	// never started, keyed by Job name. The Job controller deletes that pod one
+	// second before it stamps the Job's DeadlineExceeded condition (measured on
+	// nuke dev 2026-11-04), so the reason must be captured while the pod is alive
+	// or the failure path can never read it back.
+	neverStarted map[string]waitingReason
+}
+
+// waitingReason is the container state observed on a pod that never started: the
+// kubelet's waiting reason (CreateContainerConfigError, ImagePullBackOff, …) and
+// its message, which names the actual cause.
+type waitingReason struct {
+	Reason  string
+	Message string
 }
 
 const (
@@ -518,18 +536,21 @@ func (w *jobWatcher) HandleJob(ctx context.Context, job *batchv1.Job) {
 		// otherwise recoverable — failed Jobs are not retained, and the record
 		// store carries only the collapsed reason.
 		condition, _ := jobFailedCondition(job)
+		waiting, _ := w.neverStartedReason(job.Name)
 		glog.V(2).Infof(
-			"job %s/%s failed (task %s): reason=%s condition=%s",
-			job.Namespace, job.Name, taskID, reason, condition,
+			"job %s/%s failed (task %s): reason=%s condition=%s waiting_reason=%s waiting_message=%q",
+			job.Namespace, job.Name, taskID, reason, condition, waiting.Reason, waiting.Message,
 		)
 		w.releaseClaim(ctx, taskID, job.Name)
 		w.handleTerminal(ctx, taskID, job, reason, true)
 		w.releaseLogCapture(job.Name)
+		w.forgetNeverStarted(job.Name)
 		return
 	}
 	if IsJobSucceeded(job) {
 		w.handleSucceededJob(ctx, namespace, taskID, job)
 		w.releaseLogCapture(job.Name)
+		w.forgetNeverStarted(job.Name)
 	}
 }
 
@@ -996,7 +1017,11 @@ func JobFailureReason(job *batchv1.Job) ZombieReason {
 
 // failureReason returns the reason string to publish for a failed Job.
 //
-// A DeadlineExceeded failure publishes the vocabulary value unchanged. A
+// A DeadlineExceeded failure normally publishes the vocabulary value unchanged.
+// When the watcher observed the Job's pod never starting, it publishes
+// pod_never_started plus the container's own waiting reason instead: the
+// deadline is only the symptom there — the container could not be created — and
+// the Job condition is all that survives the pod's deletion. A
 // BackoffLimitExceeded failure surfaces the pod's terminated reason + exit code
 // when the pod is still resolvable, and names the condition plus an
 // unresolved-pod marker when it is not (see backoffFailureReason). Every other
@@ -1006,6 +1031,9 @@ func JobFailureReason(job *batchv1.Job) ZombieReason {
 // previously missing.
 func (w *jobWatcher) failureReason(job *batchv1.Job) string {
 	if JobFailureReason(job) == ZombieReasonDeadlineExceeded {
+		if waiting, ok := w.neverStartedReason(job.Name); ok {
+			return fmt.Sprintf("%s (%s)", ZombieReasonPodNeverStarted, waiting.Reason)
+		}
 		return ZombieReasonDeadlineExceeded.String()
 	}
 	if isBackoffLimitExceeded(job) {
@@ -1088,6 +1116,11 @@ func (w *jobWatcher) HandlePod(ctx context.Context, pod *corev1.Pod) {
 	if !w.namespaceReady(libk8s.Namespace(pod.Namespace)) {
 		return
 	}
+
+	// Captured while the pod is alive: the Job controller deletes a
+	// never-started pod before it stamps the Job's DeadlineExceeded condition, so
+	// the failure path cannot read the waiting reason back later.
+	w.rememberNeverStarted(pod)
 
 	reason := classifyPodFailure(pod)
 	if reason == "" {
@@ -1187,6 +1220,83 @@ func ownerJobName(pod *corev1.Pod) string {
 		}
 	}
 	return ""
+}
+
+// rememberNeverStarted records the container waiting reason of a pod whose
+// containers have never started, and clears any earlier entry once one starts.
+// It is what lets a later DeadlineExceeded failure name the container's own
+// state instead of the Job's deadline: the Job controller deletes a
+// never-started pod before the condition lands, so this is the only moment the
+// reason is observable. A pod with no Job ownerRef is ignored.
+func (w *jobWatcher) rememberNeverStarted(pod *corev1.Pod) {
+	jobName := ownerJobName(pod)
+	if jobName == "" {
+		return
+	}
+	waiting, ok := neverStartedPod(pod)
+	w.neverStartedMu.Lock()
+	defer w.neverStartedMu.Unlock()
+	if !ok {
+		delete(w.neverStarted, jobName)
+		return
+	}
+	if w.neverStarted == nil {
+		w.neverStarted = map[string]waitingReason{}
+	}
+	w.neverStarted[jobName] = waiting
+}
+
+// neverStartedReason returns the waiting reason remembered for jobName.
+func (w *jobWatcher) neverStartedReason(jobName string) (waitingReason, bool) {
+	w.neverStartedMu.Lock()
+	defer w.neverStartedMu.Unlock()
+	waiting, ok := w.neverStarted[jobName]
+	return waiting, ok
+}
+
+// forgetNeverStarted drops the remembered waiting reason for jobName. It runs
+// once the Job reaches a terminal state, so the map holds only in-flight Jobs.
+func (w *jobWatcher) forgetNeverStarted(jobName string) {
+	if jobName == "" {
+		return
+	}
+	w.neverStartedMu.Lock()
+	defer w.neverStartedMu.Unlock()
+	delete(w.neverStarted, jobName)
+}
+
+// neverStartedPod returns the container waiting reason of a pod whose containers
+// have never started. ok is false when any container is running, terminated or
+// marked started, and when the only waiting reasons are the transient pre-start
+// ones — a healthy pod passes through ContainerCreating and PodInitializing on
+// its way to Running, and remembering those would make every deadline failure
+// look like a config error.
+func neverStartedPod(pod *corev1.Pod) (waitingReason, bool) {
+	if pod.Status.Phase != corev1.PodPending {
+		return waitingReason{}, false
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.State.Running != nil || cs.State.Terminated != nil {
+			return waitingReason{}, false
+		}
+		if cs.Started != nil && *cs.Started {
+			return waitingReason{}, false
+		}
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.State.Waiting == nil || cs.State.Waiting.Reason == "" {
+			continue
+		}
+		switch cs.State.Waiting.Reason {
+		case "ContainerCreating", "PodInitializing":
+			continue
+		}
+		return waitingReason{
+			Reason:  cs.State.Waiting.Reason,
+			Message: cs.State.Waiting.Message,
+		}, true
+	}
+	return waitingReason{}, false
 }
 
 // hasNonZeroTerminatedContainer reports whether any container terminated with
