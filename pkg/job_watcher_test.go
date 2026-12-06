@@ -622,6 +622,35 @@ var _ = Describe("JobWatcher", func() {
 		})
 
 		It(
+			"keeps the waiting reason when the pod moves to Failed before the Job condition",
+			func() {
+				job := makeJob("job-failed-phase", string(testTaskID), batchv1.JobCondition{
+					Type:   batchv1.JobFailed,
+					Status: corev1.ConditionTrue,
+					Reason: "DeadlineExceeded",
+				})
+				taskStore.Store(testTaskID, testTask)
+
+				pod := makeNeverStartedPod(
+					"pod-failed-phase",
+					"job-failed-phase",
+					"CreateContainerConfigError",
+					`secret "go-version-check-agent" not found`,
+				)
+				watcher.HandlePod(ctx, pod)
+				terminatedPod := pod.DeepCopy()
+				terminatedPod.Status.Phase = corev1.PodFailed
+				watcher.HandlePod(ctx, terminatedPod)
+
+				watcher.HandleJob(ctx, job)
+
+				Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
+				_, _, _, calledReason, _ := fakePublisher.PublishFailureArgsForCall(0)
+				Expect(calledReason).To(Equal("pod_never_started (CreateContainerConfigError)"))
+			},
+		)
+
+		It(
 			"maps an unresolvable-pod BackoffLimitExceeded to its condition plus the unresolved marker",
 			func() {
 				job := makeJob("job-backoff", string(testTaskID), batchv1.JobCondition{

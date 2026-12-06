@@ -132,6 +132,18 @@ type waitingReason struct {
 	Message string
 }
 
+// podStartState is what a pod's container statuses say about whether the pod ever
+// started. A pod that reports neither a started container nor a blocking waiting
+// reason is unknown — the informer may have caught it between states, and an
+// entry remembered earlier must then be kept rather than cleared.
+type podStartState int
+
+const (
+	podStartUnknown podStartState = iota
+	podNeverStarted
+	podStarted
+)
+
 const (
 	jobWatcherResyncPeriod = 5 * time.Minute
 	jobWatcherTaskIDLabel  = "agent.benjamin-borbe.de/task-id"
@@ -319,6 +331,9 @@ func (w *jobWatcher) startNamespaceInformer(
 				return
 			}
 			w.HandleJob(ctx, job)
+		},
+		DeleteFunc: func(obj interface{}) {
+			w.forgetDeletedJob(obj)
 		},
 	}); err != nil {
 		return errors.Wrapf(ctx, err, "add job event handler for namespace %s", namespace)
@@ -536,7 +551,7 @@ func (w *jobWatcher) HandleJob(ctx context.Context, job *batchv1.Job) {
 		// otherwise recoverable — failed Jobs are not retained, and the record
 		// store carries only the collapsed reason.
 		condition, _ := jobFailedCondition(job)
-		waiting, _ := w.neverStartedReason(job.Name)
+		waiting, _ := w.neverStartedReason(job)
 		glog.V(2).Infof(
 			"job %s/%s failed (task %s): reason=%s condition=%s waiting_reason=%s waiting_message=%q",
 			job.Namespace, job.Name, taskID, reason, condition, waiting.Reason, waiting.Message,
@@ -544,13 +559,12 @@ func (w *jobWatcher) HandleJob(ctx context.Context, job *batchv1.Job) {
 		w.releaseClaim(ctx, taskID, job.Name)
 		w.handleTerminal(ctx, taskID, job, reason, true)
 		w.releaseLogCapture(job.Name)
-		w.forgetNeverStarted(job.Name)
 		return
 	}
 	if IsJobSucceeded(job) {
 		w.handleSucceededJob(ctx, namespace, taskID, job)
 		w.releaseLogCapture(job.Name)
-		w.forgetNeverStarted(job.Name)
+		w.forgetNeverStarted(job.Namespace, job.Name)
 	}
 }
 
@@ -1031,7 +1045,7 @@ func JobFailureReason(job *batchv1.Job) ZombieReason {
 // previously missing.
 func (w *jobWatcher) failureReason(job *batchv1.Job) string {
 	if JobFailureReason(job) == ZombieReasonDeadlineExceeded {
-		if waiting, ok := w.neverStartedReason(job.Name); ok {
+		if waiting, ok := w.neverStartedReason(job); ok {
 			return fmt.Sprintf("%s (%s)", ZombieReasonPodNeverStarted, waiting.Reason)
 		}
 		return ZombieReasonDeadlineExceeded.String()
@@ -1222,65 +1236,93 @@ func ownerJobName(pod *corev1.Pod) string {
 	return ""
 }
 
+// forgetDeletedJob drops the remembered waiting reason of a deleted Job. A Job
+// deleted while its pod is stuck (a cancelled task, a manual delete) never
+// reaches a terminal condition, so without this its entry would never be
+// forgotten. A tombstone delivery carries the same object and is handled too.
+func (w *jobWatcher) forgetDeletedJob(obj interface{}) {
+	job, ok := obj.(*batchv1.Job)
+	if !ok {
+		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+		if !ok {
+			return
+		}
+		job, ok = tombstone.Obj.(*batchv1.Job)
+		if !ok {
+			return
+		}
+	}
+	w.forgetNeverStarted(job.Namespace, job.Name)
+}
+
 // rememberNeverStarted records the container waiting reason of a pod whose
 // containers have never started, and clears any earlier entry once one starts.
 // It is what lets a later DeadlineExceeded failure name the container's own
 // state instead of the Job's deadline: the Job controller deletes a
 // never-started pod before the condition lands, so this is the only moment the
-// reason is observable. A pod with no Job ownerRef is ignored.
+// reason is observable. An update that reports neither state (a phase change to
+// Failed, say) leaves the entry alone rather than clearing it — the pod is
+// deleted in the same second the condition is stamped, and clearing on that
+// intermediate delivery would lose the reason exactly when it is needed. A pod
+// with no Job ownerRef is ignored.
 func (w *jobWatcher) rememberNeverStarted(pod *corev1.Pod) {
 	jobName := ownerJobName(pod)
 	if jobName == "" {
 		return
 	}
-	waiting, ok := neverStartedPod(pod)
+	key := neverStartedKey(pod.Namespace, jobName)
+	state, waiting := classifyPodStart(pod)
 	w.neverStartedMu.Lock()
 	defer w.neverStartedMu.Unlock()
-	if !ok {
-		delete(w.neverStarted, jobName)
-		return
+	switch state {
+	case podStarted:
+		delete(w.neverStarted, key)
+	case podNeverStarted:
+		if w.neverStarted == nil {
+			w.neverStarted = map[string]waitingReason{}
+		}
+		w.neverStarted[key] = waiting
 	}
-	if w.neverStarted == nil {
-		w.neverStarted = map[string]waitingReason{}
-	}
-	w.neverStarted[jobName] = waiting
 }
 
-// neverStartedReason returns the waiting reason remembered for jobName.
-func (w *jobWatcher) neverStartedReason(jobName string) (waitingReason, bool) {
+// neverStartedKey identifies a Job across the watcher's namespaces: the watcher
+// watches several, so the Job name alone is not unique.
+func neverStartedKey(namespace, name string) string {
+	return namespace + "/" + name
+}
+
+// neverStartedReason returns the waiting reason remembered for job.
+func (w *jobWatcher) neverStartedReason(job *batchv1.Job) (waitingReason, bool) {
+	key := neverStartedKey(job.Namespace, job.Name)
 	w.neverStartedMu.Lock()
 	defer w.neverStartedMu.Unlock()
-	waiting, ok := w.neverStarted[jobName]
+	waiting, ok := w.neverStarted[key]
 	return waiting, ok
 }
 
-// forgetNeverStarted drops the remembered waiting reason for jobName. It runs
-// once the Job reaches a terminal state, so the map holds only in-flight Jobs.
-func (w *jobWatcher) forgetNeverStarted(jobName string) {
-	if jobName == "" {
-		return
-	}
+// forgetNeverStarted drops the remembered waiting reason for a Job once it can no
+// longer be consulted: on success, and on Job deletion. The failure path keeps it
+// — a failed publish is retried by the next informer re-delivery of the same Job,
+// and that retry must still see the waiting reason.
+func (w *jobWatcher) forgetNeverStarted(namespace, name string) {
 	w.neverStartedMu.Lock()
 	defer w.neverStartedMu.Unlock()
-	delete(w.neverStarted, jobName)
+	delete(w.neverStarted, neverStartedKey(namespace, name))
 }
 
-// neverStartedPod returns the container waiting reason of a pod whose containers
-// have never started. ok is false when any container is running, terminated or
-// marked started, and when the only waiting reasons are the transient pre-start
-// ones — a healthy pod passes through ContainerCreating and PodInitializing on
-// its way to Running, and remembering those would make every deadline failure
-// look like a config error.
-func neverStartedPod(pod *corev1.Pod) (waitingReason, bool) {
-	if pod.Status.Phase != corev1.PodPending {
-		return waitingReason{}, false
-	}
+// classifyPodStart reports whether pod ever started, and the container waiting
+// reason when it did not. A container Running, Terminated or marked Started means
+// the pod started. Otherwise a blocking waiting reason means it never did — the
+// transient pre-start reasons are skipped, because a healthy pod passes through
+// ContainerCreating and PodInitializing on its way to Running and remembering
+// those would make every deadline failure look like a config error.
+func classifyPodStart(pod *corev1.Pod) (podStartState, waitingReason) {
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.State.Running != nil || cs.State.Terminated != nil {
-			return waitingReason{}, false
+			return podStarted, waitingReason{}
 		}
 		if cs.Started != nil && *cs.Started {
-			return waitingReason{}, false
+			return podStarted, waitingReason{}
 		}
 	}
 	for _, cs := range pod.Status.ContainerStatuses {
@@ -1291,12 +1333,12 @@ func neverStartedPod(pod *corev1.Pod) (waitingReason, bool) {
 		case "ContainerCreating", "PodInitializing":
 			continue
 		}
-		return waitingReason{
+		return podNeverStarted, waitingReason{
 			Reason:  cs.State.Waiting.Reason,
 			Message: cs.State.Waiting.Message,
-		}, true
+		}
 	}
-	return waitingReason{}, false
+	return podStartUnknown, waitingReason{}
 }
 
 // hasNonZeroTerminatedContainer reports whether any container terminated with
