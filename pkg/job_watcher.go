@@ -1311,14 +1311,19 @@ func (w *jobWatcher) forgetNeverStarted(namespace, name string) {
 }
 
 // classifyPodStart reports whether pod ever started, and the container waiting
-// reason when it did not. A container Running, Terminated or marked Started means
-// the pod started. Otherwise a blocking waiting reason means it never did — the
-// transient pre-start reasons are skipped, because a healthy pod passes through
-// ContainerCreating and PodInitializing on its way to Running and remembering
-// those would make every deadline failure look like a config error.
+// reason when it did not. A container Running, or carrying the kubelet's
+// Started=true, means the pod started. A Terminated status alone is NOT
+// evidence of starting: when a pod is deleted while a container never got past
+// CreateContainerConfigError, the kubelet can report that container as
+// Terminated without it ever having run, and treating that as "started" would
+// clear the remembered reason in the second before the Job's DeadlineExceeded
+// condition lands — exactly the case this cache exists for. A blocking waiting
+// reason otherwise means the pod never started; the transient pre-start reasons
+// are skipped, because a healthy pod passes through ContainerCreating and
+// PodInitializing on its way to Running.
 func classifyPodStart(pod *corev1.Pod) (podStartState, waitingReason) {
 	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.State.Running != nil || cs.State.Terminated != nil {
+		if cs.State.Running != nil {
 			return podStarted, waitingReason{}
 		}
 		if cs.Started != nil && *cs.Started {
