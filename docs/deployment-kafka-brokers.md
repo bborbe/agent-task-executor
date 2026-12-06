@@ -26,6 +26,27 @@ producer` (or `create sarama client`) and exits non-zero, so the pod restarts
 and crash-loops. A startup failure of this shape means the broker list is
 wrong or unreachable — not that the image is broken.
 
+## Dead-letter topic
+
+The executor's permanent-skip path publishes a task event it can never process
+to `{TOPIC_PREFIX}-agent-task-v1-dead-letter` — `master-agent-task-v1-dead-letter`
+on prod and `develop-agent-task-v1-dead-letter` on dev. That topic must exist on
+the broker. When it does not, `SendMessage` returns
+`sarama.ErrUnknownTopicOrPartition`, the skip fails, and the uncommitted offset
+re-arms the consumer as a crash loop (this is Sentry issue `NUKE-PROD-DC`).
+
+At startup the executor ensures the topic exists. It describes the source topic
+`{TOPIC_PREFIX}-agent-task-v1-event` and, if the dead-letter topic is missing,
+creates it with the source topic's partition count, replication factor and
+`retention.ms`. If the topic cannot be described or created, startup fails, so a
+missing dead-letter topic fails the deploy instead of crash-looping the consumer.
+
+The Kafka principal therefore needs `DESCRIBE` on both topics, and `CREATE`
+(cluster-level) only when the dead-letter topic does not yet exist. If the
+platform provisions topics declaratively as Strimzi `KafkaTopic` resources (the
+`bborbe/cqrs` `topic` package pattern), declare the same topic there; the startup
+check then finds it and creates nothing.
+
 ## nuke-dev
 
 The nuke-dev executor was observed pointing at the in-cluster Kafka ClusterIP

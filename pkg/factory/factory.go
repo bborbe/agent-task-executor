@@ -307,6 +307,12 @@ func CreateConsumer(
 	), taskEventHandler
 }
 
+// DeadLetterTopic returns the topic a provably unprocessable task event is
+// recorded in for the given topic prefix.
+func DeadLetterTopic(topicPrefix base.TopicPrefix) libkafka.Topic {
+	return libkafka.Topic(fmt.Sprintf("%s-agent-task-v1-dead-letter", topicPrefix))
+}
+
 // newDeadLetterPublisher returns the durable sink a provably unprocessable task
 // event is recorded in, so skipping it does not also erase the evidence. It
 // lives here rather than inline in CreateConsumer to keep that constructor under
@@ -315,10 +321,34 @@ func newDeadLetterPublisher(
 	syncProducer libkafka.SyncProducer,
 	topicPrefix base.TopicPrefix,
 ) pkg.DeadLetterPublisher {
-	return pkg.NewKafkaDeadLetterPublisher(
-		syncProducer,
-		libkafka.Topic(fmt.Sprintf("%s-agent-task-v1-dead-letter", topicPrefix)),
+	return pkg.NewKafkaDeadLetterPublisher(syncProducer, DeadLetterTopic(topicPrefix))
+}
+
+// EnsureDeadLetterTopic ensures the dead-letter topic exists before the
+// consumer can reach its first permanent skip. A missing topic fails startup,
+// so the deploy fails instead of crash-looping on an uncommitted offset.
+func EnsureDeadLetterTopic(
+	ctx context.Context,
+	saramaClient sarama.Client,
+	topicPrefix base.TopicPrefix,
+) error {
+	admin, err := sarama.NewClusterAdminFromClient(saramaClient)
+	if err != nil {
+		return errors.Wrapf(ctx, err, "create kafka cluster admin")
+	}
+	// Do NOT close admin here: ClusterAdmin.Close() closes its underlying client
+	// (sarama's clusterAdmin.Close calls ca.client.Close()), and this admin wraps
+	// the shared client the consumer, producer and task view all use. main.go
+	// closes that client when the process shuts down.
+	provisioner := pkg.NewDeadLetterTopicProvisioner(
+		admin,
+		lib.TaskV1SchemaID.EventTopic(topicPrefix),
+		DeadLetterTopic(topicPrefix),
 	)
+	if err := provisioner.Ensure(ctx); err != nil {
+		return errors.Wrapf(ctx, err, "ensure dead-letter topic")
+	}
+	return nil
 }
 
 // newTaskOffsetManager returns the offset manager the task event consumer marks
