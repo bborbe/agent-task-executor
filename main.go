@@ -318,59 +318,15 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 	}
 	defer syncProducer.Close()
 
-	// The git-rest gateway secret is read by NAME from K8s (never logged, never
-	// in env) so the claim ref client can authenticate to git-rest without secret
-	// material entering the Deployment manifest (spec 005 Security). It is read
-	// only in the modes that take a claim: off builds no client, so it must not
-	// read a secret it will never use.
-	//
-	// Declared before the publisher because the publisher records re-drive
-	// failure reasons through a lazily-built reason store over this factory.
-	var claimRefClientFactory pkg.ClaimRefClientFactory
-	var claimClientFactory pkg.ClaimClientFactory
-	var vaultAPIIndexClient claim.VaultAPIIndexClient
-	if claimMode.TakesClaim() {
-		gitRestGatewaySecretValue, err := pkg.ReadGitRestGatewaySecret(
-			ctx,
-			kubeClient,
-			a.Namespace,
-			a.GitRestGatewaySecret,
-		)
-		if err != nil {
-			return errors.Wrapf(ctx, err, "read git-rest gateway secret")
-		}
-		claimRefClientFactory = factory.CreateClaimRefClientFactory(
-			a.GitRestURL,
-			gitRestGatewaySecretValue,
-		)
-		// The lease manager holds every claim through vault-api. Without a URL
-		// there is nothing to hold them through, and the manager deliberately has
-		// no fallback, so this fails at startup rather than at the first spawn.
-		if a.VaultAPIURL == "" {
-			return errors.Errorf(
-				ctx,
-				"vault-api-url is required when claim mode %q takes a claim",
-				claimMode,
-			)
-		}
-		vaultAPIGatewaySecretValue, err := pkg.ReadVaultAPIGatewaySecret(
-			ctx,
-			kubeClient,
-			a.Namespace,
-			a.VaultAPIGatewaySecret,
-		)
-		if err != nil {
-			return errors.Wrapf(ctx, err, "read vault-api gateway secret")
-		}
-		claimClientFactory = factory.CreateClaimClientFactory(
-			a.VaultAPIURL,
-			vaultAPIGatewaySecretValue,
-		)
-		vaultAPIIndexClient = claim.NewVaultAPIIndexClient(
-			a.VaultAPIURL,
-			vaultAPIGatewaySecretValue,
-			"agent-task-executor",
-		)
+	if err := factory.EnsureDeadLetterTopic(ctx, saramaClient, a.TopicPrefix); err != nil {
+		return err
+	}
+
+	// The claim transport clients are built only in the modes that take a claim.
+	claimRefClientFactory, claimClientFactory, vaultAPIIndexClient, err :=
+		a.createClaimClients(ctx, kubeClient, claimMode)
+	if err != nil {
+		return err
 	}
 
 	logCapture := pkg.NewLogCapture(kubeClient)
@@ -497,6 +453,67 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 	}
 
 	return service.Run(ctx, runFuncs...)
+}
+
+// createClaimClients builds the claim transport clients. The git-rest gateway
+// secret is read by NAME from K8s (never logged, never in env) so the claim ref
+// client can authenticate to git-rest without secret material entering the
+// Deployment manifest (spec 005 Security). It is read only in the modes that
+// take a claim: off builds no client, so it must not read a secret it will
+// never use.
+func (a *application) createClaimClients(
+	ctx context.Context,
+	kubeClient kubernetes.Interface,
+	claimMode pkg.ClaimMode,
+) (pkg.ClaimRefClientFactory, pkg.ClaimClientFactory, claim.VaultAPIIndexClient, error) {
+	var claimRefClientFactory pkg.ClaimRefClientFactory
+	var claimClientFactory pkg.ClaimClientFactory
+	var vaultAPIIndexClient claim.VaultAPIIndexClient
+	if !claimMode.TakesClaim() {
+		return claimRefClientFactory, claimClientFactory, vaultAPIIndexClient, nil
+	}
+	gitRestGatewaySecretValue, err := pkg.ReadGitRestGatewaySecret(
+		ctx,
+		kubeClient,
+		a.Namespace,
+		a.GitRestGatewaySecret,
+	)
+	if err != nil {
+		return nil, nil, nil, errors.Wrapf(ctx, err, "read git-rest gateway secret")
+	}
+	claimRefClientFactory = factory.CreateClaimRefClientFactory(
+		a.GitRestURL,
+		gitRestGatewaySecretValue,
+	)
+	// The lease manager holds every claim through vault-api. Without a URL
+	// there is nothing to hold them through, and the manager deliberately has
+	// no fallback, so this fails at startup rather than at the first spawn.
+	if a.VaultAPIURL == "" {
+		return nil, nil, nil, errors.Errorf(
+			ctx,
+			"vault-api-url is required when claim mode %q takes a claim",
+			claimMode,
+		)
+	}
+	vaultAPIGatewaySecretValue, err := pkg.ReadVaultAPIGatewaySecret(
+		ctx,
+		kubeClient,
+		a.Namespace,
+		a.VaultAPIGatewaySecret,
+	)
+	if err != nil {
+		return nil, nil, nil, errors.Wrapf(ctx, err, "read vault-api gateway secret")
+	}
+	claimClientFactory = factory.CreateClaimClientFactory(
+		a.VaultAPIURL,
+		vaultAPIGatewaySecretValue,
+	)
+	vaultAPIIndexClient = claim.NewVaultAPIIndexClient(
+		a.VaultAPIURL,
+		vaultAPIGatewaySecretValue,
+		"agent-task-executor",
+	)
+	return claimRefClientFactory, claimClientFactory, vaultAPIIndexClient, nil
 }
 
 // pprofHandler returns the /debug/pprof surface, or nil when no auth secret is

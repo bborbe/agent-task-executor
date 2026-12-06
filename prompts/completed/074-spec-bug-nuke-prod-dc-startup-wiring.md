@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [bug-nuke-prod-dc]
+summary: Wired factory.EnsureDeadLetterTopic into application.Run after the sync producer and before the consumer, documented the dead-letter topic and its ACLs in the Kafka runbook, and added the Unreleased changelog bullet (extracting the claim-client block to keep the maintidx gate green).
+execution_id: 86e11375-64b8-5bf3-95fe-70a9fe68eea8-exec-074-spec-bug-nuke-prod-dc-startup-wiring
+dark-factory-version: dev
 created: "2026-12-06T13:16:00Z"
 queued: "2026-12-06T13:37:57Z"
+started: "2026-12-06T13:47:32Z"
+completed: "2026-12-06T13:55:09Z"
 task: 86e11375-64b8-5bf3-95fe-70a9fe68eea8
 ---
 
