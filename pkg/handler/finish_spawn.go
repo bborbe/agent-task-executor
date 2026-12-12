@@ -6,6 +6,7 @@ package handler
 
 import (
 	"context"
+	"time"
 
 	lib "github.com/bborbe/agent"
 	"github.com/golang/glog"
@@ -26,6 +27,7 @@ func (h *taskEventHandler) finishSpawn(
 	config *pkg.AgentConfiguration,
 	jobName string,
 	sessionID string,
+	spawnAt time.Time,
 ) error {
 	h.bumpSpawnGen(config.Assignee)
 	h.storeSpawnedJob(task, jobName)
@@ -49,7 +51,7 @@ func (h *taskEventHandler) finishSpawn(
 	)
 	metrics.TaskEventsTotal.WithLabelValues("spawned").Inc()
 	metrics.JobsSpawnedTotal.WithLabelValues(h.spawnedNamespace(ctx, config)).Inc()
-	h.recordTaskRerun(task)
+	h.recordTaskRerun(task, spawnAt)
 	h.recordRedriveSpawn(task)
 	return nil
 }

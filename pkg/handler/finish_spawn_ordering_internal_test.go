@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	lib "github.com/bborbe/agent"
 	libtime "github.com/bborbe/time"
@@ -103,6 +104,7 @@ func TestFinishSpawnPublishesNotificationBeforeFailingTriggerWrite(t *testing.T)
 		&pkg.AgentConfiguration{Assignee: "claude", Image: "img"},
 		"job-1",
 		"sess-1",
+		time.Now(),
 	)
 
 	if publisher.triggerCalls == 0 {

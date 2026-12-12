@@ -26,8 +26,13 @@ type taskRerunCase struct {
 	frontmatter lib.TaskFrontmatter
 	succeeded   bool
 	sucPhase    string
-	sucAge      time.Duration
-	wantReruns  float64
+	// sucAge is how long before "now" the success completed.
+	sucAge time.Duration
+	// spawnAge is how long before "now" the spawn was decided. It is what
+	// separates a genuine re-run from bookkeeping lag: a spawn older than the
+	// success is not a re-run, however late finishSpawn reports it.
+	spawnAge   time.Duration
+	wantReruns float64
 }
 
 // taskRerunCases is the table, held outside the test function so its length
@@ -180,6 +185,26 @@ var taskRerunCases = []taskRerunCase{
 		sucAge:     10 * time.Minute,
 		wantReruns: 0,
 	},
+	// The defect this guard exists for. `spawnAt` is the instant before the Job
+	// is created, so a spawn older than the success cannot be a re-run however
+	// late finishSpawn reports it. Measuring "now" instead counted the lag
+	// between SpawnJob and finishSpawn's vault writes as a re-run: measured
+	// 2026-12-12 on openclaw, Job created 09:44:19 (65 s ago), succeeded
+	// 09:44:45 (26 s ago), reported at 09:45:24 as elapsed=40s. This case
+	// counts 1 under the old "now" measurement and 0 under the spawn-time one.
+	{
+		name: "bookkeeping lag is not a re-run",
+		frontmatter: lib.TaskFrontmatter{
+			"phase":              "execution",
+			"task_type":          "rerun-bookkeeping-lag",
+			"last_result_status": "done",
+		},
+		succeeded:  true,
+		sucPhase:   "execution",
+		sucAge:     26 * time.Second,
+		spawnAge:   65 * time.Second,
+		wantReruns: 0,
+	},
 }
 
 // TestRecordTaskRerun pins what counts as a re-run, in both directions. The
@@ -195,9 +220,10 @@ var taskRerunCases = []taskRerunCase{
 func TestRecordTaskRerun(t *testing.T) {
 	for _, tc := range taskRerunCases {
 		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
 			store := pkg.NewTaskStore()
 			if tc.succeeded {
-				store.MarkSucceeded("tid-a", tc.sucPhase, time.Now().Add(-tc.sucAge))
+				store.MarkSucceeded("tid-a", tc.sucPhase, now.Add(-tc.sucAge))
 			}
 			h := &taskEventHandler{
 				taskStore:       store,
@@ -208,7 +234,7 @@ func TestRecordTaskRerun(t *testing.T) {
 			taskType := string(task.Frontmatter.TaskType())
 			counter := metrics.TaskRerunsTotal.WithLabelValues(taskType)
 			before := testutil.ToFloat64(counter)
-			h.recordTaskRerun(task)
+			h.recordTaskRerun(task, now.Add(-tc.spawnAge))
 			after := testutil.ToFloat64(counter)
 
 			if got := after - before; got != tc.wantReruns {
@@ -241,7 +267,7 @@ func TestRecordTaskRerunCreatesSeriesWithoutARerun(t *testing.T) {
 		},
 	}
 
-	h.recordTaskRerun(task)
+	h.recordTaskRerun(task, time.Now())
 
 	if v := testutil.ToFloat64(metrics.TaskRerunsTotal.WithLabelValues(taskType)); v != 0 {
 		t.Fatalf("reruns = %v, want 0", v)
