@@ -1041,9 +1041,9 @@ func (h *taskEventHandler) spawnClaimedJob(
 	task lib.Task,
 	config *pkg.AgentConfiguration,
 ) (bool, error) {
-	// Generated once per spawn and threaded through both the Job env and the
-	// frontmatter notification, so a live session can be matched to its task.
+	// Generated once per spawn and threaded through the Job env and the frontmatter notification.
 	sessionID := uuid.NewString()
+	spawnAt := h.currentDateTime.Now().Time()
 	jobName, err := h.jobSpawner.SpawnJob(ctx, task, *config, sessionID)
 	if err != nil {
 		metrics.TaskEventsTotal.WithLabelValues("error").Inc()
@@ -1072,7 +1072,7 @@ func (h *taskEventHandler) spawnClaimedJob(
 	// evidence rule exists to reject.
 	h.markClaimSpawned(ctx, task)
 
-	if err := h.finishSpawn(ctx, task, config, jobName, sessionID); err != nil {
+	if err := h.finishSpawn(ctx, task, config, jobName, sessionID, spawnAt); err != nil {
 		return false, err
 	}
 	return true, nil

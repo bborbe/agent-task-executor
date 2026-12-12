@@ -272,15 +272,23 @@ func recurringNextRun(
 // this guard the alert fires on the executor's own designed behaviour — the
 // fastest way to teach an operator to ignore it, and it buries the suppression
 // failure the alert exists to catch.
-func (h *taskEventHandler) recordTaskRerun(task lib.Task) {
+func (h *taskEventHandler) recordTaskRerun(task lib.Task, spawnAt time.Time) {
 	taskType := string(task.Frontmatter.TaskType())
 	counter := metrics.TaskRerunsTotal.WithLabelValues(taskType)
 	succeeded, ok := h.taskStore.LastSucceeded(task.TaskIdentifier)
 	if !ok || succeeded.Phase != taskPhase(task) {
 		return
 	}
-	elapsed := h.currentDateTime.Now().Time().Sub(succeeded.CompletedAt)
-	if elapsed < 0 || elapsed >= taskRerunWindow {
+	// Measured from the spawn, never from now. finishSpawn runs after the spawn
+	// notification and the trigger write, and both go to the vault API, so the
+	// call can land a minute after the Job was created. Reading "now" here
+	// therefore measures bookkeeping latency: a Job that finished inside that
+	// lag yields a small positive elapsed for a spawn that happened BEFORE the
+	// success, and an ordinary run is counted as a re-run. Observed 2026-12-12:
+	// Job created 09:44:19, succeeded 09:44:45, counted as elapsed=40s at
+	// 09:45:24 — a spawn 26 s older than the success it was measured against.
+	elapsed := spawnAt.Sub(succeeded.CompletedAt)
+	if elapsed <= 0 || elapsed >= taskRerunWindow {
 		return
 	}
 	if resultStatus, _ := task.Frontmatter.String("last_result_status"); resultStatus != string(
