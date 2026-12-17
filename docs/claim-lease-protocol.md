@@ -235,9 +235,11 @@ exist, which is the defect the field is meant to catch.
 - **Absence is not an error.** Every claim written before the field existed, and
   every holder that has not spawned, carries none. A reader treats absent as "no
   Job was started", never as a read failure.
-- **Not part of the recovery identity.** Lost-response recovery still recognises
-  its own write by the `(cluster, task_id, lease_until)` triple; the marker
-  cannot destabilise that.
+- **Not part of the recovery identity.** Lost-response recovery recognises its
+  own write by the holder matching this cluster; the marker cannot destabilise
+  that. A `MarkSpawned` write whose response was lost is covered by the same
+  read-back: when the listed claim is still this holder's with a new token, the
+  listed token and lease are adopted and the marker is recorded.
 
 ## Claim state machine
 
@@ -250,11 +252,12 @@ claimed → held → renewed / recovered / lost / fenced / released
 - `claimed`: a create with empty `expected_sha` succeeded and the claim is held.
 - `held`: the manager owns the claim at a known sha and `lease_until`.
 - `renewed`: a renew compare-and-swap succeeded and a new sha was adopted.
-- `recovered`: a write that failed on the wire was read back and found to be
-  the manager's own `(cluster, task_id, lease_until)` triple.
-- `lost`: a renew returned `409`, or the read-back showed another writer, or the
-  ref was absent. The task's Job is deleted and the claim is dropped without
-  contacting git-rest.
+- `recovered`: a write that failed on the wire — or a renew that returned `409`
+  or timed out — was read back and found to be the manager's own: the listed
+  holder matches this cluster, and for a primary renew the listed token differs
+  from the held one.
+- `lost`: a renew read-back showed another holder, or the ref was absent. The
+  task's Job is deleted and the claim is dropped without contacting git-rest.
 - `fenced`: the holder could not keep the lease alive and stopped its own Job at
   or before `fenceAt`.
 - `released`: the Job ended and the claim was deleted with the held sha.
@@ -622,10 +625,19 @@ counter-pre-initialization rule. Do not copy the omission from its neighbour.
 
 ## Lost-response recovery
 
-A create, renew or takeover that fails without a `409` is read back. The writer
-recognises its own write by the exact `(cluster, task_id, lease_until)` triple
-on the listing entry whose `ref` equals `refs/<key>` — never by the sha, and
-never by a prefix match (a sibling `refs/<key>/x` is not the key). A matching
-triple adopts the listed sha (`recovered`). A renew read-back still at the held
-sha keeps the claim held (`renew_failed`); a read-back that shows another write
-or an absent ref loses the claim. A failed read-back keeps the claim held.
+A create, renew or takeover that fails without a definite answer is read back.
+That covers a create or takeover that failed on the wire, a renew that timed out
+or failed on a transport error, a renew that returned `409`, and the
+`MarkSpawned` marker write.
+
+The writer recognises its own write by the holder matching this cluster. A
+create or takeover read-back that shows this cluster as the holder adopts the
+listed lease token and lease (`recovered`). A primary renew read-back
+additionally requires the listed token to differ from the held token: a
+matching holder with a different token adopts the listed token and lease
+(`recovered`), while a matching holder with an unchanged token means the renew
+did not land and keeps the claim held (`renew_failed`). A read-back that shows
+another holder, or an absent ref, loses the claim. A failed read-back keeps the
+claim held. The same read-back covers `MarkSpawned`: when the marker write fails
+but the read-back shows this cluster as the holder with a new token, the listed
+token and lease are adopted and the marker is recorded.
