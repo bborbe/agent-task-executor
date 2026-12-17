@@ -154,4 +154,99 @@ var _ = Describe("LeaseManager read-back recovery", func() {
 		Expect(mgr.HeldClaims()).To(BeEmpty())
 		expectClaimDelta(before, snapshotClaims(), map[string]float64{"error": 1})
 	})
+
+	// A renew that landed but whose 409 response was lost must not be read as a
+	// lost lease: the read-back shows this holder with a new token, so the listed
+	// token and lease are adopted and the running Job stays alive.
+	It("recovers a renew whose 409 response was lost after the write landed", func() {
+		mgr := newTestManager("self", claim.NewClaimRefClient(fake.URL(), "", ""), job, clock)
+		held, err := mgr.Claim(ctx, "claims/task/renew-lost", "t-renew-lost")
+		Expect(err).NotTo(HaveOccurred())
+		fake.SetFault(func(req fakeRequest) *fakeFault {
+			if req.Method != http.MethodPut {
+				return nil
+			}
+			return &fakeFault{Status: http.StatusConflict, Apply: true}
+		})
+		clock.SetNow(leaseTestT0.Add(60 * libtime.Second))
+		before := snapshotClaims()
+		Expect(mgr.Tick(ctx)).To(Succeed())
+		stored, ok := fake.Ref("refs/claims/task/renew-lost")
+		Expect(ok).To(BeTrue())
+		Expect(stored.Sha).NotTo(Equal(held.LeaseToken))
+		Expect(job.DeleteCallCount("t-renew-lost")).To(Equal(0))
+		Expect(mgr.HeldClaims()).To(HaveLen(1))
+		Expect(mgr.HeldClaims()[0].LeaseToken).To(Equal(stored.Sha))
+		expectClaimDelta(before, snapshotClaims(), map[string]float64{"recovered": 1})
+	})
+
+	// A genuine lost lease still loses the claim: the seeded claim names another
+	// holder, so the read-back deletes the Job and drops the claim.
+	It("loses the claim when the renew read-back shows another holder", func() {
+		mgr := newTestManager("self", claim.NewClaimRefClient(fake.URL(), "", ""), job, clock)
+		_, err := mgr.Claim(ctx, "claims/task/renew-other", "t-renew-other")
+		Expect(err).NotTo(HaveOccurred())
+		fake.Seed(
+			"refs/claims/task/renew-other",
+			"S-other",
+			"other",
+			"t-other",
+			rfc3339(leaseTestT0.Add(claim.LeaseDuration)),
+		)
+		clock.SetNow(leaseTestT0.Add(60 * libtime.Second))
+		before := snapshotClaims()
+		Expect(mgr.Tick(ctx)).To(Succeed())
+		Expect(job.DeleteCallCount("t-renew-other")).To(Equal(1))
+		Expect(mgr.HeldClaims()).To(BeEmpty())
+		expectClaimDelta(before, snapshotClaims(), map[string]float64{"claim_lost": 1})
+	})
+
+	// MarkSpawned is covered by the same read-back: a marker write that landed
+	// but lost its response adopts the listed token, and the next renew uses it.
+	It("adopts the listed token when a MarkSpawned response is lost", func() {
+		mgr := newTestManager("self", claim.NewClaimRefClient(fake.URL(), "", ""), job, clock)
+		held, err := mgr.Claim(ctx, "claims/task/mark-lost", "t-mark-lost")
+		Expect(err).NotTo(HaveOccurred())
+		fake.SetFault(func(req fakeRequest) *fakeFault {
+			if req.Method != http.MethodPut {
+				return nil
+			}
+			return &fakeFault{Status: http.StatusInternalServerError, Apply: true}
+		})
+		Expect(mgr.MarkSpawned(ctx, "claims/task/mark-lost")).To(Succeed())
+		stored, ok := fake.Ref("refs/claims/task/mark-lost")
+		Expect(ok).To(BeTrue())
+		Expect(stored.Sha).NotTo(Equal(held.LeaseToken))
+		Expect(mgr.HeldClaims()).To(HaveLen(1))
+		Expect(mgr.HeldClaims()[0].LeaseToken).To(Equal(stored.Sha))
+
+		fake.SetFault(nil)
+		fake.ResetRequests()
+		clock.SetNow(leaseTestT0.Add(60 * libtime.Second))
+		before := snapshotClaims()
+		Expect(mgr.Tick(ctx)).To(Succeed())
+		puts := requestsMatching(fake.Requests(), http.MethodPut, "claims/task/mark-lost")
+		Expect(puts).To(HaveLen(1))
+		Expect(putExpectedSha(puts[0])).To(Equal(stored.Sha))
+		Expect(puts[0].Status).To(Equal(http.StatusOK))
+		expectClaimDelta(before, snapshotClaims(), map[string]float64{"renewed": 1})
+	})
+
+	// A marker write that failed without landing must not adopt anything: the
+	// read-back lists the unchanged token, so the error is returned and the held
+	// token stays as it was.
+	It("returns the error when a failed MarkSpawned write did not land", func() {
+		mgr := newTestManager("self", claim.NewClaimRefClient(fake.URL(), "", ""), job, clock)
+		held, err := mgr.Claim(ctx, "claims/task/mark-failed", "t-mark-failed")
+		Expect(err).NotTo(HaveOccurred())
+		fake.SetFault(func(req fakeRequest) *fakeFault {
+			if req.Method != http.MethodPut {
+				return nil
+			}
+			return &fakeFault{Status: http.StatusInternalServerError}
+		})
+		Expect(mgr.MarkSpawned(ctx, "claims/task/mark-failed")).To(HaveOccurred())
+		Expect(mgr.HeldClaims()).To(HaveLen(1))
+		Expect(mgr.HeldClaims()[0].LeaseToken).To(Equal(held.LeaseToken))
+	})
 })

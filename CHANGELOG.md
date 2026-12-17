@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: read a claim back after a renew that returns 409 or times out and adopt the listed lease token when the claim is still ours, so a landed renew whose response was lost no longer deletes the Job
+
 ## v0.72.6
 
 - fix: measure `executor_task_reruns_total` from the spawn time rather than from the moment `finishSpawn` completes its vault writes, so bookkeeping lag is no longer counted as a re-run

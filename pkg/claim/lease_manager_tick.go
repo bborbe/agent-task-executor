@@ -387,8 +387,11 @@ func (m *leaseManager) renewClaim(
 		held.leaseToken = renewed.LeaseToken
 		held.leaseUntil = renewed.LeaseUntil
 	case errors.Is(err, ErrLeaseLost):
-		m.claimLost(ctx, key, held)
-		return
+		var ok bool
+		result, ok = m.renewReadBack(ctx, held)
+		if !ok {
+			return
+		}
 	default:
 		var ok bool
 		result, ok = m.renewReadBack(ctx, held)

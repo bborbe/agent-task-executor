@@ -757,6 +757,20 @@ func (m *leaseManager) MarkSpawned(ctx context.Context, key string) error {
 		leaseSeconds(),
 	)
 	if err != nil {
+		listed, readErr := m.readBackRecovery(ctx, held.target)
+		if readErr == nil && m.heldByUs(listed) && listed.LeaseToken != held.leaseToken {
+			held.leaseToken = listed.LeaseToken
+			held.leaseUntil = listed.LeaseUntil
+			held.lastRenewAt = m.currentDateTime.Now()
+			held.spawnedAt = spawnedAt
+			glog.V(2).Infof(
+				"event=claim_spawned key=%s task=%s spawned_at=%s",
+				key,
+				held.taskID,
+				spawnedAt,
+			)
+			return nil
+		}
 		return errors.Wrapf(ctx, err, "mark claim %s spawned", key)
 	}
 	held.leaseToken = renewed.LeaseToken
