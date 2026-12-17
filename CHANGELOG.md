@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.72.7
 
 - fix: read a claim back after a renew that returns 409 or times out and adopt the listed lease token when the claim is still ours, so a landed renew whose response was lost no longer deletes the Job
 
