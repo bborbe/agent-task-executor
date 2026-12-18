@@ -959,6 +959,7 @@ func (p *resultPublisher) publishFailure(
 		TargetVault:    targetVaultFromTask(task),
 		Field:          "trigger_count",
 		Delta:          1,
+		JobName:        jobName,
 	}
 	if err := p.publishRaw(ctx, taskcmd.IncrementFrontmatterCommandOperation, incrementCmd); err != nil {
 		p.dedupe.forgetDedupe(jobName)

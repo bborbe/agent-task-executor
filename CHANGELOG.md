@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: name the failed Job on the failure path's `trigger_count` increment (`IncrementFrontmatterCommand.JobName`), so the task controller can skip a repeated synthetic-failure increment for the same `(job, task)` instead of charging two executors' duplicate publishes against the trigger cap
+
 ## v0.72.7
 
 - fix: read a claim back after a renew that returns 409 or times out and adopt the listed lease token when the claim is still ours, so a landed renew whose response was lost no longer deletes the Job
