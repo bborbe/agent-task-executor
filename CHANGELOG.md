@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.72.8
 
 - fix: name the failed Job on the failure path's `trigger_count` increment (`IncrementFrontmatterCommand.JobName`), so the task controller can skip a repeated synthetic-failure increment for the same `(job, task)` instead of charging two executors' duplicate publishes against the trigger cap
 
