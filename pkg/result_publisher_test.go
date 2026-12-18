@@ -117,45 +117,6 @@ func (p *partialFailingSyncProducer) Close() error { return nil }
 
 var _ libkafka.SyncProducer = &partialFailingSyncProducer{}
 
-// decodeUpdateFrontmatterCommand extracts the operation and UpdateFrontmatterCommand from a captured message.
-func decodeUpdateFrontmatterCommand(
-	msg *sarama.ProducerMessage,
-) (base.CommandOperation, taskcmd.UpdateFrontmatterCommand) {
-	raw, err := msg.Value.Encode()
-	Expect(err).NotTo(HaveOccurred())
-
-	var command base.Command
-	Expect(json.Unmarshal(raw, &command)).To(Succeed())
-
-	// Re-marshal the Event data and unmarshal into UpdateFrontmatterCommand.
-	dataBytes, err := json.Marshal(command.Data)
-	Expect(err).NotTo(HaveOccurred())
-
-	var cmd taskcmd.UpdateFrontmatterCommand
-	Expect(json.Unmarshal(dataBytes, &cmd)).To(Succeed())
-
-	return command.Operation, cmd
-}
-
-// decodeIncrementFrontmatterCommand extracts the operation and IncrementFrontmatterCommand from a captured message.
-func decodeIncrementFrontmatterCommand(
-	msg *sarama.ProducerMessage,
-) (base.CommandOperation, taskcmd.IncrementFrontmatterCommand) {
-	raw, err := msg.Value.Encode()
-	Expect(err).NotTo(HaveOccurred())
-
-	var command base.Command
-	Expect(json.Unmarshal(raw, &command)).To(Succeed())
-
-	dataBytes, err := json.Marshal(command.Data)
-	Expect(err).NotTo(HaveOccurred())
-
-	var cmd taskcmd.IncrementFrontmatterCommand
-	Expect(json.Unmarshal(dataBytes, &cmd)).To(Succeed())
-
-	return command.Operation, cmd
-}
-
 var _ = Describe("ResultPublisher", func() {
 	var (
 		ctx             context.Context
@@ -347,6 +308,11 @@ var _ = Describe("ResultPublisher", func() {
 				Expect(string(incCmd.TaskIdentifier)).To(Equal("test-task-2"))
 				Expect(incCmd.Field).To(Equal("trigger_count"))
 				Expect(incCmd.Delta).To(Equal(1))
+				Expect(incCmd.JobName).To(Equal("claude-20260418120000"))
+				Expect(incCmd.Validate(ctx)).To(Succeed())
+				rawMsg, encodeErr := producer.messages[1].Value.Encode()
+				Expect(encodeErr).NotTo(HaveOccurred())
+				Expect(string(rawMsg)).To(ContainSubstring(`"jobName":"claude-20260418120000"`))
 			},
 		)
 	})
@@ -1285,6 +1251,10 @@ var _ = Describe("ResultPublisher", func() {
 			Expect(string(cmd.TaskIdentifier)).To(Equal("test-task-4"))
 			Expect(cmd.Field).To(Equal("trigger_count"))
 			Expect(cmd.Delta).To(Equal(1))
+			Expect(cmd.JobName).To(BeEmpty())
+			rawMsg, encodeErr := producer.messages[0].Value.Encode()
+			Expect(encodeErr).NotTo(HaveOccurred())
+			Expect(string(rawMsg)).NotTo(ContainSubstring(`"jobName"`))
 		})
 
 		It("returns error when sender fails", func() {
