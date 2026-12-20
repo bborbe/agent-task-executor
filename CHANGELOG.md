@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.72.11
 
 - fix: bound the shared landed-marker work in `noteParkLanded` (5 s pass budget, 2 s per-marker write timeout, snapshot read bounded too). On a fresh pod the unbounded shared writes against a slow ref store spent the whole 45 s reconcile pass and aborted it with `evaluated=0` (measured 2026-12-20 17:10Z on nukedev, v0.72.10: `park_landed_marker_write_failed … context deadline exceeded` then `reconcile_aborted reason=context_cancelled` every pass)
 
