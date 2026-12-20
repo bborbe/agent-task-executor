@@ -304,7 +304,19 @@ func CreateConsumer(
 		taskEventHandler,
 		run.NewTrigger(),
 		logSamplerFactory,
+		taskConsumerOptions()...,
 	), taskEventHandler
+}
+
+// taskConsumerOptions is the option set the task event consumer is built with.
+// Auto-reset is on so a stored offset below the broker's retained oldest offset
+// resets to the fallback offset and resumes instead of failing the consumer run.
+// It is a named function so a test can assert the option reaches
+// ConsumerOptions without a live broker.
+func taskConsumerOptions() []func(*libkafka.ConsumerOptions) {
+	return []func(*libkafka.ConsumerOptions){
+		libkafka.WithAutoResetOffsetOutOfRange(true),
+	}
 }
 
 // newDeadLetterPublisher returns the durable sink a provably unprocessable task

@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **upgrade `github.com/bborbe/kafka` from v1.30.0 to v1.30.8 and opt the task event consumer into out-of-range offset self-heal.** v1.30.8 treats a stored consumer offset at or beyond the highwater mark as caught up, so the offset trigger fires at startup instead of waiting for a message that never arrives after a Kafka cutover; the consumer also now resets to the oldest retained offset and resumes when a stored offset falls below the broker's retained range, instead of failing the consumer run.
+- test: **pin the highwater trigger boundary and the out-of-range self-heal wiring.** Regression tests drive the library consumer with a fake broker client and offset manager: a stored offset equal to or beyond the highwater fires the trigger at startup, one below the highwater still waits, and the task event consumer's option set enables out-of-range auto-reset.
+
 ## v0.72.8
 
 - fix: name the failed Job on the failure path's `trigger_count` increment (`IncrementFrontmatterCommand.JobName`), so the task controller can skip a repeated synthetic-failure increment for the same `(job, task)` instead of charging two executors' duplicate publishes against the trigger cap
