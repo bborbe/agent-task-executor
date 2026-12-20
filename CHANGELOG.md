@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: bound the shared landed-marker work in `noteParkLanded` (5 s pass budget, 2 s per-marker write timeout, snapshot read bounded too). On a fresh pod the unbounded shared writes against a slow ref store spent the whole 45 s reconcile pass and aborted it with `evaluated=0` (measured 2026-12-20 17:10Z on nukedev, v0.72.10: `park_landed_marker_write_failed … context deadline exceeded` then `reconcile_aborted reason=context_cancelled` every pass)
+
 ## v0.72.10
 
 - fix: treat a park as landed only when the task was observed at a terminal phase after the publish, not when the task body carries the `## Parked` section. The controller writes the body before the frontmatter patch, and a refused patch (vault-api complete gate refusing `status: completed` for a task with no `# Results`) leaves the section on a task still at the succeeded phase — v0.72.9 read that as an operator re-arm and re-spawned the dev github-fleet-scan task (`task_rerun` at 14:51Z). The reconcile pass now records the landed signal in `TaskStore` (`noteParkLanded` / `MarkParkLanded`) and in the shared `ParkStore` (`RecordLanded` / `Landed`, `claims/park-landed/`), so a re-arm after a pod restart is not silently re-parked; a new publish clears it, and `publishPark` re-publishes the park when it was never observed landed
