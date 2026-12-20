@@ -17,6 +17,17 @@ import (
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
 )
 
+const (
+	// landedNoteBudget bounds how much of a reconcile pass noteParkLanded may
+	// spend on the shared park snapshot and landed-marker writes. The ref store
+	// is slow under load (measured 2026-12-20: PUTs timing out at 30 s), and an
+	// unbounded write loop starved the pass of its whole 45 s budget, aborting
+	// it with evaluated=0.
+	landedNoteBudget = 5 * time.Second
+	// landedMarkerWriteTimeout bounds one shared landed-marker PUT.
+	landedMarkerWriteTimeout = 2 * time.Second
+)
+
 // maxRedrivesWithoutAdvance bounds how many spawns a task may accumulate at one
 // phase:ref scope on a non-done result before the park proceeds anyway.
 //
@@ -351,6 +362,7 @@ func (h *taskEventHandler) ownedTasksNotingParkLanded(
 // earlier pod. Recorded in memory and in the shared store, so a re-arm after a
 // pod restart is not silently re-parked.
 func (h *taskEventHandler) noteParkLanded(ctx context.Context, tasks []lib.Task) {
+	deadline := time.Now().Add(landedNoteBudget)
 	var shared map[string]map[int64]claim.ParkMarker
 	sharedLoaded := false
 	loadShared := func() map[string]map[int64]claim.ParkMarker {
@@ -361,7 +373,7 @@ func (h *taskEventHandler) noteParkLanded(ctx context.Context, tasks []lib.Task)
 		return shared
 	}
 	for _, task := range tasks {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || time.Now().After(deadline) {
 			return
 		}
 		phase := task.Frontmatter.Phase()
@@ -394,7 +406,9 @@ func (h *taskEventHandler) sharedParkMarkers(
 	if store == nil {
 		return nil
 	}
-	snapshot, err := store.Snapshot(ctx)
+	readCtx, cancel := context.WithTimeout(ctx, landedNoteBudget)
+	defer cancel()
+	snapshot, err := store.Snapshot(readCtx)
 	if err != nil {
 		glog.Warningf("event=park_marker_snapshot_failed error=%v", err)
 		return nil

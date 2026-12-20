@@ -218,8 +218,10 @@ func (h *taskEventHandler) markParkLanded(
 	if store == nil {
 		return
 	}
+	writeCtx, cancel := context.WithTimeout(ctx, landedMarkerWriteTimeout)
+	defer cancel()
 	if err := store.RecordLanded(
-		ctx, string(taskID), phase, libtime.DateTime(completedAt),
+		writeCtx, string(taskID), phase, libtime.DateTime(completedAt),
 	); err != nil {
 		glog.Warningf("event=park_landed_marker_write_failed task=%s error=%v", taskID, err)
 	}
