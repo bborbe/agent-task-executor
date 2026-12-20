@@ -459,7 +459,7 @@ func TestNoteParkLandedRecordsTerminalTasksWithAParkPublished(t *testing.T) {
 	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", completedAt)
 	h.taskStore.MarkParkPublished(task.TaskIdentifier, completedAt, now.Add(-longAgo))
 
-	h.noteParkLanded([]lib.Task{task})
+	h.noteParkLanded(context.Background(), []lib.Task{task})
 
 	if !h.taskStore.ParkLanded(task.TaskIdentifier, completedAt) {
 		t.Fatal("ParkLanded = false; want true after observing the task terminal")
@@ -471,7 +471,7 @@ func TestNoteParkLandedRecordsTerminalTasksWithAParkPublished(t *testing.T) {
 	}
 	h.taskStore.MarkSucceeded(other.TaskIdentifier, "execution", completedAt)
 	h.taskStore.MarkParkPublished(other.TaskIdentifier, completedAt, now.Add(-longAgo))
-	h.noteParkLanded([]lib.Task{other})
+	h.noteParkLanded(context.Background(), []lib.Task{other})
 	if h.taskStore.ParkLanded(other.TaskIdentifier, completedAt) {
 		t.Fatal("ParkLanded = true for a task still at a working phase")
 	}

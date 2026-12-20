@@ -280,7 +280,7 @@ func (h *taskEventHandler) publishPark(
 	}
 	republished := false
 	if hasPublished {
-		if h.taskStore.ParkLanded(task.TaskIdentifier, succeeded.CompletedAt) {
+		if h.parkLandedAt(ctx, task.TaskIdentifier, succeeded.CompletedAt) {
 			// The park landed and the task was re-armed by an operator: let it spawn.
 			return false
 		}
@@ -331,9 +331,12 @@ func (h *taskEventHandler) publishPark(
 
 // ownedTasksNotingParkLanded filters the pass snapshot to this executor's vault
 // and records the park-landed observation before the candidates are gathered.
-func (h *taskEventHandler) ownedTasksNotingParkLanded(snapshot []lib.Task) []lib.Task {
+func (h *taskEventHandler) ownedTasksNotingParkLanded(
+	ctx context.Context,
+	snapshot []lib.Task,
+) []lib.Task {
 	owned := ownedTasks(snapshot, h.vaultMatcher)
-	h.noteParkLanded(owned)
+	h.noteParkLanded(ctx, owned)
 	return owned
 }
 
@@ -341,11 +344,9 @@ func (h *taskEventHandler) ownedTasksNotingParkLanded(snapshot []lib.Task) []lib
 // terminal phase, that the park published for its last success landed.
 //
 // It is the observation that separates a landed park an operator re-armed from a
-// park whose write-back never landed (see publishPark). Memory-only: the park
-// marker it pairs with is also memory-first, and a pod restart loses both
-// together, so a restarted pod re-publishes a park it cannot prove landed rather
-// than treating it as a re-arm.
-func (h *taskEventHandler) noteParkLanded(tasks []lib.Task) {
+// park whose write-back never landed (see publishPark). Recorded in memory and
+// in the shared store, so a re-arm after a pod restart is not silently re-parked.
+func (h *taskEventHandler) noteParkLanded(ctx context.Context, tasks []lib.Task) {
 	for _, task := range tasks {
 		phase := task.Frontmatter.Phase()
 		if phase == nil || !IsTerminal(*phase) {
@@ -355,7 +356,7 @@ func (h *taskEventHandler) noteParkLanded(tasks []lib.Task) {
 			continue
 		}
 		if succeeded, ok := h.taskStore.LastSucceeded(task.TaskIdentifier); ok {
-			h.taskStore.MarkParkLanded(task.TaskIdentifier, succeeded.CompletedAt)
+			h.markParkLanded(ctx, task.TaskIdentifier, succeeded.Phase, succeeded.CompletedAt)
 		}
 	}
 }

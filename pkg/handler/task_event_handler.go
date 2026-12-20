@@ -1310,7 +1310,7 @@ func (h *taskEventHandler) ReconcileOnce(ctx context.Context) error {
 	h.taskStore.PruneSucceededBefore(
 		h.currentDateTime.Now().Time().Add(-successRecordRetention),
 	)
-	owned := h.ownedTasksNotingParkLanded(snapshot)
+	owned := h.ownedTasksNotingParkLanded(passCtx, snapshot)
 	c := reconcileCounters{}
 	// Two phases, deliberately. The gather below filters every task and holds
 	// the eligible ones; the drive loop then admits them in admission order.

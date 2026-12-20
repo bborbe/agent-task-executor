@@ -20,6 +20,11 @@ const (
 	// ParkRecordPrefix is the frozen key prefix of every park marker.
 	// Changing it strands every existing marker.
 	ParkRecordPrefix = "claims/park/"
+	// ParkLandedPrefix is the frozen key prefix of the landed marker: a park
+	// that was observed to have landed (the task read a terminal phase after
+	// the park went out). It travels beside the park record under its own
+	// prefix so it cannot collide with a park, success, streak or claim ref.
+	ParkLandedPrefix = "claims/park-landed/"
 	// ParkRecordCluster is the sentinel cluster field on every park ref.
 	// git-rest refuses an empty cluster, and this value must never equal a
 	// real executor cluster name.
@@ -80,6 +85,23 @@ type ParkStore interface {
 		ctx context.Context,
 		taskID string,
 	) (libtime.DateTime, bool, error)
+	// RecordLanded stores that the park published for the success completed at
+	// completedAt was observed to have landed (the task read a terminal phase
+	// after the publish), keyed by the completion, so a restarted pod or a peer
+	// cluster reads the same signal instead of re-parking a re-armed task.
+	RecordLanded(
+		ctx context.Context,
+		taskID string,
+		phase string,
+		completedAt libtime.DateTime,
+	) error
+	// Landed reports whether a live landed marker exists for the success
+	// completed at completedAt.
+	Landed(
+		ctx context.Context,
+		taskID string,
+		completedAt libtime.DateTime,
+	) (bool, error)
 }
 
 // NewParkStore creates a ParkStore over refClient. retention is how long a
@@ -112,6 +134,22 @@ func parseParkRef(ref string) (taskID string, phase string, at libtime.DateTime,
 	key := strings.TrimPrefix(ref, "refs/")
 	parts := strings.Split(key, "/")
 	if len(parts) != 5 || parts[0] != "claims" || parts[1] != "park" {
+		return "", "", libtime.DateTime{}, false
+	}
+	unix, err := strconv.ParseInt(parts[4], 10, 64)
+	if err != nil || unix < 1 {
+		return "", "", libtime.DateTime{}, false
+	}
+	return parts[2], parts[3], libtime.DateTime(time.Unix(unix, 0).UTC()), true
+}
+
+// parseParkLandedRef parses a full ref
+// ("refs/claims/park-landed/<taskid>/<phase>/<unix>"). Same shape as
+// parseParkRef under the landed prefix.
+func parseParkLandedRef(ref string) (taskID string, phase string, at libtime.DateTime, ok bool) {
+	key := strings.TrimPrefix(ref, "refs/")
+	parts := strings.Split(key, "/")
+	if len(parts) != 5 || parts[0] != "claims" || parts[1] != "park-landed" {
 		return "", "", libtime.DateTime{}, false
 	}
 	unix, err := strconv.ParseInt(parts[4], 10, 64)
@@ -260,6 +298,82 @@ func (s *parkStore) LatestPublishedAt(
 		}
 	}
 	return latest, found, nil
+}
+
+// RecordLanded stores one landed marker for the success completed at
+// completedAt. The lease carries now+retention; Landed only accepts a live one.
+func (s *parkStore) RecordLanded(
+	ctx context.Context,
+	taskID string,
+	phase string,
+	completedAt libtime.DateTime,
+) error {
+	component := RedriveStreakPhaseComponent(phase)
+	if err := validateClaimComponent(ctx, "task id", taskID); err != nil {
+		return err
+	}
+	if err := validateClaimComponent(ctx, "phase", component); err != nil {
+		return err
+	}
+	key := ParkLandedPrefix + taskID + "/" + component + "/" +
+		strconv.FormatInt(completedAt.Time().Unix(), 10)
+	_, err := s.refClient.Put(
+		ctx,
+		key,
+		"",
+		ParkRecordCluster,
+		taskID,
+		s.currentDateTime.Now().Add(s.retention),
+	)
+	if err != nil && !stderrors.Is(err, ErrLeaseConflict) {
+		return errors.Wrapf(
+			ctx, err, "record park landed for task %s at phase %s", taskID, component,
+		)
+	}
+	return nil
+}
+
+// Landed reports whether a live landed marker exists for the success completed
+// at completedAt.
+func (s *parkStore) Landed(
+	ctx context.Context,
+	taskID string,
+	completedAt libtime.DateTime,
+) (bool, error) {
+	if err := validateClaimComponent(ctx, "task id", taskID); err != nil {
+		return false, err
+	}
+	refs, err := redriveListForTask(ctx, s.refClient, ParkLandedPrefix, taskID)
+	if err != nil {
+		return false, errors.Wrapf(
+			ctx, err, "list park landed records for task %s", taskID,
+		)
+	}
+	now := s.currentDateTime.Now()
+	for _, ref := range refs {
+		refTaskID, _, at, ok := parseParkLandedRef(ref.Ref)
+		if !ok || refTaskID != taskID {
+			continue
+		}
+		if at.Time().Unix() != completedAt.Time().Unix() {
+			continue
+		}
+		leaseUntil, parseErr := libtime.ParseDateTime(ctx, ref.LeaseUntil)
+		if parseErr != nil {
+			glog.Warningf(
+				"event=park_landed_lease_unparsed ref=%s lease_until=%q error=%v",
+				ref.Ref,
+				ref.LeaseUntil,
+				parseErr,
+			)
+			continue
+		}
+		if !now.Time().Before(leaseUntil.Time()) {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // keepOnly removes the park markers of taskID whose completion is strictly
