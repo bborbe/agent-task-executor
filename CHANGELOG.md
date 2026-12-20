@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
-- fix: re-publish a succeeded task's park when its write-back never landed, instead of treating the task as operator re-armed once the grace expires. `parkSucceededWithoutPhaseMove` now checks the fresh task body for the `## Parked` reason line the park writes; without it the park never landed (vault API `PUT /api/v1/tasks/<id>/content` timed out on vault-api-openclaw 2026-12-20), so the park is re-published and the spawn held rather than spawning a re-run every `defaultRespawnGracePeriod` (900 s) and firing `TaskRerun`
+- fix: re-publish a succeeded task's park when its write-back never landed, instead of treating the task as operator re-armed once the grace expires. `parkSucceededWithoutPhaseMove` now checks the fresh task body for the `## Parked` reason line the park writes; without it the park never landed (vault API `PUT /api/v1/tasks/<id>/content` timed out on vault-api-openclaw 2026-12-20), so the park is re-published and the spawn held rather than spawning a re-run every `defaultRespawnGracePeriod` (900 s) and firing `TaskRerun`. `parkPublishedAt` now returns the later of the shared and in-memory publish time, so a re-publish restarts its write-back window even though the shared marker is keyed by completion and keeps the first publish time
 
 ## v0.72.8
 

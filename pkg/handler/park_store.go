@@ -56,20 +56,42 @@ func (h *taskEventHandler) parkStore() claim.ParkStore {
 // through to memory: a store that cannot be read is not evidence that no park
 // went out, and treating it as one would re-publish the park the marker exists
 // to suppress.
+//
+// The later of the two wins, for the same reason latestParkPublishedAt takes the
+// later: a re-publish for the same completion cannot move the shared marker —
+// Record is keyed by the completion and an existing key is a lease conflict it
+// ignores — so the shared store keeps the FIRST publish time while memory holds
+// the newer one. Returning the shared hit alone would release the re-published
+// park's write-back window immediately and re-publish on every reconcile pass.
 func (h *taskEventHandler) parkPublishedAt(
 	ctx context.Context,
 	taskID lib.TaskIdentifier,
 	completedAt time.Time,
 ) (time.Time, bool) {
+	var shared time.Time
+	sharedOK := false
 	if store := h.parkStore(); store != nil {
 		at, ok, err := store.PublishedAt(ctx, string(taskID), libtime.DateTime(completedAt))
 		if err != nil {
 			glog.Warningf("event=park_marker_read_failed task=%s error=%v", taskID, err)
 		} else if ok {
-			return at.Time(), true
+			shared = at.Time()
+			sharedOK = true
 		}
 	}
-	return h.taskStore.ParkPublishedAt(taskID, completedAt)
+	memory, memoryOK := h.taskStore.ParkPublishedAt(taskID, completedAt)
+	switch {
+	case sharedOK && memoryOK:
+		if memory.After(shared) {
+			return memory, true
+		}
+		return shared, true
+	case sharedOK:
+		return shared, true
+	case memoryOK:
+		return memory, true
+	}
+	return time.Time{}, false
 }
 
 // latestParkPublishedAt returns when the task's most recent park went out, from
