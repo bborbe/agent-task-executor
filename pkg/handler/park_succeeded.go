@@ -13,6 +13,7 @@ import (
 	"github.com/golang/glog"
 
 	"github.com/bborbe/agent-task-executor/pkg"
+	"github.com/bborbe/agent-task-executor/pkg/claim"
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
 )
 
@@ -344,21 +345,61 @@ func (h *taskEventHandler) ownedTasksNotingParkLanded(
 // terminal phase, that the park published for its last success landed.
 //
 // It is the observation that separates a landed park an operator re-armed from a
-// park whose write-back never landed (see publishPark). Recorded in memory and
-// in the shared store, so a re-arm after a pod restart is not silently re-parked.
+// park whose write-back never landed (see publishPark). The park marker is read
+// from memory first and from the shared store's per-pass snapshot otherwise, so
+// a restarted pod still records the landed signal for a task parked by an
+// earlier pod. Recorded in memory and in the shared store, so a re-arm after a
+// pod restart is not silently re-parked.
 func (h *taskEventHandler) noteParkLanded(ctx context.Context, tasks []lib.Task) {
+	var shared map[string]map[int64]claim.ParkMarker
+	sharedLoaded := false
+	loadShared := func() map[string]map[int64]claim.ParkMarker {
+		if !sharedLoaded {
+			sharedLoaded = true
+			shared = h.sharedParkMarkers(ctx)
+		}
+		return shared
+	}
 	for _, task := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
 		phase := task.Frontmatter.Phase()
 		if phase == nil || !IsTerminal(*phase) {
 			continue
 		}
-		if _, published := h.taskStore.LatestParkPublishedAt(task.TaskIdentifier); !published {
+		if completedAt, ok := h.taskStore.LatestParkCompletedAt(task.TaskIdentifier); ok {
+			if !h.taskStore.ParkLanded(task.TaskIdentifier, completedAt) {
+				h.markParkLanded(ctx, task.TaskIdentifier, string(*phase), completedAt)
+			}
 			continue
 		}
-		if succeeded, ok := h.taskStore.LastSucceeded(task.TaskIdentifier); ok {
-			h.markParkLanded(ctx, task.TaskIdentifier, succeeded.Phase, succeeded.CompletedAt)
+		for unix := range loadShared()[string(task.TaskIdentifier)] {
+			completedAt := time.Unix(unix, 0).UTC()
+			if h.taskStore.ParkLanded(task.TaskIdentifier, completedAt) {
+				continue
+			}
+			h.markParkLanded(ctx, task.TaskIdentifier, string(*phase), completedAt)
 		}
 	}
+}
+
+// sharedParkMarkers returns every live park marker from the shared store, one
+// list per call. Nil when no store is configured or the read fails; the memory
+// path still runs.
+func (h *taskEventHandler) sharedParkMarkers(
+	ctx context.Context,
+) map[string]map[int64]claim.ParkMarker {
+	store := h.parkStore()
+	if store == nil {
+		return nil
+	}
+	snapshot, err := store.Snapshot(ctx)
+	if err != nil {
+		glog.Warningf("event=park_marker_snapshot_failed error=%v", err)
+		return nil
+	}
+	return snapshot
 }
 
 // holdParkGrace reports whether a park published for this task inside the

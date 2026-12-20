@@ -74,6 +74,31 @@ func (s *fakeParkStore) RecordLanded(
 	return nil
 }
 
+// Snapshot returns the seeded park markers, mirroring the real store's one list
+// over the park prefix.
+func (s *fakeParkStore) Snapshot(
+	_ context.Context,
+) (map[string]map[int64]claim.ParkMarker, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readErr != nil {
+		return nil, s.readErr
+	}
+	out := map[string]map[int64]claim.ParkMarker{}
+	for taskID, byCompletion := range s.records {
+		for unix, publishedAt := range byCompletion {
+			if out[taskID] == nil {
+				out[taskID] = map[int64]claim.ParkMarker{}
+			}
+			out[taskID][unix] = claim.ParkMarker{
+				Phase:       "execution",
+				PublishedAt: libtime.DateTime(publishedAt),
+			}
+		}
+	}
+	return out, nil
+}
+
 // Landed reports whether a landed marker exists for the completion.
 func (s *fakeParkStore) Landed(
 	_ context.Context,
@@ -256,6 +281,29 @@ func TestParkMarkerRecordedParkSuppressesRepublish(t *testing.T) {
 	}
 	if got := strings.Count(out, "event=parked_succeeded"); got != 0 {
 		t.Fatalf("parked_succeeded lines = %d; want 0 (no frontmatter write)", got)
+	}
+}
+
+// A restarted pod whose memory is empty still records the landed signal for a
+// terminal task parked by an earlier pod, reading the shared park snapshot.
+func TestNoteParkLandedRecordsFromTheSharedSnapshotOnAFreshPod(t *testing.T) {
+	store := newFakeParkStore()
+	h, _, task, now := newParkMarkerHandler(t, store)
+	completedAt := now.Add(-longAgo)
+	store.seed(string(task.TaskIdentifier), completedAt, now.Add(-longAgo))
+	terminal := task
+	terminal.Frontmatter["phase"] = "done"
+
+	h.noteParkLanded(context.Background(), []lib.Task{terminal})
+
+	if !h.taskStore.ParkLanded(terminal.TaskIdentifier, completedAt) {
+		t.Fatal("ParkLanded = false; want true from the shared park snapshot")
+	}
+	landed, err := store.Landed(
+		context.Background(), string(terminal.TaskIdentifier), libtime.DateTime(completedAt),
+	)
+	if err != nil || !landed {
+		t.Fatalf("shared landed marker = (%t, %v); want recorded", landed, err)
 	}
 }
 

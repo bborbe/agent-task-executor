@@ -102,6 +102,18 @@ type ParkStore interface {
 		taskID string,
 		completedAt libtime.DateTime,
 	) (bool, error)
+	// Snapshot returns every live park marker as taskID → completion unix
+	// seconds → marker, from ONE list over the park prefix. The reconcile pass
+	// uses it to see which terminal tasks were parked by an earlier pod, whose
+	// per-pod memory is gone.
+	Snapshot(ctx context.Context) (map[string]map[int64]ParkMarker, error)
+}
+
+// ParkMarker is one live park marker: the phase component it was recorded at
+// and when the park was published.
+type ParkMarker struct {
+	Phase       string
+	PublishedAt libtime.DateTime
 }
 
 // NewParkStore creates a ParkStore over refClient. retention is how long a
@@ -298,6 +310,41 @@ func (s *parkStore) LatestPublishedAt(
 		}
 	}
 	return latest, found, nil
+}
+
+// Snapshot returns every live park marker, one list over the park prefix.
+func (s *parkStore) Snapshot(ctx context.Context) (map[string]map[int64]ParkMarker, error) {
+	refs, err := s.refClient.List(ctx, ParkRecordPrefix)
+	if err != nil {
+		return nil, errors.Wrapf(ctx, err, "list park markers")
+	}
+	now := s.currentDateTime.Now()
+	out := map[string]map[int64]ParkMarker{}
+	for _, ref := range refs {
+		taskID, phase, at, ok := parseParkRef(ref.Ref)
+		if !ok {
+			continue
+		}
+		leaseUntil, parseErr := libtime.ParseDateTime(ctx, ref.LeaseUntil)
+		if parseErr != nil {
+			glog.Warningf(
+				"event=park_record_lease_unparsed ref=%s lease_until=%q error=%v",
+				ref.Ref, ref.LeaseUntil, parseErr,
+			)
+			continue
+		}
+		if !now.Time().Before(leaseUntil.Time()) {
+			continue
+		}
+		if out[taskID] == nil {
+			out[taskID] = map[int64]ParkMarker{}
+		}
+		out[taskID][at.Time().Unix()] = ParkMarker{
+			Phase:       phase,
+			PublishedAt: libtime.DateTime(leaseUntil.Time().Add(-s.retention.Duration())),
+		}
+	}
+	return out, nil
 }
 
 // RecordLanded stores one landed marker for the success completed at

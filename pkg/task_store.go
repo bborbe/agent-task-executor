@@ -140,6 +140,18 @@ func (s *TaskStore) ParkPublishedAt(
 	return record.PublishedAt, true
 }
 
+// LatestParkCompletedAt returns the completion time of the park most recently
+// published for the task, and whether one is recorded.
+func (s *TaskStore) LatestParkCompletedAt(id lib.TaskIdentifier) (time.Time, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	record, ok := s.parked[id]
+	if !ok {
+		return time.Time{}, false
+	}
+	return record.CompletedAt, true
+}
+
 // LatestParkPublishedAt returns when the task's most recent park went out,
 // regardless of which success it acted on, and whether one is recorded.
 //
