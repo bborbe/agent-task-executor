@@ -28,12 +28,89 @@ import (
 type fakeParkStore struct {
 	mu       sync.Mutex
 	records  map[string]map[int64]time.Time
+	landed   map[string]map[int64]bool
 	readErr  error
 	writeErr error
 }
 
 func newFakeParkStore() *fakeParkStore {
-	return &fakeParkStore{records: map[string]map[int64]time.Time{}}
+	return &fakeParkStore{
+		records: map[string]map[int64]time.Time{},
+		landed:  map[string]map[int64]bool{},
+	}
+}
+
+// seedLanded records a landed marker without going through the failure knobs,
+// so a spec can model a marker written before a pod restart.
+func (s *fakeParkStore) seedLanded(taskID string, completedAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	byCompletion := s.landed[taskID]
+	if byCompletion == nil {
+		byCompletion = map[int64]bool{}
+		s.landed[taskID] = byCompletion
+	}
+	byCompletion[completedAt.Unix()] = true
+}
+
+// RecordLanded stores a landed marker for the completion.
+func (s *fakeParkStore) RecordLanded(
+	_ context.Context,
+	taskID string,
+	_ string,
+	completedAt libtime.DateTime,
+) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.writeErr != nil {
+		return s.writeErr
+	}
+	byCompletion := s.landed[taskID]
+	if byCompletion == nil {
+		byCompletion = map[int64]bool{}
+		s.landed[taskID] = byCompletion
+	}
+	byCompletion[completedAt.Time().Unix()] = true
+	return nil
+}
+
+// Snapshot returns the seeded park markers, mirroring the real store's one list
+// over the park prefix.
+func (s *fakeParkStore) Snapshot(
+	_ context.Context,
+) (map[string]map[int64]claim.ParkMarker, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readErr != nil {
+		return nil, s.readErr
+	}
+	out := map[string]map[int64]claim.ParkMarker{}
+	for taskID, byCompletion := range s.records {
+		for unix, publishedAt := range byCompletion {
+			if out[taskID] == nil {
+				out[taskID] = map[int64]claim.ParkMarker{}
+			}
+			out[taskID][unix] = claim.ParkMarker{
+				Phase:       "execution",
+				PublishedAt: libtime.DateTime(publishedAt),
+			}
+		}
+	}
+	return out, nil
+}
+
+// Landed reports whether a landed marker exists for the completion.
+func (s *fakeParkStore) Landed(
+	_ context.Context,
+	taskID string,
+	completedAt libtime.DateTime,
+) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readErr != nil {
+		return false, s.readErr
+	}
+	return s.landed[taskID][completedAt.Time().Unix()], nil
 }
 
 // seed records a published park without going through the failure knobs, so a
@@ -187,12 +264,9 @@ func TestParkMarkerRecordedParkSuppressesRepublish(t *testing.T) {
 	h, publisher, task, now := newParkMarkerHandler(t, store)
 	completedAt := now.Add(-longAgo)
 	// A park published past the write-back grace, with the handler's memory empty,
-	// and landed: the fresh body carries the parked reason line the park wrote.
+	// and observed landed (the reconcile saw the task terminal after the publish).
 	store.seed(string(task.TaskIdentifier), completedAt, now.Add(-longAgo))
-	task.Content = lib.TaskContent(
-		"Tags: [[Task]]\n\n## Parked\n\n- **Reason:** parked_succeeded\n",
-	)
-	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+	h.taskStore.MarkParkLanded(task.TaskIdentifier, completedAt)
 
 	var parked bool
 	out := captureGlogStderr(t, func() {
@@ -207,6 +281,49 @@ func TestParkMarkerRecordedParkSuppressesRepublish(t *testing.T) {
 	}
 	if got := strings.Count(out, "event=parked_succeeded"); got != 0 {
 		t.Fatalf("parked_succeeded lines = %d; want 0 (no frontmatter write)", got)
+	}
+}
+
+// A restarted pod whose memory is empty still records the landed signal for a
+// terminal task parked by an earlier pod, reading the shared park snapshot.
+func TestNoteParkLandedRecordsFromTheSharedSnapshotOnAFreshPod(t *testing.T) {
+	store := newFakeParkStore()
+	h, _, task, now := newParkMarkerHandler(t, store)
+	completedAt := now.Add(-longAgo)
+	store.seed(string(task.TaskIdentifier), completedAt, now.Add(-longAgo))
+	terminal := task
+	terminal.Frontmatter["phase"] = "done"
+
+	h.noteParkLanded(context.Background(), []lib.Task{terminal})
+
+	if !h.taskStore.ParkLanded(terminal.TaskIdentifier, completedAt) {
+		t.Fatal("ParkLanded = false; want true from the shared park snapshot")
+	}
+	landed, err := store.Landed(
+		context.Background(), string(terminal.TaskIdentifier), libtime.DateTime(completedAt),
+	)
+	if err != nil || !landed {
+		t.Fatalf("shared landed marker = (%t, %v); want recorded", landed, err)
+	}
+}
+
+// A fresh pod (memory empty) must read the shared landed marker, so a re-arm
+// after a pod restart is not silently re-parked.
+func TestParkMarkerSharedLandedMarkerLetsAReArmSpawnAfterRestart(t *testing.T) {
+	store := newFakeParkStore()
+	h, publisher, task, now := newParkMarkerHandler(t, store)
+	completedAt := now.Add(-longAgo)
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", completedAt)
+	store.seed(string(task.TaskIdentifier), completedAt, now.Add(-longAgo))
+	store.seedLanded(string(task.TaskIdentifier), completedAt)
+
+	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal(
+			"re-armed task was suppressed after restart; the shared landed marker says it landed",
+		)
+	}
+	if got := len(publisher.parkedSucceeded); got != 0 {
+		t.Fatalf("park count = %d; want 0", got)
 	}
 }
 

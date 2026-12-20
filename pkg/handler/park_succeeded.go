@@ -6,15 +6,14 @@ package handler
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	lib "github.com/bborbe/agent"
-	"github.com/bborbe/agent/delivery"
 	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/golang/glog"
 
 	"github.com/bborbe/agent-task-executor/pkg"
+	"github.com/bborbe/agent-task-executor/pkg/claim"
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
 )
 
@@ -249,15 +248,17 @@ func (h *taskEventHandler) parkSucceededWithoutPhaseMove(
 // write-back window is open: inside it the controller has not applied the park
 // yet, so suppress. Past the window the task still reading this phase has two
 // meanings: the park landed and an operator re-armed the task — the documented
-// way out of the terminal park — or the park write-back never landed (the vault
-// API timed out or the content write was lost). The fresh task content tells
-// them apart: a landed park wrote its "## Parked" reason line, which the next
-// spawn supersedes. Without that line the park never landed, so re-publish it
-// and hold the spawn; treating it as a re-arm is what let a succeeded task
-// re-run every grace period (measured 2026-12-20 on vault-api-openclaw:
-// `PUT /api/v1/tasks/<id>/content` context deadline exceeded, `write file
-// lock: context canceled`, while git-rest pushes retried on claim-ref
-// conflicts).
+// way out of the terminal park — or the park write-back never landed. The body
+// cannot tell them apart: the controller writes the "## Parked" body section
+// before the frontmatter patch, and a refused patch leaves the section behind on
+// a task that is still at the succeeded phase (measured 2026-12-20 on
+// vault-api-openclaw: the vault API's complete gate refused the park's
+// `status: completed` for a task with no `# Results`, so the body landed and the
+// task stayed at execution). The landed signal is therefore the task having been
+// OBSERVED at a terminal phase after the park went out — recorded by the
+// reconcile pass (noteParkLanded). Absent that observation the park never
+// landed: re-publish it and hold the spawn; treating it as a re-arm is what let
+// a succeeded task re-run every grace period.
 func (h *taskEventHandler) publishPark(
 	ctx context.Context,
 	task lib.Task,
@@ -280,7 +281,7 @@ func (h *taskEventHandler) publishPark(
 	}
 	republished := false
 	if hasPublished {
-		if parkLanded(current, parkReason(parkedAtCap)) {
+		if h.parkLandedAt(ctx, task.TaskIdentifier, succeeded.CompletedAt) {
 			// The park landed and the task was re-armed by an operator: let it spawn.
 			return false
 		}
@@ -329,24 +330,76 @@ func (h *taskEventHandler) publishPark(
 	return true
 }
 
-// parkReason returns the "## Parked" reason line the park being published
-// writes, so the landed check names the park that actually went out.
-func parkReason(parkedAtCap bool) string {
-	if parkedAtCap {
-		return pkg.ParkReasonRedriveCap
-	}
-	return pkg.ParkReasonSucceeded
+// ownedTasksNotingParkLanded filters the pass snapshot to this executor's vault
+// and records the park-landed observation before the candidates are gathered.
+func (h *taskEventHandler) ownedTasksNotingParkLanded(
+	ctx context.Context,
+	snapshot []lib.Task,
+) []lib.Task {
+	owned := ownedTasks(snapshot, h.vaultMatcher)
+	h.noteParkLanded(ctx, owned)
+	return owned
 }
 
-// parkLanded reports whether the fresh task content carries the "## Parked"
-// section naming reason — the marker a successful park write-back leaves in
-// the body. The next spawn supersedes the section to its own reason line, so a
-// task re-armed and spawned since the park no longer reads as landed for a new
-// park.
-func parkLanded(task lib.Task, reason string) bool {
-	content := string(task.Content)
-	return delivery.HasSection(content, "## Parked") &&
-		strings.Contains(content, "- **Reason:** "+reason)
+// noteParkLanded records, for every owned task the reconcile pass sees at a
+// terminal phase, that the park published for its last success landed.
+//
+// It is the observation that separates a landed park an operator re-armed from a
+// park whose write-back never landed (see publishPark). The park marker is read
+// from memory first and from the shared store's per-pass snapshot otherwise, so
+// a restarted pod still records the landed signal for a task parked by an
+// earlier pod. Recorded in memory and in the shared store, so a re-arm after a
+// pod restart is not silently re-parked.
+func (h *taskEventHandler) noteParkLanded(ctx context.Context, tasks []lib.Task) {
+	var shared map[string]map[int64]claim.ParkMarker
+	sharedLoaded := false
+	loadShared := func() map[string]map[int64]claim.ParkMarker {
+		if !sharedLoaded {
+			sharedLoaded = true
+			shared = h.sharedParkMarkers(ctx)
+		}
+		return shared
+	}
+	for _, task := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
+		phase := task.Frontmatter.Phase()
+		if phase == nil || !IsTerminal(*phase) {
+			continue
+		}
+		if completedAt, ok := h.taskStore.LatestParkCompletedAt(task.TaskIdentifier); ok {
+			if !h.taskStore.ParkLanded(task.TaskIdentifier, completedAt) {
+				h.markParkLanded(ctx, task.TaskIdentifier, string(*phase), completedAt)
+			}
+			continue
+		}
+		for unix := range loadShared()[string(task.TaskIdentifier)] {
+			completedAt := time.Unix(unix, 0).UTC()
+			if h.taskStore.ParkLanded(task.TaskIdentifier, completedAt) {
+				continue
+			}
+			h.markParkLanded(ctx, task.TaskIdentifier, string(*phase), completedAt)
+		}
+	}
+}
+
+// sharedParkMarkers returns every live park marker from the shared store, one
+// list per call. Nil when no store is configured or the read fails; the memory
+// path still runs.
+func (h *taskEventHandler) sharedParkMarkers(
+	ctx context.Context,
+) map[string]map[int64]claim.ParkMarker {
+	store := h.parkStore()
+	if store == nil {
+		return nil
+	}
+	snapshot, err := store.Snapshot(ctx)
+	if err != nil {
+		glog.Warningf("event=park_marker_snapshot_failed error=%v", err)
+		return nil
+	}
+	return snapshot
 }
 
 // holdParkGrace reports whether a park published for this task inside the

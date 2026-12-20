@@ -10,6 +10,21 @@ import (
 )
 
 type FakeParkStore struct {
+	LandedStub        func(context.Context, string, time.DateTime) (bool, error)
+	landedMutex       sync.RWMutex
+	landedArgsForCall []struct {
+		arg1 context.Context
+		arg2 string
+		arg3 time.DateTime
+	}
+	landedReturns struct {
+		result1 bool
+		result2 error
+	}
+	landedReturnsOnCall map[int]struct {
+		result1 bool
+		result2 error
+	}
 	LatestPublishedAtStub        func(context.Context, string) (time.DateTime, bool, error)
 	latestPublishedAtMutex       sync.RWMutex
 	latestPublishedAtArgsForCall []struct {
@@ -58,8 +73,101 @@ type FakeParkStore struct {
 	recordReturnsOnCall map[int]struct {
 		result1 error
 	}
+	RecordLandedStub        func(context.Context, string, string, time.DateTime) error
+	recordLandedMutex       sync.RWMutex
+	recordLandedArgsForCall []struct {
+		arg1 context.Context
+		arg2 string
+		arg3 string
+		arg4 time.DateTime
+	}
+	recordLandedReturns struct {
+		result1 error
+	}
+	recordLandedReturnsOnCall map[int]struct {
+		result1 error
+	}
+	SnapshotStub        func(context.Context) (map[string]map[int64]claim.ParkMarker, error)
+	snapshotMutex       sync.RWMutex
+	snapshotArgsForCall []struct {
+		arg1 context.Context
+	}
+	snapshotReturns struct {
+		result1 map[string]map[int64]claim.ParkMarker
+		result2 error
+	}
+	snapshotReturnsOnCall map[int]struct {
+		result1 map[string]map[int64]claim.ParkMarker
+		result2 error
+	}
 	invocations      map[string][][]interface{}
 	invocationsMutex sync.RWMutex
+}
+
+func (fake *FakeParkStore) Landed(arg1 context.Context, arg2 string, arg3 time.DateTime) (bool, error) {
+	fake.landedMutex.Lock()
+	ret, specificReturn := fake.landedReturnsOnCall[len(fake.landedArgsForCall)]
+	fake.landedArgsForCall = append(fake.landedArgsForCall, struct {
+		arg1 context.Context
+		arg2 string
+		arg3 time.DateTime
+	}{arg1, arg2, arg3})
+	stub := fake.LandedStub
+	fakeReturns := fake.landedReturns
+	fake.recordInvocation("Landed", []interface{}{arg1, arg2, arg3})
+	fake.landedMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeParkStore) LandedCallCount() int {
+	fake.landedMutex.RLock()
+	defer fake.landedMutex.RUnlock()
+	return len(fake.landedArgsForCall)
+}
+
+func (fake *FakeParkStore) LandedCalls(stub func(context.Context, string, time.DateTime) (bool, error)) {
+	fake.landedMutex.Lock()
+	defer fake.landedMutex.Unlock()
+	fake.LandedStub = stub
+}
+
+func (fake *FakeParkStore) LandedArgsForCall(i int) (context.Context, string, time.DateTime) {
+	fake.landedMutex.RLock()
+	defer fake.landedMutex.RUnlock()
+	argsForCall := fake.landedArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+}
+
+func (fake *FakeParkStore) LandedReturns(result1 bool, result2 error) {
+	fake.landedMutex.Lock()
+	defer fake.landedMutex.Unlock()
+	fake.LandedStub = nil
+	fake.landedReturns = struct {
+		result1 bool
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeParkStore) LandedReturnsOnCall(i int, result1 bool, result2 error) {
+	fake.landedMutex.Lock()
+	defer fake.landedMutex.Unlock()
+	fake.LandedStub = nil
+	if fake.landedReturnsOnCall == nil {
+		fake.landedReturnsOnCall = make(map[int]struct {
+			result1 bool
+			result2 error
+		})
+	}
+	fake.landedReturnsOnCall[i] = struct {
+		result1 bool
+		result2 error
+	}{result1, result2}
 }
 
 func (fake *FakeParkStore) LatestPublishedAt(arg1 context.Context, arg2 string) (time.DateTime, bool, error) {
@@ -262,6 +370,134 @@ func (fake *FakeParkStore) RecordReturnsOnCall(i int, result1 error) {
 	fake.recordReturnsOnCall[i] = struct {
 		result1 error
 	}{result1}
+}
+
+func (fake *FakeParkStore) RecordLanded(arg1 context.Context, arg2 string, arg3 string, arg4 time.DateTime) error {
+	fake.recordLandedMutex.Lock()
+	ret, specificReturn := fake.recordLandedReturnsOnCall[len(fake.recordLandedArgsForCall)]
+	fake.recordLandedArgsForCall = append(fake.recordLandedArgsForCall, struct {
+		arg1 context.Context
+		arg2 string
+		arg3 string
+		arg4 time.DateTime
+	}{arg1, arg2, arg3, arg4})
+	stub := fake.RecordLandedStub
+	fakeReturns := fake.recordLandedReturns
+	fake.recordInvocation("RecordLanded", []interface{}{arg1, arg2, arg3, arg4})
+	fake.recordLandedMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3, arg4)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeParkStore) RecordLandedCallCount() int {
+	fake.recordLandedMutex.RLock()
+	defer fake.recordLandedMutex.RUnlock()
+	return len(fake.recordLandedArgsForCall)
+}
+
+func (fake *FakeParkStore) RecordLandedCalls(stub func(context.Context, string, string, time.DateTime) error) {
+	fake.recordLandedMutex.Lock()
+	defer fake.recordLandedMutex.Unlock()
+	fake.RecordLandedStub = stub
+}
+
+func (fake *FakeParkStore) RecordLandedArgsForCall(i int) (context.Context, string, string, time.DateTime) {
+	fake.recordLandedMutex.RLock()
+	defer fake.recordLandedMutex.RUnlock()
+	argsForCall := fake.recordLandedArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+}
+
+func (fake *FakeParkStore) RecordLandedReturns(result1 error) {
+	fake.recordLandedMutex.Lock()
+	defer fake.recordLandedMutex.Unlock()
+	fake.RecordLandedStub = nil
+	fake.recordLandedReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeParkStore) RecordLandedReturnsOnCall(i int, result1 error) {
+	fake.recordLandedMutex.Lock()
+	defer fake.recordLandedMutex.Unlock()
+	fake.RecordLandedStub = nil
+	if fake.recordLandedReturnsOnCall == nil {
+		fake.recordLandedReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.recordLandedReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeParkStore) Snapshot(arg1 context.Context) (map[string]map[int64]claim.ParkMarker, error) {
+	fake.snapshotMutex.Lock()
+	ret, specificReturn := fake.snapshotReturnsOnCall[len(fake.snapshotArgsForCall)]
+	fake.snapshotArgsForCall = append(fake.snapshotArgsForCall, struct {
+		arg1 context.Context
+	}{arg1})
+	stub := fake.SnapshotStub
+	fakeReturns := fake.snapshotReturns
+	fake.recordInvocation("Snapshot", []interface{}{arg1})
+	fake.snapshotMutex.Unlock()
+	if stub != nil {
+		return stub(arg1)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeParkStore) SnapshotCallCount() int {
+	fake.snapshotMutex.RLock()
+	defer fake.snapshotMutex.RUnlock()
+	return len(fake.snapshotArgsForCall)
+}
+
+func (fake *FakeParkStore) SnapshotCalls(stub func(context.Context) (map[string]map[int64]claim.ParkMarker, error)) {
+	fake.snapshotMutex.Lock()
+	defer fake.snapshotMutex.Unlock()
+	fake.SnapshotStub = stub
+}
+
+func (fake *FakeParkStore) SnapshotArgsForCall(i int) context.Context {
+	fake.snapshotMutex.RLock()
+	defer fake.snapshotMutex.RUnlock()
+	argsForCall := fake.snapshotArgsForCall[i]
+	return argsForCall.arg1
+}
+
+func (fake *FakeParkStore) SnapshotReturns(result1 map[string]map[int64]claim.ParkMarker, result2 error) {
+	fake.snapshotMutex.Lock()
+	defer fake.snapshotMutex.Unlock()
+	fake.SnapshotStub = nil
+	fake.snapshotReturns = struct {
+		result1 map[string]map[int64]claim.ParkMarker
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeParkStore) SnapshotReturnsOnCall(i int, result1 map[string]map[int64]claim.ParkMarker, result2 error) {
+	fake.snapshotMutex.Lock()
+	defer fake.snapshotMutex.Unlock()
+	fake.SnapshotStub = nil
+	if fake.snapshotReturnsOnCall == nil {
+		fake.snapshotReturnsOnCall = make(map[int]struct {
+			result1 map[string]map[int64]claim.ParkMarker
+			result2 error
+		})
+	}
+	fake.snapshotReturnsOnCall[i] = struct {
+		result1 map[string]map[int64]claim.ParkMarker
+		result2 error
+	}{result1, result2}
 }
 
 func (fake *FakeParkStore) Invocations() map[string][][]interface{} {

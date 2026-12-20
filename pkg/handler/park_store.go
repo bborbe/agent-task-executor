@@ -171,3 +171,56 @@ func (h *taskEventHandler) markParkPublished(
 		glog.Warningf("event=park_marker_write_failed task=%s error=%v", taskID, err)
 	}
 }
+
+// parkLandedAt reports whether the park published for the success completed at
+// completedAt was observed to have landed: memory first, then the shared
+// marker, which survives a pod restart and is shared with a peer cluster.
+//
+// A failed shared read is logged and falls through to memory: the memory record
+// is this pod's own observation, so a store that cannot be read cannot make a
+// landed park read as unlanded on the pod that saw it land.
+func (h *taskEventHandler) parkLandedAt(
+	ctx context.Context,
+	taskID lib.TaskIdentifier,
+	completedAt time.Time,
+) bool {
+	if h.taskStore.ParkLanded(taskID, completedAt) {
+		return true
+	}
+	store := h.parkStore()
+	if store == nil {
+		return false
+	}
+	landed, err := store.Landed(ctx, string(taskID), libtime.DateTime(completedAt))
+	if err != nil {
+		glog.Warningf("event=park_landed_marker_read_failed task=%s error=%v", taskID, err)
+		return false
+	}
+	if landed {
+		h.taskStore.MarkParkLanded(taskID, completedAt)
+	}
+	return landed
+}
+
+// markParkLanded records that the park for the success completed at completedAt
+// was observed to have landed, in memory first and then in the shared store.
+//
+// Memory first so a failed shared write still remembers the observation on this
+// pod; the shared write is best-effort and never re-enables a spawn by itself.
+func (h *taskEventHandler) markParkLanded(
+	ctx context.Context,
+	taskID lib.TaskIdentifier,
+	phase string,
+	completedAt time.Time,
+) {
+	h.taskStore.MarkParkLanded(taskID, completedAt)
+	store := h.parkStore()
+	if store == nil {
+		return
+	}
+	if err := store.RecordLanded(
+		ctx, string(taskID), phase, libtime.DateTime(completedAt),
+	); err != nil {
+		glog.Warningf("event=park_landed_marker_write_failed task=%s error=%v", taskID, err)
+	}
+}

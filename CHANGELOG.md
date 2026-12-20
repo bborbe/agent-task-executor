@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: treat a park as landed only when the task was observed at a terminal phase after the publish, not when the task body carries the `## Parked` section. The controller writes the body before the frontmatter patch, and a refused patch (vault-api complete gate refusing `status: completed` for a task with no `# Results`) leaves the section on a task still at the succeeded phase — v0.72.9 read that as an operator re-arm and re-spawned the dev github-fleet-scan task (`task_rerun` at 14:51Z). The reconcile pass now records the landed signal in `TaskStore` (`noteParkLanded` / `MarkParkLanded`) and in the shared `ParkStore` (`RecordLanded` / `Landed`, `claims/park-landed/`), so a re-arm after a pod restart is not silently re-parked; a new publish clears it, and `publishPark` re-publishes the park when it was never observed landed
+
 ## v0.72.9
 
 - fix: re-publish a succeeded task's park when its write-back never landed, instead of treating the task as operator re-armed once the grace expires. `parkSucceededWithoutPhaseMove` now checks the fresh task body for the `## Parked` reason line the park writes; without it the park never landed (vault API `PUT /api/v1/tasks/<id>/content` timed out on vault-api-openclaw 2026-12-20), so the park is re-published and the spawn held rather than spawning a re-run every `defaultRespawnGracePeriod` (900 s) and firing `TaskRerun`. `parkPublishedAt` now returns the later of the shared and in-memory publish time, so a re-publish restarts its write-back window even though the shared marker is keyed by completion and keeps the first publish time
