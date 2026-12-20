@@ -50,7 +50,9 @@ func (s *fakeParkStore) seed(taskID string, completedAt, publishedAt time.Time) 
 }
 
 // Record mirrors the real store's one-ref-per-task bound: a later completion
-// supersedes and deletes a strictly older one.
+// supersedes and deletes a strictly older one, and recording the same completion
+// twice is a lease conflict the real store ignores, keeping the first publish
+// time.
 func (s *fakeParkStore) Record(
 	_ context.Context,
 	taskID string,
@@ -72,6 +74,9 @@ func (s *fakeParkStore) Record(
 		if completion < completedAt.Time().Unix() {
 			delete(byCompletion, completion)
 		}
+	}
+	if _, exists := byCompletion[completedAt.Time().Unix()]; exists {
+		return nil
 	}
 	byCompletion[completedAt.Time().Unix()] = publishedAt.Time()
 	return nil
@@ -181,8 +186,13 @@ func TestParkMarkerRecordedParkSuppressesRepublish(t *testing.T) {
 	store := newFakeParkStore()
 	h, publisher, task, now := newParkMarkerHandler(t, store)
 	completedAt := now.Add(-longAgo)
-	// A park published past the write-back grace, with the handler's memory empty.
+	// A park published past the write-back grace, with the handler's memory empty,
+	// and landed: the fresh body carries the parked reason line the park wrote.
 	store.seed(string(task.TaskIdentifier), completedAt, now.Add(-longAgo))
+	task.Content = lib.TaskContent(
+		"Tags: [[Task]]\n\n## Parked\n\n- **Reason:** parked_succeeded\n",
+	)
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
 
 	var parked bool
 	out := captureGlogStderr(t, func() {
@@ -197,6 +207,58 @@ func TestParkMarkerRecordedParkSuppressesRepublish(t *testing.T) {
 	}
 	if got := strings.Count(out, "event=parked_succeeded"); got != 0 {
 		t.Fatalf("parked_succeeded lines = %d; want 0 (no frontmatter write)", got)
+	}
+}
+
+// A park whose shared marker is past the grace and whose body never received
+// the "## Parked" line did not land. The first pass re-publishes it and records
+// the new publish in memory; the shared marker cannot move (the same completion
+// is a lease conflict), so the next pass must read the later in-memory publish
+// time and suppress inside the restarted window rather than re-publish every
+// reconcile pass.
+func TestParkMarkerRepublishRestartsTheWindowOverAStaleSharedMarker(t *testing.T) {
+	store := newFakeParkStore()
+	h, publisher, task, now := newParkMarkerHandler(t, store)
+	completedAt := now.Add(-longAgo)
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", completedAt)
+	// The shared marker is past the grace, and the body has no parked reason.
+	store.seed(string(task.TaskIdentifier), completedAt, now.Add(-longAgo))
+
+	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("first pass admitted the spawn for a park that never landed")
+	}
+	if got := len(publisher.parkedSucceeded); got != 1 {
+		t.Fatalf("park count = %d; want 1 (re-published)", got)
+	}
+	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("second pass did not suppress inside the re-published window")
+	}
+	if got := len(publisher.parkedSucceeded); got != 1 {
+		t.Fatalf("park count = %d; want 1 (no second re-publish inside the window)", got)
+	}
+}
+
+// A cap-exhausted park that never landed is re-published through the redrive-cap
+// path, not the succeeded-Job one — the two write different outcomes.
+func TestParkMarkerRepublishesTheRedriveCapParkWhenItNeverLanded(t *testing.T) {
+	store := newFakeParkStore()
+	h, publisher, task, now := newParkMarkerHandler(t, store)
+	completedAt := now.Add(-longAgo)
+	task.Frontmatter["last_result_status"] = string(lib.AgentStatusFailed)
+	task.Frontmatter["trigger_count"] = maxRedrivesWithoutAdvance
+	task.Frontmatter["trigger_scope"] = "execution:"
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", completedAt)
+	store.seed(string(task.TaskIdentifier), completedAt, now.Add(-longAgo))
+
+	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("a redrive-cap park that never landed was treated as a re-arm")
+	}
+	if got := len(publisher.parkedRedriveCap); got != 1 {
+		t.Fatalf("redrive-cap park count = %d; want 1 (re-published)", got)
+	}
+	if got := len(publisher.parkedSucceeded); got != 0 {
+		t.Fatalf("succeeded park count = %d; want 0 (wrong park kind)", got)
 	}
 }
 

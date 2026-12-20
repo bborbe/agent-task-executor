@@ -6,12 +6,15 @@ package handler
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	lib "github.com/bborbe/agent"
+	"github.com/bborbe/agent/delivery"
 	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/golang/glog"
 
+	"github.com/bborbe/agent-task-executor/pkg"
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
 )
 
@@ -236,22 +239,52 @@ func (h *taskEventHandler) parkSucceededWithoutPhaseMove(
 		// this pass, and the phase may still be about to move.
 		return false
 	}
-	// A park already published for this success is never published again. The
-	// window decides only what this pass does, because the task reading this
-	// phase has exactly two meanings and the window is what separates them:
-	// inside it the controller has not applied the park yet, so suppress; past it
-	// the park landed and an operator re-armed the task — the documented way out
-	// of human_review — so let it spawn.
-	if publishedAt, ok := h.parkPublishedAt(ctx, task.TaskIdentifier, succeeded.CompletedAt); ok {
-		if now.Sub(publishedAt) < defaultRespawnGracePeriod {
-			glog.V(2).Infof(
-				"event=park_awaiting_write_back task=%s elapsed=%.0fs",
-				task.TaskIdentifier,
-				now.Sub(publishedAt).Seconds(),
-			)
-			return true
+	return h.publishPark(ctx, task, current, succeeded, elapsed, now, parkedAtCap)
+}
+
+// publishPark publishes the park for a succeeded task still at its succeeded
+// phase and reports whether the spawn must be held.
+//
+// A park already published for this success is not published again while its
+// write-back window is open: inside it the controller has not applied the park
+// yet, so suppress. Past the window the task still reading this phase has two
+// meanings: the park landed and an operator re-armed the task — the documented
+// way out of the terminal park — or the park write-back never landed (the vault
+// API timed out or the content write was lost). The fresh task content tells
+// them apart: a landed park wrote its "## Parked" reason line, which the next
+// spawn supersedes. Without that line the park never landed, so re-publish it
+// and hold the spawn; treating it as a re-arm is what let a succeeded task
+// re-run every grace period (measured 2026-12-20 on vault-api-openclaw:
+// `PUT /api/v1/tasks/<id>/content` context deadline exceeded, `write file
+// lock: context canceled`, while git-rest pushes retried on claim-ref
+// conflicts).
+func (h *taskEventHandler) publishPark(
+	ctx context.Context,
+	task lib.Task,
+	current lib.Task,
+	succeeded pkg.SucceededJob,
+	elapsed time.Duration,
+	now time.Time,
+	parkedAtCap bool,
+) bool {
+	publishedAt, hasPublished := h.parkPublishedAt(
+		ctx, task.TaskIdentifier, succeeded.CompletedAt,
+	)
+	if hasPublished && now.Sub(publishedAt) < defaultRespawnGracePeriod {
+		glog.V(2).Infof(
+			"event=park_awaiting_write_back task=%s elapsed=%.0fs",
+			task.TaskIdentifier,
+			now.Sub(publishedAt).Seconds(),
+		)
+		return true
+	}
+	republished := false
+	if hasPublished {
+		if parkLanded(current, parkReason(parkedAtCap)) {
+			// The park landed and the task was re-armed by an operator: let it spawn.
+			return false
 		}
-		return false
+		republished = true
 	}
 	var publishErr error
 	if parkedAtCap {
@@ -271,19 +304,49 @@ func (h *taskEventHandler) parkSucceededWithoutPhaseMove(
 		)
 		return true
 	}
-	glog.Infof(
-		"event=parked_succeeded task=%s phase=%s elapsed=%.0fs",
-		task.TaskIdentifier,
-		succeeded.Phase,
-		elapsed.Seconds(),
-	)
-	metrics.TaskEventsTotal.WithLabelValues("parked_succeeded").Inc()
+	if republished {
+		glog.Infof(
+			"event=park_republished task=%s phase=%s elapsed=%.0fs",
+			task.TaskIdentifier,
+			succeeded.Phase,
+			elapsed.Seconds(),
+		)
+		metrics.TaskEventsTotal.WithLabelValues("park_republished").Inc()
+	} else {
+		glog.Infof(
+			"event=parked_succeeded task=%s phase=%s elapsed=%.0fs",
+			task.TaskIdentifier,
+			succeeded.Phase,
+			elapsed.Seconds(),
+		)
+		metrics.TaskEventsTotal.WithLabelValues("parked_succeeded").Inc()
+	}
 	// Record the publish, keyed by the success it acted on and carrying when it
 	// went out. The time is load-bearing: until the controller applies the write
 	// the task still reads this phase, and only the window distinguishes that lag
 	// from an operator re-arming the task to the same phase.
 	h.markParkPublished(ctx, task.TaskIdentifier, succeeded.Phase, succeeded.CompletedAt, now)
 	return true
+}
+
+// parkReason returns the "## Parked" reason line the park being published
+// writes, so the landed check names the park that actually went out.
+func parkReason(parkedAtCap bool) string {
+	if parkedAtCap {
+		return pkg.ParkReasonRedriveCap
+	}
+	return pkg.ParkReasonSucceeded
+}
+
+// parkLanded reports whether the fresh task content carries the "## Parked"
+// section naming reason — the marker a successful park write-back leaves in
+// the body. The next spawn supersedes the section to its own reason line, so a
+// task re-armed and spawned since the park no longer reads as landed for a new
+// park.
+func parkLanded(task lib.Task, reason string) bool {
+	content := string(task.Content)
+	return delivery.HasSection(content, "## Parked") &&
+		strings.Contains(content, "- **Reason:** "+reason)
 }
 
 // holdParkGrace reports whether a park published for this task inside the
