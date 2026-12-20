@@ -187,12 +187,9 @@ func TestParkMarkerRecordedParkSuppressesRepublish(t *testing.T) {
 	h, publisher, task, now := newParkMarkerHandler(t, store)
 	completedAt := now.Add(-longAgo)
 	// A park published past the write-back grace, with the handler's memory empty,
-	// and landed: the fresh body carries the parked reason line the park wrote.
+	// and observed landed (the reconcile saw the task terminal after the publish).
 	store.seed(string(task.TaskIdentifier), completedAt, now.Add(-longAgo))
-	task.Content = lib.TaskContent(
-		"Tags: [[Task]]\n\n## Parked\n\n- **Reason:** parked_succeeded\n",
-	)
-	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+	h.taskStore.MarkParkLanded(task.TaskIdentifier, completedAt)
 
 	var parked bool
 	out := captureGlogStderr(t, func() {

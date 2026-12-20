@@ -392,18 +392,15 @@ func TestParkSucceededWithoutPhaseMoveSuppressesUntilTheParkIsObservable(t *test
 
 // Past the write-back window the task still reading this phase means an operator
 // re-armed it — the documented way out of human_review — so it must spawn. The
-// landed park's "## Parked" reason line is what says the park landed; a re-armed
-// record carries it until the next spawn supersedes it.
+// landed signal is the reconcile having observed the task terminal after the
+// park went out, recorded in the task store.
 func TestParkSucceededWithoutPhaseMoveLetsAReArmSpawnOnceTheWindowHasPassed(t *testing.T) {
 	h, publisher, task, now := parkFixture(t, "execution")
 	completedAt := now.Add(-longAgo)
 	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", completedAt)
-	// A park published long ago, whose write-back window is over, and landed.
+	// A park published long ago, whose write-back window is over, and observed landed.
 	h.taskStore.MarkParkPublished(task.TaskIdentifier, completedAt, now.Add(-longAgo))
-	task.Content = lib.TaskContent(
-		"Tags: [[Task]]\n\n## Parked\n\n- **Reason:** parked_succeeded\n",
-	)
-	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+	h.taskStore.MarkParkLanded(task.TaskIdentifier, completedAt)
 
 	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
 		t.Fatal("re-armed task was suppressed; the park's window had passed")
@@ -413,24 +410,25 @@ func TestParkSucceededWithoutPhaseMoveLetsAReArmSpawnOnceTheWindowHasPassed(t *t
 	}
 }
 
-// A park published past its write-back window whose body never received the
-// "## Parked" reason line did not land — the vault API timed out or the content
-// write was lost. That is not an operator re-arm: re-publish the park and hold
-// the spawn instead of admitting a re-run every grace period.
+// A park published past its write-back window that was never observed landed
+// did not land — even when the task body carries the "## Parked" section. The
+// controller writes the body before the frontmatter patch, so a refused patch
+// (vault-api complete gate: no `# Results` section) leaves the section behind on
+// a task still at the succeeded phase. That is not an operator re-arm: re-publish
+// the park and hold the spawn instead of admitting a re-run every grace period.
 //
-// Measured 2026-12-20 on vault-api-openclaw: `PUT /api/v1/tasks/<id>/content`
-// context deadline exceeded while git-rest pushes retried on claim-ref
-// conflicts, the dev github-fleet-scan task stayed in_progress/execution with
-// no "## Parked" section, and the executor re-spawned it every ~15 min.
+// Measured 2026-12-20 on vault-api-openclaw: the park's `status: completed` was
+// refused by the complete gate, the body landed with `## Parked / parked_succeeded`
+// while the task stayed in_progress/execution, and v0.72.9 read the body as a
+// re-arm and re-spawned the dev github-fleet-scan task (task_rerun at 14:51Z).
 func TestParkSucceededWithoutPhaseMoveRepublishesWhenTheParkNeverLanded(t *testing.T) {
 	h, publisher, task, now := parkFixture(t, "execution")
 	completedAt := now.Add(-longAgo)
 	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", completedAt)
 	h.taskStore.MarkParkPublished(task.TaskIdentifier, completedAt, now.Add(-longAgo))
-	// The task body carries no parked reason: this park never landed. A stale
-	// superseded line from a previous spawn must not read as landed either.
+	// The body carries the parked section the controller's body write left behind.
 	task.Content = lib.TaskContent(
-		"Tags: [[Task]]\n\n## Parked\n\n- **Reason:** superseded at spawn — a previous run's park no longer describes this record\n",
+		"Tags: [[Task]]\n\n## Parked\n\n- **Reason:** parked_succeeded\n",
 	)
 	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
 
@@ -450,6 +448,37 @@ func TestParkSucceededWithoutPhaseMoveRepublishesWhenTheParkNeverLanded(t *testi
 	}
 	if got := len(publisher.parkedSucceeded); got != 1 {
 		t.Fatalf("park count = %d; want 1 (no second re-publish inside the window)", got)
+	}
+}
+
+// noteParkLanded records the landed signal only for a terminal task that has a
+// park published, and a new publish clears it.
+func TestNoteParkLandedRecordsTerminalTasksWithAParkPublished(t *testing.T) {
+	h, _, task, now := parkFixture(t, "done")
+	completedAt := now.Add(-longAgo)
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", completedAt)
+	h.taskStore.MarkParkPublished(task.TaskIdentifier, completedAt, now.Add(-longAgo))
+
+	h.noteParkLanded([]lib.Task{task})
+
+	if !h.taskStore.ParkLanded(task.TaskIdentifier, completedAt) {
+		t.Fatal("ParkLanded = false; want true after observing the task terminal")
+	}
+
+	other := lib.Task{
+		TaskIdentifier: "task-not-terminal",
+		Frontmatter:    lib.TaskFrontmatter{"phase": "execution"},
+	}
+	h.taskStore.MarkSucceeded(other.TaskIdentifier, "execution", completedAt)
+	h.taskStore.MarkParkPublished(other.TaskIdentifier, completedAt, now.Add(-longAgo))
+	h.noteParkLanded([]lib.Task{other})
+	if h.taskStore.ParkLanded(other.TaskIdentifier, completedAt) {
+		t.Fatal("ParkLanded = true for a task still at a working phase")
+	}
+
+	h.taskStore.MarkParkPublished(task.TaskIdentifier, completedAt, now)
+	if h.taskStore.ParkLanded(task.TaskIdentifier, completedAt) {
+		t.Fatal("ParkLanded = true after a new publish; want cleared")
 	}
 }
 
