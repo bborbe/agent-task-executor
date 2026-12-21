@@ -34,5 +34,7 @@ import "time"
 // a slower vault sync, narrow enough that it does not delay a retry. It cannot
 // delay a *failed* task at all — a failure releases its claim through the
 // release paths, never through this grace — so the only work this holds back is
-// a re-run of something that already succeeded.
+// a re-run of something that already succeeded. A pull request claim is shared by
+// every head of that pull request, so its hold is handed to the next head's task
+// instead of delaying it; see handOverSuccessHold.
 const SuccessGracePeriod = 900 * time.Second
