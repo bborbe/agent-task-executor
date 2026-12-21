@@ -84,6 +84,13 @@ func (h *taskEventHandler) tokenSpendSince(
 	assignee string,
 	since time.Time,
 ) (int64, error) {
+	cache := tokenSpendCacheFrom(ctx)
+	key := newTokenSpendKey(assignee, since)
+	if cache != nil {
+		if total, ok := cache.lookup(key); ok {
+			return total, nil
+		}
+	}
 	items, err := h.tokenSpendReader.ReadForAssignee(ctx, assignee)
 	if err != nil {
 		return 0, err
@@ -120,6 +127,9 @@ func (h *taskEventHandler) tokenSpendSince(
 		diag.tokenValues,
 		since.Format(time.RFC3339),
 	)
+	if cache != nil {
+		cache.store(key, total)
+	}
 	return total, nil
 }
 

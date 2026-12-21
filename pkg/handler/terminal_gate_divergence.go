@@ -92,6 +92,18 @@ func (h *taskEventHandler) applyTerminalStatusGate(
 	if !ok {
 		return task, true
 	}
+	// The view drops a terminal task's body (task_view.go ConsumeMessage), so a
+	// terminal-status view task carries a body only when it was stored before
+	// the terminal status arrived. The override exists for a re-arm whose new
+	// event has not replayed yet — and that same event is what carries the
+	// re-armed body and clears the terminal status. Spawning from a body-less
+	// task would render an empty task file and, for a pr-review task, fall back
+	// to the repo claim key instead of the per-PR key (claim/key.go reads the PR
+	// URL out of the body). Refuse until the re-armed event replays; the
+	// reconcile floor re-drives the task on the next pass.
+	if task.Content == "" {
+		return task, true
+	}
 	glog.V(2).Infof(
 		"event=terminal_gate_divergence task=%s view_status=%s vault_status=%s decision_source=vault",
 		task.TaskIdentifier,

@@ -267,3 +267,131 @@ func TestTokenSpendSince_LogsNineValueDiagnostic(t *testing.T) {
 		}
 	}
 }
+
+// countingTokenSpendReader counts the vault-api reads so a test can assert the
+// pass cache collapsed them.
+type countingTokenSpendReader struct {
+	inner         tokenSpendStubReader
+	assigneeCalls int
+	documentCalls int
+}
+
+func (r *countingTokenSpendReader) ReadForAssignee(
+	ctx context.Context,
+	assignee string,
+) ([]claim.TaskIndexItem, error) {
+	r.assigneeCalls++
+	return r.inner.ReadForAssignee(ctx, assignee)
+}
+
+func (r *countingTokenSpendReader) ReadDocument(
+	ctx context.Context,
+	id string,
+) (*claim.TaskDocumentItem, error) {
+	r.documentCalls++
+	return r.inner.ReadDocument(ctx, id)
+}
+
+// TestTokenSpendSince_PassCacheReadsDocumentsOncePerPass pins the fix for the
+// 2026-12-20 dev OOM: every candidate of a reconcile pass and every due entry of
+// a deferred-respawn tick shares one assignee and one window start, so the
+// document scan must run once per pass instead of once per task.
+func TestTokenSpendSince_PassCacheReadsDocumentsOncePerPass(t *testing.T) {
+	since := time.Date(2026, 11, 15, 20, 0, 0, 0, time.UTC)
+	reader := &countingTokenSpendReader{
+		inner: tokenSpendStubReader{
+			items: []claim.TaskIndexItem{{ID: "id-a"}, {ID: "id-b"}},
+			docs: map[string]*claim.TaskDocumentItem{
+				"id-a": {ID: "id-a", Frontmatter: map[string]any{
+					"metrics_runs": []any{
+						map[string]any{
+							"completed_at": "2026-11-15T21:00:00Z",
+							"input_tokens": int64(100),
+						},
+					},
+				}},
+				"id-b": {ID: "id-b", Frontmatter: map[string]any{
+					"metrics_runs": []any{
+						map[string]any{
+							"completed_at": "2026-11-15T22:00:00Z",
+							"input_tokens": int64(50),
+						},
+					},
+				}},
+			},
+		},
+	}
+	h := &taskEventHandler{tokenSpendReader: reader}
+	ctx := withTokenSpendCache(context.Background())
+
+	for i := 0; i < 3; i++ {
+		spent, err := h.tokenSpendSince(ctx, "proto-agent", since)
+		if err != nil {
+			t.Fatalf("tokenSpendSince call %d: %v", i, err)
+		}
+		if spent != 150 {
+			t.Fatalf("tokenSpendSince call %d = %d, want 150", i, spent)
+		}
+	}
+	if reader.assigneeCalls != 1 || reader.documentCalls != 2 {
+		t.Fatalf(
+			"reads = assignee:%d document:%d, want 1 and 2 (one scan shared by the pass)",
+			reader.assigneeCalls, reader.documentCalls,
+		)
+	}
+
+	// A different window start is a different key and must read again.
+	if _, err := h.tokenSpendSince(ctx, "proto-agent", since.Add(time.Hour)); err != nil {
+		t.Fatalf("tokenSpendSince new window: %v", err)
+	}
+	if reader.assigneeCalls != 2 || reader.documentCalls != 4 {
+		t.Fatalf(
+			"reads after new window = assignee:%d document:%d, want 2 and 4",
+			reader.assigneeCalls, reader.documentCalls,
+		)
+	}
+
+	// A different assignee is a different key and must read again.
+	if _, err := h.tokenSpendSince(ctx, "other-agent", since); err != nil {
+		t.Fatalf("tokenSpendSince other assignee: %v", err)
+	}
+	if reader.assigneeCalls != 3 || reader.documentCalls != 6 {
+		t.Fatalf(
+			"reads after other assignee = assignee:%d document:%d, want 3 and 6",
+			reader.assigneeCalls, reader.documentCalls,
+		)
+	}
+}
+
+// TestTokenSpendSince_NoCacheReadsEveryCall pins that a context without the pass
+// cache keeps the live read: the Kafka consumer path is not part of a pass.
+func TestTokenSpendSince_NoCacheReadsEveryCall(t *testing.T) {
+	since := time.Date(2026, 11, 15, 20, 0, 0, 0, time.UTC)
+	reader := &countingTokenSpendReader{
+		inner: tokenSpendStubReader{
+			items: []claim.TaskIndexItem{{ID: "id-a"}},
+			docs: map[string]*claim.TaskDocumentItem{
+				"id-a": {ID: "id-a", Frontmatter: map[string]any{
+					"metrics_runs": []any{
+						map[string]any{
+							"completed_at": "2026-11-15T21:00:00Z",
+							"input_tokens": int64(7),
+						},
+					},
+				}},
+			},
+		},
+	}
+	h := &taskEventHandler{tokenSpendReader: reader}
+	for i := 0; i < 2; i++ {
+		if _, err := h.tokenSpendSince(context.Background(), "proto-agent", since); err != nil {
+			t.Fatalf("tokenSpendSince call %d: %v", i, err)
+		}
+	}
+	if reader.assigneeCalls != 2 || reader.documentCalls != 2 {
+		t.Fatalf(
+			"reads without cache = assignee:%d document:%d, want 2 and 2",
+			reader.assigneeCalls, reader.documentCalls,
+		)
+	}
+}
