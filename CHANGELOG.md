@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.73.1
 
 - fix: stop the dev executor OOM loop by storing a foreign-vault task in the task view as its identity and vault stamp only. The shared compacted topic carries every vault's tasks — measured on nukedev 2026-12-21: 54,926 tasks in the view, 15,562 owned by the personal executor, post-GC live heap ~170MB against a 256Mi limit — and the pod still OOMKilled at 19:00:29Z and 19:24:32Z after the run window opened despite v0.72.12. `pkg/handler/task_view.go` `ConsumeMessage` now drops the frontmatter and body of a task whose `Vault` the executor's `VaultMatcher` does not accept, keeping the `Vault` field so `classifyVaults` still sees the foreign vault; `NewTaskView` takes the vault predicate, wired from `main.go` through `factory.CreateTaskView`
 
