@@ -12,7 +12,7 @@ import (
 	agentv1 "github.com/bborbe/agent-task-executor/k8s/apis/agent.benjamin-borbe.de/v1"
 )
 
-// IsWithinRunWindow reports whether now falls inside the agent's run window,
+// IsWithinRunWindow reports whether now falls inside the run window,
 // together with the next time the window opens. A nil window admits everything.
 // A window whose times cannot be parsed admits nothing, so a typo fails closed
 // rather than silently disabling the constraint.
@@ -71,11 +71,20 @@ func CurrentRunWindowStart(now time.Time, window *agentv1.RunWindow) (time.Time,
 	return time.Time{}, false
 }
 
+// TokenWindowTailGrace is how long after the agent's window closes a run that
+// completes still belongs to that window. A Job admitted near the close is
+// stopped by its deadline at the close, and its completed_at lands seconds to
+// minutes later; without the grace that night's last runs would be charged to
+// the next night. metrics_runs records no start time, so the grace is the
+// line between such a tail run and a run a task's own window admitted after
+// the close.
+const TokenWindowTailGrace = 30 * time.Minute
+
 // TokenWindowStart returns the lower bound for the per-window token sum: the
-// instant the agent's window last closed before the current window opened. A
-// run that completed between two windows — admitted outside the agent's
-// window by a task's own window — is therefore charged to the next window
-// rather than to none. ok is false when there is no current window to sum.
+// agent's previous window close plus TokenWindowTailGrace. A run that
+// completed between two windows — admitted outside the agent's window by a
+// task's own window — is therefore charged to the next window rather than to
+// none. ok is false when there is no current window to sum.
 func TokenWindowStart(now time.Time, window *agentv1.RunWindow) (time.Time, bool) {
 	start, ok := CurrentRunWindowStart(now, window)
 	if !ok {
@@ -83,15 +92,20 @@ func TokenWindowStart(now time.Time, window *agentv1.RunWindow) (time.Time, bool
 	}
 	// Walk back through the gap before the current window to the last minute
 	// inside the previous one; the minute after it is the previous close.
-	// Bounded to eight days like every other scan here. A window with no gap
-	// (always open) or none found keeps the current window's start.
+	// Bounded to eight days like every other scan here.
 	probe := start.Add(-time.Minute)
 	for i := 0; i < 8*24*60; i++ {
 		if inRunWindowAt(probe, window) {
-			return probe.Add(time.Minute), true
+			since := probe.Add(time.Minute).Add(TokenWindowTailGrace)
+			// A gap shorter than the grace has no room for a gap run.
+			if since.After(start) {
+				return start, true
+			}
+			return since, true
 		}
 		probe = probe.Add(-time.Minute)
 	}
+	// Always open, or no previous window found: the current window's start.
 	return start, true
 }
 

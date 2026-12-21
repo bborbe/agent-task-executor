@@ -59,13 +59,18 @@ func (h *taskEventHandler) deferIfOutsideRunWindow(
 	if window == nil {
 		return false
 	}
+	source := "agent"
+	if _, ok := pkg.TaskRunWindow(task.Frontmatter); ok {
+		source = "task"
+	}
 	now := h.currentDateTime.Now().Time()
 	allowed, nextOpen := pkg.IsWithinRunWindow(now, window)
 	if allowed {
 		return false
 	}
 	glog.V(1).Infof(
-		"event=run_window_closed task=%s assignee=%s now=%s next_open=%s",
+		"event=run_window_closed source=%s task=%s assignee=%s now=%s next_open=%s",
+		source,
 		task.TaskIdentifier,
 		config.Assignee,
 		now.Format(time.RFC3339),

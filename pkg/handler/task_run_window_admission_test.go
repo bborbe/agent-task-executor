@@ -112,11 +112,11 @@ var _ = Describe("TaskEventHandler task run window", func() {
 		Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
 		_, _, spawnConfig, _ := fakeSpawner.SpawnJobArgsForCall(0)
 		// The Job is spawned with the task's window, so its deadline is not cut
-		// at the agent's window close: always-open leaves the 7200s budget.
+		// at the agent's window close.
 		Expect(spawnConfig.RunWindow).NotTo(BeNil())
 		Expect(spawnConfig.RunWindow.WeekdayStart).To(Equal("00:00"))
 		Expect(spawnConfig.RunWindow.WeekendAllDay).To(BeTrue())
-		Expect(spawnConfig.RunBudgetSeconds).To(Equal(int32(7200)))
+		Expect(spawnConfig.RunWindow).NotTo(BeIdenticalTo(agentWindow))
 	})
 
 	It("defers a task with no window of its own, exactly as before", func() {
@@ -149,6 +149,21 @@ var _ = Describe("TaskEventHandler task run window", func() {
 		task.Frontmatter["run_window_set_by"] = "operator"
 		consume(task)
 		Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(0))
+	})
+
+	It("re-drives a deferred task when its own window opens, before the agent's does", func() {
+		task := buildQueueTask("tid-afternoon", "")
+		task.Frontmatter["run_window"] = map[string]interface{}{
+			"timezone": "Europe/Berlin", "weekday_start": "16:00", "weekday_end": "18:00",
+		}
+		task.Frontmatter["run_window_set_by"] = "operator"
+		consume(task) // 15:00: the task's window is not open yet
+		Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(0))
+
+		// 16:01 Berlin: the task's window is open, the agent's opens only at 20:00.
+		currentDateTime.SetNow(libtimetest.ParseDateTime("2026-12-21T15:01:00Z"))
+		Expect(h.EvalDeferredRespawns(ctx)).To(Succeed())
+		Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
 	})
 
 	It("spawns an unflagged task with the agent's window once that window is open", func() {

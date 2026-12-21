@@ -47,12 +47,16 @@ func EffectiveRunWindow(task lib.Task, agentWindow *agentv1.RunWindow) *agentv1.
 // present but unreadable window is returned as a window that admits nothing.
 func TaskRunWindow(frontmatter lib.TaskFrontmatter) (*agentv1.RunWindow, bool) {
 	raw, ok := frontmatter[TaskRunWindowKey]
-	if !ok || raw == nil {
+	if !ok {
 		return nil, false
 	}
 	setBy, _ := frontmatter.String(TaskRunWindowSetByKey)
 	if setBy != TaskRunWindowSetByOperator {
 		return nil, false
+	}
+	// An operator-set but empty `run_window:` is malformed, not absent.
+	if raw == nil {
+		return closedRunWindow(), true
 	}
 	fields, ok := stringKeyedMap(raw)
 	if !ok {
@@ -118,6 +122,9 @@ func closedRunWindow() *agentv1.RunWindow {
 	return &agentv1.RunWindow{WeekdayStart: "invalid", WeekdayEnd: "invalid"}
 }
 
+// stringKeyedMap normalises the decoded shapes a nested frontmatter map
+// arrives in: JSON and yaml.v3 decode to map[string]interface{}, yaml.v2 to
+// map[interface{}]interface{}.
 func stringKeyedMap(raw interface{}) (map[string]interface{}, bool) {
 	switch m := raw.(type) {
 	case map[string]interface{}:

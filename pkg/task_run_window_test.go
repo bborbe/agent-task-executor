@@ -128,6 +128,7 @@ var _ = Describe("EffectiveRunWindow", func() {
 			"weekday_start": "08:00",
 		}),
 		Entry("a scalar instead of a map", "always"),
+		Entry("an empty value", nil),
 	)
 })
 
@@ -183,19 +184,34 @@ var _ = Describe("TokenWindowStart", func() {
 		)
 	}
 
-	It("charges a run completed at 16:00 to the window that opens the same evening", func() {
+	counted := func(now, completed time.Time) bool {
+		since, ok := pkg.TokenWindowStart(now, window)
+		Expect(ok).To(BeTrue())
+		return !completed.Before(since)
+	}
+
+	It("sums a plain weekday night from the previous close plus the tail grace", func() {
 		since, ok := pkg.TokenWindowStart(berlin(22, 20, 5), window)
 		Expect(ok).To(BeTrue())
-		Expect(since).To(BeTemporally("==", berlin(22, 6, 0)))
-		completed := berlin(22, 16, 0)
-		Expect(completed.Before(since)).To(BeFalse())
+		Expect(since).To(BeTemporally("==", berlin(22, 6, 30)))
+	})
+
+	It("charges a run completed at 16:00 to the window that opens the same evening", func() {
+		Expect(counted(berlin(22, 20, 5), berlin(22, 16, 0))).To(BeTrue())
 	})
 
 	It("does not charge that run to the next day's window", func() {
-		since, ok := pkg.TokenWindowStart(berlin(23, 20, 5), window)
-		Expect(ok).To(BeTrue())
-		Expect(since).To(BeTemporally("==", berlin(23, 6, 0)))
-		Expect(berlin(22, 16, 0).Before(since)).To(BeTrue())
+		Expect(counted(berlin(23, 20, 5), berlin(22, 16, 0))).To(BeFalse())
+	})
+
+	It("leaves a night's deadline-killed tail run with that night, not the next", func() {
+		// Admitted before 06:00, stopped by its deadline at the close, completed_at 06:00:30.
+		tail := time.Date(2026, time.December, 22, 6, 0, 30, 0, mustLocation("Europe/Berlin"))
+		Expect(counted(berlin(22, 20, 5), tail)).To(BeFalse())
+	})
+
+	It("counts runs completed inside the current window", func() {
+		Expect(counted(berlin(22, 23, 0), berlin(22, 21, 0))).To(BeTrue())
 	})
 
 	It("spans the weekend: Monday night sums from the weekend's close", func() {
@@ -204,7 +220,7 @@ var _ = Describe("TokenWindowStart", func() {
 		// closed and the previous window closes at Monday 00:00.
 		since, ok := pkg.TokenWindowStart(berlin(21, 20, 5), window)
 		Expect(ok).To(BeTrue())
-		Expect(since).To(BeTemporally("==", berlin(21, 0, 0)))
+		Expect(since).To(BeTemporally("==", berlin(21, 0, 30)))
 	})
 
 	It("reports no window to sum outside the agent's window", func() {
