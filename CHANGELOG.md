@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.73.2
 
 - fix: a push to a pull request whose previous head was just reviewed no longer waits out that review's success hold. The hold (`SuccessGracePeriod`, 900 s) stops a peer cluster from re-running a finished task, but a `pr-review` claim is keyed per pull request, so it also blocked the next head's review with free slots available: on nuke prod (2026-12-21, about 3 h of logs) 11 of 17 lease-blocked review starts waited on this executor's own hold, 12.4 min at the median. `ClaimPair` now hands a pull request claim in its success hold to a different task and logs `event=success_hold_handed_over`. The successor holds the same key, so a peer still conflicts on the finished head. Task and repository claims, a hold for the same task and a claim whose Job is still running are unchanged; a hold owned by a peer cluster still has to expire.
 
