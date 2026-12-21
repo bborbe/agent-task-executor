@@ -401,6 +401,7 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		a.TopicPrefix,
 		currentDateTimeGetter,
 		a.SkipCRCCorruption,
+		handler.NewVaultMatcher(a.effectiveTaskVault(), a.resolvedVaultAliases()).Accepts,
 	)
 
 	consumer, taskEventHandler := factory.CreateConsumer(

@@ -74,17 +74,27 @@ type TaskView interface {
 }
 
 // NewTaskView creates an empty view for topic.
+//
+// acceptsVault reports whether a task's vault stamp belongs to this executor
+// (VaultMatcher.Accepts). A task stamped for another vault is stored as its
+// identity and stamp alone: see ConsumeMessage. A nil predicate accepts every
+// vault.
 func NewTaskView(
 	highwaterMarks HighwaterMarksFunc,
 	topic libkafka.Topic,
 	currentDateTimeGetter libtime.CurrentDateTimeGetter,
+	acceptsVault func(string) bool,
 ) TaskView {
+	if acceptsVault == nil {
+		acceptsVault = func(string) bool { return true }
+	}
 	return &taskView{
 		tasks:                 make(map[lib.TaskIdentifier]lib.Task),
 		consumed:              make(map[libkafka.Partition]libkafka.Offset),
 		highwaterMarks:        highwaterMarks,
 		topic:                 topic,
 		currentDateTimeGetter: currentDateTimeGetter,
+		acceptsVault:          acceptsVault,
 	}
 }
 
@@ -99,6 +109,7 @@ type taskView struct {
 	highwaterMarks        HighwaterMarksFunc
 	topic                 libkafka.Topic
 	currentDateTimeGetter libtime.CurrentDateTimeGetter
+	acceptsVault          func(string) bool
 }
 
 // CaptureHighWaterMarks implements TaskView.
@@ -131,22 +142,32 @@ func (v *taskView) ConsumeMessage(ctx context.Context, msg *sarama.ConsumerMessa
 	v.mu.Lock()
 	switch {
 	case err == nil:
-		// A task at a terminal phase or with a terminal status is never spawned
-		// again — applyPhaseGate and IsTerminalStatus refuse it on the event path
-		// and reconcileTask refuses it on the floor — and the view retains a body
-		// only so a spawn can render the task file. So the body of a terminal
-		// task is dead weight: the skip decisions read frontmatter alone.
-		// Dropping it here is what keeps the view inside its container limit —
-		// the body is ~88% of a task's bytes, and at 15k tasks retaining them all
-		// puts the live heap at ~105MiB, which GOGC then doubles past a 256Mi
-		// limit and OOM-kills every cold start. The status side matters as much
-		// as the phase side: measured on nuke dev 2026-12-20, 2,253 of the
-		// personal vault's 5,247 retained bodies were aborted/completed tasks
-		// whose phase was never moved off execution/planning/todo. A reopened
-		// task publishes a new event, which carries the body back; until it
-		// does, applyTerminalStatusGate refuses a body-less task the vault
-		// reports re-armed, so the override never spawns an empty task file.
-		if isTerminalForView(task) {
+		// A task stamped for another vault belongs to a different executor: this
+		// one never drives it, and only its vault stamp is read (classifyVaults,
+		// ownedTasks). The shared compacted topic carries every vault's tasks —
+		// measured on nuke dev 2026-12-21: 54,926 tasks in the view, 15,562 owned
+		// by the personal executor — so retaining the foreign frontmatter and
+		// bodies is what put the live heap at ~170MB against a 256Mi limit. Keep
+		// the identity and the stamp only, so the vault-mismatch guard still
+		// sees the foreign vault in the snapshot.
+		if !v.acceptsVault(task.Vault) {
+			task = lib.Task{TaskIdentifier: task.TaskIdentifier, Vault: task.Vault}
+		} else if isTerminalForView(task) {
+			// A task at a terminal phase or with a terminal status is never spawned
+			// again — applyPhaseGate and IsTerminalStatus refuse it on the event path
+			// and reconcileTask refuses it on the floor — and the view retains a body
+			// only so a spawn can render the task file. So the body of a terminal
+			// task is dead weight: the skip decisions read frontmatter alone.
+			// Dropping it here is what keeps the view inside its container limit —
+			// the body is ~88% of a task's bytes, and at 15k tasks retaining them all
+			// puts the live heap at ~105MiB, which GOGC then doubles past a 256Mi
+			// limit and OOM-kills every cold start. The status side matters as much
+			// as the phase side: measured on nuke dev 2026-12-20, 2,253 of the
+			// personal vault's 5,247 retained bodies were aborted/completed tasks
+			// whose phase was never moved off execution/planning/todo. A reopened
+			// task publishes a new event, which carries the body back; until it
+			// does, applyTerminalStatusGate refuses a body-less task the vault
+			// reports re-armed, so the override never spawns an empty task file.
 			task.Content = ""
 		}
 		v.tasks[task.TaskIdentifier] = task

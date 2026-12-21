@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: stop the dev executor OOM loop by storing a foreign-vault task in the task view as its identity and vault stamp only. The shared compacted topic carries every vault's tasks — measured on nukedev 2026-12-21: 54,926 tasks in the view, 15,562 owned by the personal executor, post-GC live heap ~170MB against a 256Mi limit — and the pod still OOMKilled at 19:00:29Z and 19:24:32Z after the run window opened despite v0.72.12. `pkg/handler/task_view.go` `ConsumeMessage` now drops the frontmatter and body of a task whose `Vault` the executor's `VaultMatcher` does not accept, keeping the `Vault` field so `classifyVaults` still sees the foreign vault; `NewTaskView` takes the vault predicate, wired from `main.go` through `factory.CreateTaskView`
+
 ## v0.73.0
 
 - feat: let a task carry its own run window. A task with `run_window` (same fields as the Config's `runWindow`, in snake case) and `run_window_set_by: operator` is admitted and given its Job deadline by its own window instead of its agent's (`pkg.EffectiveRunWindow`, used by `deferIfOutsideRunWindow` and `spawnClaimedJob`); a window set by anyone else is ignored, and a malformed operator-set window admits nothing. The concurrency cap and run budget still apply. The token-ceiling sum now starts 30 minutes after the agent window's previous close (`pkg.TokenWindowStart`), so a run admitted between two windows is charged to the next one while a night's deadline-stopped tail runs stay with that night. For agents without task windows the bound also moves: a run whose `completed_at` lands more than 30 minutes after the close now counts against the next night, and a task-window run completing within the first 30 minutes after the close counts against none. `event=run_window_closed` now carries `source=task|agent`. Lets a new agent release be smoke-tested on dev outside its night window.

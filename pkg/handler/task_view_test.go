@@ -85,8 +85,13 @@ func newTestTaskView(marks libkafka.PartitionOffsets) handler.TaskView {
 		},
 		libkafka.Topic("test-topic"),
 		libtime.NewCurrentDateTime(),
+		acceptAllVaults,
 	)
 }
+
+// acceptAllVaults is the vault predicate for tests that do not exercise the
+// foreign-vault stripping rule: every task is stored in full.
+func acceptAllVaults(string) bool { return true }
 
 var _ = Describe("TaskView", func() {
 	var ctx context.Context
@@ -238,6 +243,54 @@ var _ = Describe("TaskView", func() {
 		},
 	)
 
+	It("stores a foreign-vault task as its identity and vault stamp only", func() {
+		view := handler.NewTaskView(
+			func(_ context.Context, _ libkafka.Topic) (libkafka.PartitionOffsets, error) {
+				return libkafka.PartitionOffsets{0: 2}, nil
+			},
+			libkafka.Topic("test-topic"),
+			libtime.NewCurrentDateTime(),
+			func(vault string) bool { return vault == "personal" },
+		)
+		Expect(view.CaptureHighWaterMarks(ctx)).To(Succeed())
+
+		foreign := lib.Task{
+			TaskIdentifier: "tid-foreign",
+			Vault:          "openclaw",
+			Frontmatter: lib.TaskFrontmatter{
+				"status": "in_progress", "phase": "execution", "assignee": "claude",
+			},
+			Content: "the foreign body",
+		}
+		Expect(
+			view.ConsumeMessage(ctx, taskEventMessage(0, 0, "tid-foreign", foreign)),
+		).To(Succeed())
+		owned := lib.Task{
+			TaskIdentifier: "tid-owned",
+			Vault:          "personal",
+			Frontmatter: lib.TaskFrontmatter{
+				"status": "in_progress", "phase": "execution", "assignee": "claude",
+			},
+			Content: "the owned body",
+		}
+		Expect(view.ConsumeMessage(ctx, taskEventMessage(0, 1, "tid-owned", owned))).To(Succeed())
+
+		stored, ok := view.Get("tid-foreign")
+		Expect(ok).To(BeTrue())
+		Expect(stored.Vault).To(Equal("openclaw"), "the stamp stays so classifyVaults still sees it")
+		Expect(stored.Frontmatter).To(BeEmpty(), "a foreign task's frontmatter is dead weight")
+		Expect(stored.Content).To(BeEmpty(), "a foreign task's body is dead weight")
+
+		kept, ok := view.Get("tid-owned")
+		Expect(ok).To(BeTrue())
+		Expect(kept.Frontmatter).To(Equal(owned.Frontmatter))
+		Expect(kept.Content).To(Equal(lib.TaskContent("the owned body")))
+
+		// The snapshot still carries the foreign vault, so the vault-mismatch
+		// guard (classifyVaults) keeps working on a misconfigured executor.
+		Expect(view.Snapshot()).To(HaveLen(2))
+	})
+
 	It("reports how many bodies it retains when it becomes ready", func() {
 		view := newTestTaskView(libkafka.PartitionOffsets{0: 2})
 
@@ -336,6 +389,7 @@ var _ = Describe("TaskView", func() {
 			},
 			libkafka.Topic("test-topic"),
 			libtime.NewCurrentDateTime(),
+			acceptAllVaults,
 		)
 
 		Expect(view.CaptureHighWaterMarks(ctx)).ToNot(Succeed())
