@@ -131,16 +131,20 @@ func (v *taskView) ConsumeMessage(ctx context.Context, msg *sarama.ConsumerMessa
 	v.mu.Lock()
 	switch {
 	case err == nil:
-		// A task at a terminal phase is never spawned again — applyPhaseGate refuses
-		// it on the event path and reconcileTask refuses it on the floor — and the
-		// view retains a body only so a spawn can render the task file. So the
-		// body of a terminal task is dead weight: the skip decisions read
-		// frontmatter alone. Dropping it here is what keeps the view inside its
-		// container limit — the body is ~88% of a task's bytes, and at 15k tasks
-		// retaining them all puts the live heap at ~105MiB, which GOGC then doubles
-		// past a 256Mi limit and OOM-kills every cold start. A reopened task
-		// publishes a new event, which carries the body back.
-		if phase := task.Frontmatter.Phase(); phase != nil && IsTerminal(*phase) {
+		// A task at a terminal phase or with a terminal status is never spawned
+		// again — applyPhaseGate and IsTerminalStatus refuse it on the event path
+		// and reconcileTask refuses it on the floor — and the view retains a body
+		// only so a spawn can render the task file. So the body of a terminal
+		// task is dead weight: the skip decisions read frontmatter alone.
+		// Dropping it here is what keeps the view inside its container limit —
+		// the body is ~88% of a task's bytes, and at 15k tasks retaining them all
+		// puts the live heap at ~105MiB, which GOGC then doubles past a 256Mi
+		// limit and OOM-kills every cold start. The status side matters as much
+		// as the phase side: measured on nuke dev 2026-12-20, 2,253 of the
+		// personal vault's 5,247 retained bodies were aborted/completed tasks
+		// whose phase was never moved off execution/planning/todo. A reopened
+		// task publishes a new event, which carries the body back.
+		if isTerminalForView(task) {
 			task.Content = ""
 		}
 		v.tasks[task.TaskIdentifier] = task
@@ -173,6 +177,18 @@ func (v *taskView) ConsumeMessage(ctx context.Context, msg *sarama.ConsumerMessa
 		v.logReady()
 	}
 	return nil
+}
+
+// isTerminalForView reports whether task can never spawn again: its phase or
+// its status is terminal. Both gates refuse it — applyPhaseGate / IsTerminalStatus
+// on the event path and reconcileTask on the floor — so its body is dead weight
+// the view must not retain.
+func isTerminalForView(task lib.Task) bool {
+	if IsTerminalStatus(task.Frontmatter.Status()) {
+		return true
+	}
+	phase := task.Frontmatter.Phase()
+	return phase != nil && IsTerminal(*phase)
 }
 
 // evaluateReadinessLocked reports whether this evaluation made the view ready.

@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: cut the task executor's memory below its 256Mi limit so it stops OOM-killing every ~17 minutes on dev. `tokenSpendSince` now memoizes the per-assignee window sum per reconcile pass and per deferred-respawn tick (`pkg/handler/token_spend_cache.go`, wired in `ReconcileOnce` and `evalDeferredRespawns`), so the 21 candidates and 16 deferred entries no longer each re-read the same 112 task documents (~5,800 document reads a minute, each decoding the whole frontmatter map); and the task view drops the body of a task with a terminal **status** as well as a terminal phase (`pkg/handler/task_view.go` `ConsumeMessage`), so the 2,253 personal-vault aborted/completed tasks at a non-terminal phase stop retaining their bodies. Measured on nukedev 2026-12-20: post-GC live heap 166–181MB, RSS 238–258MB against the 268,435,456 limit, `task_view_ready tasks=54415 retained_bodies=7499`
+
 ## v0.72.11
 
 - fix: bound the shared landed-marker work in `noteParkLanded` (5 s pass budget, 2 s per-marker write timeout, snapshot read bounded too). On a fresh pod the unbounded shared writes against a slow ref store spent the whole 45 s reconcile pass and aborted it with `evaluated=0` (measured 2026-12-20 17:10Z on nukedev, v0.72.10: `park_landed_marker_write_failed … context deadline exceeded` then `reconcile_aborted reason=context_cancelled` every pass)

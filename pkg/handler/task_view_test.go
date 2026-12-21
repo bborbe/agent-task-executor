@@ -184,6 +184,19 @@ var _ = Describe("TaskView", func() {
 		// Every member of terminalPhases must drop its body.
 		Entry("done", lib.TaskFrontmatter{"phase": "done", "status": "completed"}, false),
 		Entry("human_review", lib.TaskFrontmatter{"phase": "human_review"}, false),
+		// A terminal status drops the body too, even when the phase was never
+		// moved off a spawnable one: both the event path (IsTerminalStatus) and
+		// the reconcile floor (applyTerminalStatusGate) refuse it.
+		Entry(
+			"aborted with execution phase",
+			lib.TaskFrontmatter{"phase": "execution", "status": "aborted"},
+			false,
+		),
+		Entry(
+			"completed with planning phase",
+			lib.TaskFrontmatter{"phase": "planning", "status": "completed"},
+			false,
+		),
 		// Everything that can still spawn keeps it, including the conservative
 		// fallbacks: an absent or unrecognised phase must retain, never empty a
 		// body that a spawn could need.
@@ -191,6 +204,11 @@ var _ = Describe("TaskView", func() {
 		Entry("planning", lib.TaskFrontmatter{"phase": "planning"}, true),
 		Entry("no phase", lib.TaskFrontmatter{"status": "in_progress"}, true),
 		Entry("unknown phase", lib.TaskFrontmatter{"phase": "not-a-phase"}, true),
+		Entry(
+			"in_progress with execution phase",
+			lib.TaskFrontmatter{"phase": "execution", "status": "in_progress"},
+			true,
+		),
 	)
 
 	It(

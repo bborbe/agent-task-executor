@@ -68,6 +68,9 @@ func (h *taskEventHandler) evalDeferredRespawns(ctx context.Context) error {
 	// One evaluation pass pays for at most one vault-index read, however many due
 	// entries it examines. Each tick gets a fresh cache.
 	ctx = withVaultIndexCache(ctx)
+	// One token-spend scan per (assignee, window) per evaluation, shared by
+	// every due entry of the tick; see token_spend_cache.go.
+	ctx = withTokenSpendCache(ctx)
 	suppressions := &indexTerminalSuppression{}
 	defer suppressions.report()
 
