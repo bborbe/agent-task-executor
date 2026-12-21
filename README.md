@@ -40,16 +40,16 @@ A Config may declare `runWindow` (IANA `timezone`, `weekdayStart` / `weekdayEnd`
 ```yaml
 run_window:
   timezone: Europe/Berlin
-  weekday_start: "00:00"   # equal start and end admit every weekday minute
+  weekday_start: "00:00"   # quote the times; equal start and end admit every weekday minute
   weekday_end: "00:00"
   weekend_all_day: true
 run_window_set_by: operator
 ```
 
-- **Who may set it:** only the operator. A `run_window` with any other `run_window_set_by` (or none) is ignored and the agent's window applies. A task window can admit a run in hours the agent's window excludes on purpose — the strategy-prototype agent's night window exists because its LLM backend is permitted only outside business hours — so an override waives that rule for one task.
+- **Who may set it:** only the operator. Quote the times: a YAML 1.1 decoder reads an unquoted `00:00` as a number, which fails closed and blocks the task. A `run_window` with any other `run_window_set_by` (or none) is ignored and the agent's window applies. A task window can admit a run in hours the agent's window excludes on purpose — the strategy-prototype agent's night window exists because its LLM backend is permitted only outside business hours — so an override waives that rule for one task.
 - **Fails closed:** an operator-set `run_window` that cannot be read — an unparseable or half-set weekday pair, an unknown zone, an unknown key, a wrong value type, or a scalar instead of a map — admits nothing. It never falls back to the agent's window.
 - **What still holds:** `maxConcurrentJobs` and the pod quota, and `runBudgetSeconds`. The Job deadline is capped at the close of the effective window; an always-open window never closes, so the run budget alone caps the Job.
-- **Token ceiling:** `tokenCeiling` stays per agent window and is not checked when a task window admits a run outside the agent's window. Instead that run is charged to the **next** agent window: the sum starts 30 minutes after the agent's previous window **closed** (`pkg.TokenWindowStart`, `TokenWindowTailGrace`), not where the current one opened. The grace keeps a night's last runs — stopped by their deadline at the close, `completed_at` just after it — with that night; `metrics_runs` records no start time to tell them apart otherwise.
+- **Token ceiling:** `tokenCeiling` stays per agent window and is not checked when a task window admits a run outside the agent's window. Instead that run is charged to the **next** agent window: the sum starts 30 minutes after the agent's previous window **closed** (`pkg.TokenWindowStart`, `TokenWindowTailGrace`), not where the current one opened. The grace keeps a night's last runs — stopped by their deadline at the close, `completed_at` just after it — with that night; `metrics_runs` records no start time to tell them apart otherwise. The trade: a task-window run that completes in the first 30 minutes after the agent's close is charged to no window, and for every ceilinged agent a run whose `completed_at` lands more than 30 minutes after the close (for example a write delayed while the executor was down) now counts against the next night.
 - **Provenance is self-asserted:** the executor trusts the `run_window_set_by` value it reads, like `flag_set_by`. It keeps an agent from waiving the window by accident, not an agent that writes `operator` on purpose.
 
 ## Reconcile loop configuration

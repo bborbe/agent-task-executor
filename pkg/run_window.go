@@ -105,7 +105,9 @@ func TokenWindowStart(now time.Time, window *agentv1.RunWindow) (time.Time, bool
 		}
 		probe = probe.Add(-time.Minute)
 	}
-	// Always open, or no previous window found: the current window's start.
+	// Defensive: every weekly shape with a gap has an open minute within eight
+	// days, and an always-open window never reaches here (CurrentRunWindowStart
+	// reports no current window for it).
 	return start, true
 }
 

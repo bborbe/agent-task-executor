@@ -223,6 +223,40 @@ var _ = Describe("TokenWindowStart", func() {
 		Expect(since).To(BeTemporally("==", berlin(21, 0, 30)))
 	})
 
+	It("keeps the current window's start when the gap is shorter than the grace", func() {
+		// Weekdays 06:20-06:00: a 20-minute gap, shorter than the 30-minute grace.
+		short := &agentv1.RunWindow{
+			Timezone:     "Europe/Berlin",
+			WeekdayStart: "06:20",
+			WeekdayEnd:   "06:00",
+		}
+		since, ok := pkg.TokenWindowStart(berlin(22, 6, 25), short)
+		Expect(ok).To(BeTrue())
+		Expect(since).To(BeTemporally("==", berlin(22, 6, 20)))
+	})
+
+	It("reports no window to sum for a nil or an always-open window", func() {
+		_, ok := pkg.TokenWindowStart(berlin(22, 20, 5), nil)
+		Expect(ok).To(BeFalse())
+		alwaysOpen := &agentv1.RunWindow{
+			Timezone: "Europe/Berlin", WeekdayStart: "00:00", WeekdayEnd: "00:00", WeekendAllDay: true,
+		}
+		_, ok = pkg.TokenWindowStart(berlin(22, 20, 5), alwaysOpen)
+		Expect(ok).To(BeFalse())
+	})
+
+	It("keeps wall-clock times across the spring DST change", func() {
+		// Europe/Berlin moves to summer time on Sunday 2027-03-28; Tuesday 30th's
+		// sum starts at that morning's 06:00 close plus the grace, in local time.
+		since, ok := pkg.TokenWindowStart(
+			time.Date(2027, time.March, 30, 20, 5, 0, 0, mustLocation("Europe/Berlin")), window,
+		)
+		Expect(ok).To(BeTrue())
+		Expect(
+			since,
+		).To(BeTemporally("==", time.Date(2027, time.March, 30, 6, 30, 0, 0, mustLocation("Europe/Berlin"))))
+	})
+
 	It("reports no window to sum outside the agent's window", func() {
 		_, ok := pkg.TokenWindowStart(berlin(21, 15, 0), window)
 		Expect(ok).To(BeFalse())
