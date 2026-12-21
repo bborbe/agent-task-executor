@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: let a task carry its own run window. A task with `run_window` (same fields as the Config's `runWindow`, in snake case) and `run_window_set_by: operator` is admitted and given its Job deadline by its own window instead of its agent's (`pkg.EffectiveRunWindow`, used by `deferIfOutsideRunWindow` and `spawnClaimedJob`); a window set by anyone else is ignored, and a malformed operator-set window admits nothing. The concurrency cap and run budget still apply. The token-ceiling sum now starts at the agent window's previous close (`pkg.TokenWindowStart`), so a run admitted between two windows is charged to the next one. Lets a new agent release be smoke-tested on dev outside its night window
+
 ## v0.72.12
 
 - fix: cut the task executor's memory below its 256Mi limit so it stops OOM-killing every ~17 minutes on dev. `tokenSpendSince` now memoizes the per-assignee window sum per reconcile pass and per deferred-respawn tick (`pkg/handler/token_spend_cache.go`, wired in `ReconcileOnce` and `evalDeferredRespawns`), so the 21 candidates and 16 deferred entries no longer each re-read the same 112 task documents (~5,800 document reads a minute, each decoding the whole frontmatter map); and the task view drops the body of a task with a terminal **status** as well as a terminal phase (`pkg/handler/task_view.go` `ConsumeMessage`), so the 2,253 personal-vault aborted/completed tasks at a non-terminal phase stop retaining their bodies; the terminal-status gate (`pkg/handler/terminal_gate_divergence.go` `applyTerminalStatusGate`) refuses a body-less view task the vault index reports re-armed, so the override waits for the event that carries the body back instead of spawning an empty task file and a repo-level pr-review claim key. Measured on nukedev 2026-12-20: post-GC live heap 166–181MB, RSS 238–258MB against the 268,435,456 limit, `task_view_ready tasks=54415 retained_bodies=7499`

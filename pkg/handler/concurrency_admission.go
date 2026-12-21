@@ -45,17 +45,22 @@ func (h *taskEventHandler) deferIfNotAdmitted(
 	return h.deferIfAtConcurrencyCap(ctx, task, config, claim)
 }
 
-// deferIfOutsideRunWindow reports whether the agent's run window is currently
-// closed, and if so defers the respawn until it opens.
+// deferIfOutsideRunWindow reports whether the task's effective run window — its
+// own operator-set window when it carries one, otherwise the agent's — is
+// currently closed, and if so defers the respawn until it opens.
 func (h *taskEventHandler) deferIfOutsideRunWindow(
 	task lib.Task,
 	config *pkg.AgentConfiguration,
 ) bool {
-	if config == nil || config.RunWindow == nil {
+	if config == nil {
+		return false
+	}
+	window := pkg.EffectiveRunWindow(task, config.RunWindow)
+	if window == nil {
 		return false
 	}
 	now := h.currentDateTime.Now().Time()
-	allowed, nextOpen := pkg.IsWithinRunWindow(now, config.RunWindow)
+	allowed, nextOpen := pkg.IsWithinRunWindow(now, window)
 	if allowed {
 		return false
 	}

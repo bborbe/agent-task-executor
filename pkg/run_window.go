@@ -71,6 +71,30 @@ func CurrentRunWindowStart(now time.Time, window *agentv1.RunWindow) (time.Time,
 	return time.Time{}, false
 }
 
+// TokenWindowStart returns the lower bound for the per-window token sum: the
+// instant the agent's window last closed before the current window opened. A
+// run that completed between two windows — admitted outside the agent's
+// window by a task's own window — is therefore charged to the next window
+// rather than to none. ok is false when there is no current window to sum.
+func TokenWindowStart(now time.Time, window *agentv1.RunWindow) (time.Time, bool) {
+	start, ok := CurrentRunWindowStart(now, window)
+	if !ok {
+		return time.Time{}, false
+	}
+	// Walk back through the gap before the current window to the last minute
+	// inside the previous one; the minute after it is the previous close.
+	// Bounded to eight days like every other scan here. A window with no gap
+	// (always open) or none found keeps the current window's start.
+	probe := start.Add(-time.Minute)
+	for i := 0; i < 8*24*60; i++ {
+		if inRunWindowAt(probe, window) {
+			return probe.Add(time.Minute), true
+		}
+		probe = probe.Add(-time.Minute)
+	}
+	return start, true
+}
+
 // SecondsUntilRunWindowClose returns how long the window stays open from now.
 // The caller caps a Job's deadline with it so a run admitted near the end of the
 // window is stopped when the window closes rather than running into business

@@ -24,7 +24,9 @@ import (
 // concurrency cap (so an over-budget agent does not hold a slot it could not use).
 //
 // The sum is a durable read: the assignee's tasks are listed and each task's
-// metrics_runs history is read, summing the runs that completed inside the window. No
+// metrics_runs history is read, summing the runs that completed since the agent's
+// window last closed — so a run a task's own window admitted between two windows is
+// charged to the next one (see pkg.TokenWindowStart). No
 // in-memory accumulator, so a restart does not reset the budget.
 func (h *taskEventHandler) deferIfOverTokenCeiling(
 	ctx context.Context,
@@ -36,7 +38,7 @@ func (h *taskEventHandler) deferIfOverTokenCeiling(
 		return false, nil
 	}
 	now := h.currentDateTime.Now().Time()
-	since, ok := pkg.CurrentRunWindowStart(now, config.RunWindow)
+	since, ok := pkg.TokenWindowStart(now, config.RunWindow)
 	if !ok {
 		return false, nil
 	}

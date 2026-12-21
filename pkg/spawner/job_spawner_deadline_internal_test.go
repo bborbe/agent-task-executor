@@ -100,3 +100,63 @@ func TestApplyActiveDeadlineSecondsIgnoresAnAbsentWindow(t *testing.T) {
 		t.Fatalf("ActiveDeadlineSeconds = %d, want 7200 (no window means no cap)", got)
 	}
 }
+
+// A task admitted by its own always-open window is spawned with that window in
+// its config (see the handler's spawnClaimedJob). Such a window never closes,
+// so the run budget alone caps the Job — it is not cut at 06:00 or anywhere else.
+func TestApplyActiveDeadlineSecondsUsesBudgetForAnAlwaysOpenTaskWindow(t *testing.T) {
+	job := &batchv1.Job{}
+	zombie := int32(10800)
+	config := pkg.AgentConfiguration{
+		RunWindow: &agentv1.RunWindow{
+			Timezone:      "Europe/Berlin",
+			WeekdayStart:  "00:00",
+			WeekdayEnd:    "00:00",
+			WeekendAllDay: true,
+		},
+		RunBudgetSeconds:        7200,
+		ZombieJobTimeoutSeconds: &zombie,
+	}
+
+	applyActiveDeadlineSeconds(
+		config,
+		"job",
+		lib.TaskIdentifier("task"),
+		job,
+		berlinClock(t, 15, 0),
+	)
+
+	if job.Spec.ActiveDeadlineSeconds == nil {
+		t.Fatal("ActiveDeadlineSeconds was not stamped")
+	}
+	if got := *job.Spec.ActiveDeadlineSeconds; got != 7200 {
+		t.Fatalf("ActiveDeadlineSeconds = %d, want 7200 (no window close, budget caps)", got)
+	}
+}
+
+// A task window that closes before the budget still caps the Job at its close.
+func TestApplyActiveDeadlineSecondsCapsAtATaskWindowClose(t *testing.T) {
+	job := &batchv1.Job{}
+	zombie := int32(10800)
+	config := pkg.AgentConfiguration{
+		RunWindow: &agentv1.RunWindow{
+			Timezone:     "Europe/Berlin",
+			WeekdayStart: "08:00",
+			WeekdayEnd:   "18:00",
+		},
+		RunBudgetSeconds:        7200,
+		ZombieJobTimeoutSeconds: &zombie,
+	}
+
+	applyActiveDeadlineSeconds(
+		config,
+		"job",
+		lib.TaskIdentifier("task"),
+		job,
+		berlinClock(t, 17, 0),
+	)
+
+	if got := *job.Spec.ActiveDeadlineSeconds; got != 3600 {
+		t.Fatalf("ActiveDeadlineSeconds = %d, want 3600 (task window closes at 18:00)", got)
+	}
+}

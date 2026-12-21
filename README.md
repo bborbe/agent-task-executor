@@ -31,6 +31,26 @@ A deferral is counted by `agent_executor_task_events_total{result="deferred_conc
 
 A denied quota read — for example before the executor's Role gains the `resourcequotas` grant — degrades to the declared cap and logs `event=pod_quota_read_failed`, so shipping the executor before the RBAC change is safe.
 
+## Run window
+
+A Config may declare `runWindow` (IANA `timezone`, `weekdayStart` / `weekdayEnd` as `HH:MM`, `weekendAllDay`). Outside it a spawn is deferred and re-driven when the window opens, and a Job admitted inside it gets an `activeDeadlineSeconds` capped at the window's close. A window whose times cannot be parsed admits nothing.
+
+**A task may carry its own window**, which then replaces the agent's for that task. The executor reads the Config's window, reads the task, and when the task carries `run_window` **and** `run_window_set_by: operator`, the task's window is the effective one for admission and for the Job deadline:
+
+```yaml
+run_window:
+  timezone: Europe/Berlin
+  weekday_start: "00:00"   # equal start and end admit every weekday minute
+  weekday_end: "00:00"
+  weekend_all_day: true
+run_window_set_by: operator
+```
+
+- **Who may set it:** only the operator. A `run_window` with any other `run_window_set_by` (or none) is ignored and the agent's window applies. A task window can admit a run in hours the agent's window excludes on purpose — the strategy-prototype agent's night window exists because its LLM backend is permitted only outside business hours — so an override waives that rule for one task.
+- **Fails closed:** an operator-set `run_window` that cannot be read — an unparseable or half-set weekday pair, an unknown zone, an unknown key, a wrong value type, or a scalar instead of a map — admits nothing. It never falls back to the agent's window.
+- **What still holds:** `maxConcurrentJobs` and the pod quota, and `runBudgetSeconds`. The Job deadline is capped at the close of the effective window; an always-open window never closes, so the run budget alone caps the Job.
+- **Token ceiling:** `tokenCeiling` stays per agent window. The sum starts where the agent's previous window **closed**, not where the current one opened, so a run a task window admitted between two windows is charged to the next one (`pkg.TokenWindowStart`).
+
 ## Reconcile loop configuration
 
 The reconcile loop re-derives running tasks from the in-memory task view and
