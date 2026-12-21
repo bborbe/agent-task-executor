@@ -467,7 +467,7 @@ func (m *leaseManager) claimPairLocked(
 			return nil, errors.Errorf(ctx, "claim key %q is not a claim address", secondary)
 		}
 	}
-	if held, found := m.findHeld(primary); found {
+	if held, found := m.findHeld(primary); found && !m.handOverSuccessHold(ctx, held, taskID) {
 		glog.V(3).Infof("claim pair: key %s already held by task %s", primary, held.taskID)
 		countClaim("conflict")
 		return nil, ErrLeaseConflict
@@ -527,6 +527,44 @@ func (m *leaseManager) claimPairLocked(
 	}
 	countClaim("error")
 	return nil, err
+}
+
+// handOverSuccessHold releases a pull request claim that is held only for its
+// success hold, so taskID can take it, and reports whether the key is free.
+//
+// The hold keeps a peer from re-running the task that just succeeded. A pull
+// request claim is shared by every head of that pull request, so the same hold
+// also kept the next head's review waiting for up to SuccessGracePeriod.
+// Handing the key over keeps the protection: the successor holds the same key,
+// so a peer's claim for the finished head still conflicts.
+//
+// Every other claim keeps its hold: a task claim has no other task to serve,
+// and releaseLocked refuses while the finished task's Job still runs. The
+// caller holds m.mu.
+func (m *leaseManager) handOverSuccessHold(
+	ctx context.Context,
+	held *heldClaim,
+	taskID string,
+) bool {
+	if !held.target.isPR() || held.taskID == taskID ||
+		!m.currentDateTime.Now().Time().Before(held.holdUntil.Time()) {
+		return false
+	}
+	if err := m.releaseLocked(ctx, held); err != nil {
+		glog.Warningf(
+			"event=success_hold_handover_failed key=%s task_id=%s next_task_id=%s error=%v",
+			held.key, held.taskID, taskID, err,
+		)
+		return false
+	}
+	if _, found := m.findHeld(held.key); found {
+		return false
+	}
+	glog.Infof(
+		"event=success_hold_handed_over key=%s task_id=%s next_task_id=%s",
+		held.key, held.taskID, taskID,
+	)
+	return true
 }
 
 // createPrimary acquires the primary claim and reports whether it was recovered
