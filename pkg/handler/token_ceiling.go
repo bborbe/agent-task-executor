@@ -20,11 +20,16 @@ import (
 
 // deferIfOverTokenCeiling reports whether the agent's token spend in the current run
 // window already meets its configured ceiling, and if so defers the respawn. It runs
-// after the window check (so it only ever sees an open window) and before the
-// concurrency cap (so an over-budget agent does not hold a slot it could not use).
+// after the window check and before the concurrency cap (so an over-budget agent does
+// not hold a slot it could not use). It always reads the agent's window, never a
+// task's own: a task admitted outside the agent's window by its own window is not
+// capped here at admission (there is no current agent window to sum) — by design,
+// its spend is charged to the next agent window instead (pkg.TokenWindowStart).
 //
 // The sum is a durable read: the assignee's tasks are listed and each task's
-// metrics_runs history is read, summing the runs that completed inside the window. No
+// metrics_runs history is read, summing the runs that completed since the agent's
+// window last closed — so a run a task's own window admitted between two windows is
+// charged to the next one (see pkg.TokenWindowStart). No
 // in-memory accumulator, so a restart does not reset the budget.
 func (h *taskEventHandler) deferIfOverTokenCeiling(
 	ctx context.Context,
@@ -36,7 +41,7 @@ func (h *taskEventHandler) deferIfOverTokenCeiling(
 		return false, nil
 	}
 	now := h.currentDateTime.Now().Time()
-	since, ok := pkg.CurrentRunWindowStart(now, config.RunWindow)
+	since, ok := pkg.TokenWindowStart(now, config.RunWindow)
 	if !ok {
 		return false, nil
 	}

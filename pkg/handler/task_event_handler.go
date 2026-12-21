@@ -1044,7 +1044,11 @@ func (h *taskEventHandler) spawnClaimedJob(
 	// Generated once per spawn and threaded through the Job env and the frontmatter notification.
 	sessionID := uuid.NewString()
 	spawnAt := h.currentDateTime.Now().Time()
-	jobName, err := h.jobSpawner.SpawnJob(ctx, task, *config, sessionID)
+	// The Job deadline is capped by the window that admitted the task, so a task
+	// with its own window is not cut off at the agent's window close.
+	spawnConfig := *config
+	spawnConfig.RunWindow = pkg.EffectiveRunWindow(task, config.RunWindow)
+	jobName, err := h.jobSpawner.SpawnJob(ctx, task, spawnConfig, sessionID)
 	if err != nil {
 		metrics.TaskEventsTotal.WithLabelValues("error").Inc()
 		// A claim taken for a Job that was never created must not stay held.
