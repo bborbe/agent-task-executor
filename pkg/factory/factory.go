@@ -360,6 +360,7 @@ func CreateTaskView(
 	topicPrefix base.TopicPrefix,
 	currentDateTimeGetter libtime.CurrentDateTimeGetter,
 	skipCorruptBatches bool,
+	acceptsVault func(string) bool,
 ) (handler.TaskView, run.Func) {
 	topic := lib.TaskV1SchemaID.EventTopic(topicPrefix)
 	view := handler.NewTaskView(
@@ -368,6 +369,7 @@ func CreateTaskView(
 		},
 		topic,
 		currentDateTimeGetter,
+		acceptsVault,
 	)
 	consumer := libkafka.NewSimpleConsumer(
 		saramaClient,

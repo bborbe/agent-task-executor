@@ -130,6 +130,7 @@ func newAbsentClaimHarness(
 		},
 		libkafka.Topic("test-topic"),
 		clock,
+		func(string) bool { return true },
 	)
 	if err := view.CaptureHighWaterMarks(ctx); err != nil {
 		t.Fatalf("capture high-water marks: %v", err)
