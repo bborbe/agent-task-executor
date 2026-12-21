@@ -143,7 +143,9 @@ func (v *taskView) ConsumeMessage(ctx context.Context, msg *sarama.ConsumerMessa
 		// as the phase side: measured on nuke dev 2026-12-20, 2,253 of the
 		// personal vault's 5,247 retained bodies were aborted/completed tasks
 		// whose phase was never moved off execution/planning/todo. A reopened
-		// task publishes a new event, which carries the body back.
+		// task publishes a new event, which carries the body back; until it
+		// does, applyTerminalStatusGate refuses a body-less task the vault
+		// reports re-armed, so the override never spawns an empty task file.
 		if isTerminalForView(task) {
 			task.Content = ""
 		}

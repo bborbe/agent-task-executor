@@ -129,6 +129,7 @@ var _ = Describe("terminal gate divergence", func() {
 				"assignee": "claude",
 				"stage":    "prod",
 			},
+			Content: "the body",
 		}
 	}
 
@@ -188,6 +189,31 @@ var _ = Describe("terminal gate divergence", func() {
 		Expect(out).To(ContainSubstring("view_status=completed"))
 		Expect(out).To(ContainSubstring("vault_status=in_progress"))
 		Expect(out).To(ContainSubstring("decision_source=vault"))
+	})
+
+	It("refuses a body-less terminal view task until the re-armed event replays", func() {
+		// The view drops the body of a terminal-status task (task_view.go
+		// ConsumeMessage), so a re-arm whose event has not replayed yet arrives
+		// here with an empty Content. Spawning it would render an empty task
+		// file and, for a pr-review task, key the claim on the repo instead of
+		// the PR. The gate refuses until the event that carries the body lands.
+		bodyless := terminalGateTask("tid-a", "completed", "execution")
+		bodyless.Content = ""
+		fakeView.SnapshotReturns([]lib.Task{bodyless})
+		fakeResolver.ResolveReturns(terminalGateConfig(domain.TaskPhaseExecution), nil)
+		stub := &terminalGateIndexStub{items: []claim.TaskIndexItem{
+			{ID: "tid-a", Status: "in_progress", Phase: "execution"},
+		}}
+		h := terminalGateBuild(fakeView, stub)
+
+		out := deferredGateCaptureStderr(func() {
+			Expect(h.ReconcileOnce(ctx)).To(Succeed())
+		})
+
+		Expect(strings.Count(out, "event=reconcile_refused")).To(Equal(1))
+		Expect(out).To(ContainSubstring("gate=terminal_status"))
+		Expect(strings.Count(out, "event=terminal_gate_divergence")).To(Equal(0))
+		Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(0))
 	})
 
 	It("still refuses a terminal view over a terminal vault (AC 7)", func() {
