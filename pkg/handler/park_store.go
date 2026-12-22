@@ -6,7 +6,6 @@ package handler
 
 import (
 	"context"
-	"strconv"
 	"time"
 
 	lib "github.com/bborbe/agent"
@@ -220,9 +219,7 @@ func (h *taskEventHandler) markParkLanded(
 		return
 	}
 	// Both outcomes log the marker, so the attempts per marker can be counted.
-	marker := claim.ParkLandedPrefix + string(taskID) + "/" +
-		claim.RedriveStreakPhaseComponent(phase) + "/" +
-		strconv.FormatInt(completedAt.Unix(), 10)
+	marker := claim.ParkLandedKey(string(taskID), phase, libtime.DateTime(completedAt))
 	writeCtx, cancel := context.WithTimeout(ctx, landedMarkerWriteTimeout)
 	defer cancel()
 	if err := store.RecordLanded(
