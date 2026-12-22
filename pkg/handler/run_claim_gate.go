@@ -20,10 +20,11 @@ import (
 // covers the whole window a single trading run may occupy.
 const DefaultRunClaimTTL = 2 * time.Hour
 
-// suppressForActiveRun answers the two frontmatter liveness gates in order:
-// the existing current_job gate first, then the run_claim gate. It exists
-// because spawnIfNeededClaimed is at gocognit's limit of 20; folding both
-// gates behind one call keeps the funnel's complexity unchanged.
+// suppressForActiveRun answers the frontmatter liveness gates in order: the
+// existing current_job gate first, then the run_claim gate, then the run-window
+// start gate. It exists because spawnIfNeededClaimed is at gocognit's limit of
+// 20; folding these gates behind one call keeps the funnel's complexity
+// unchanged.
 func (h *taskEventHandler) suppressForActiveRun(
 	ctx context.Context,
 	task lib.Task,
@@ -34,7 +35,10 @@ func (h *taskEventHandler) suppressForActiveRun(
 	if err != nil || suppress {
 		return suppress, err
 	}
-	return h.suppressForLiveRunClaim(task), nil
+	if h.suppressForLiveRunClaim(task) {
+		return true, nil
+	}
+	return h.suppressForStartedInWindow(task, config), nil
 }
 
 // suppressForLiveRunClaim answers the run_claim gate. A task whose frontmatter

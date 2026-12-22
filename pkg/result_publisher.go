@@ -23,6 +23,7 @@ import (
 	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/golang/glog"
+	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/bborbe/agent-task-executor/pkg/claim"
@@ -583,32 +584,55 @@ func targetVaultFromTask(task lib.Task) string {
 	return vault
 }
 
+// hasValidSessionUUID reports whether the task already carries a parseable
+// session UUID. The vault API treats a valid UUID as immutable, so a spawn
+// notification must not name a new one when this is true.
+func hasValidSessionUUID(task lib.Task) bool {
+	raw, ok := task.Frontmatter.String("claude_session_id")
+	if !ok || raw == "" {
+		return false
+	}
+	_, err := uuid.Parse(raw)
+	return err == nil
+}
+
 func (p *resultPublisher) PublishSpawnNotification(
 	ctx context.Context,
 	task lib.Task,
 	jobName string,
 	sessionID string,
 ) error {
+	updates := lib.TaskFrontmatter{
+		"spawn_notification": true,
+		"current_job":        jobName,
+		"job_started_at":     p.currentDateTime.Now().UTC().Format("2006-01-02T15:04:05Z07:00"),
+		// Cleared at spawn so the value the park gate reads describes THIS
+		// run, not the last one that managed to deliver. Two cases need it.
+		// An agent that reports failure with an empty Output publishes no
+		// frontmatter at all — the passthrough generator stamps onto
+		// result.Output — so without this the controller's on-disk-first
+		// merge keeps the previous run's `done` and the park fires on a
+		// stale value. And a Job that exits 0 without delivering at all
+		// leaves the field empty rather than inheriting a success it never
+		// had. Empty is the safe direction: the park requires `done`, so an
+		// empty field re-drives instead of parking.
+		"last_result_status": "",
+	}
+	// The vault API refuses to overwrite a live session UUID with a different
+	// value (409 session_uuid_immutable), and one refused key fails the WHOLE
+	// update-frontmatter patch. Sending the fresh per-spawn session id on a task
+	// that already carries one therefore dropped current_job, job_started_at and
+	// last_result_status with it — measured 2026-12-22 on the four repeated
+	// prototype tasks, whose job_started_at stayed at 2026-12-14 while their
+	// Jobs were re-spawned through the night. Only the first spawn stamps the
+	// session id; later spawns keep the one the task already carries.
+	if !hasValidSessionUUID(task) {
+		updates["claude_session_id"] = sessionID
+	}
 	cmd := taskcmd.UpdateFrontmatterCommand{
 		TaskIdentifier: task.TaskIdentifier,
 		TargetVault:    targetVaultFromTask(task),
-		Updates: lib.TaskFrontmatter{
-			"spawn_notification": true,
-			"current_job":        jobName,
-			"job_started_at":     p.currentDateTime.Now().UTC().Format("2006-01-02T15:04:05Z07:00"),
-			"claude_session_id":  sessionID,
-			// Cleared at spawn so the value the park gate reads describes THIS
-			// run, not the last one that managed to deliver. Two cases need it.
-			// An agent that reports failure with an empty Output publishes no
-			// frontmatter at all — the passthrough generator stamps onto
-			// result.Output — so without this the controller's on-disk-first
-			// merge keeps the previous run's `done` and the park fires on a
-			// stale value. And a Job that exits 0 without delivering at all
-			// leaves the field empty rather than inheriting a success it never
-			// had. Empty is the safe direction: the park requires `done`, so an
-			// empty field re-drives instead of parking.
-			"last_result_status": "",
-		},
+		Updates:        updates,
 	}
 	// A re-armed task can still carry the park a PREVIOUS run wrote. The
 	// frontmatter above is cleared for the same reason, but the body section is

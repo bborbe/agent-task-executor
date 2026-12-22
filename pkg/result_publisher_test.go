@@ -193,6 +193,36 @@ var _ = Describe("ResultPublisher", func() {
 			Expect(cmd.Body).To(BeNil())
 		})
 
+		It("keeps an existing valid claude_session_id out of the updates", func() {
+			task := lib.Task{
+				TaskIdentifier: lib.TaskIdentifier("test-task-session-immutable"),
+				Frontmatter: lib.TaskFrontmatter{
+					"status":            "in_progress",
+					"phase":             "planning",
+					"assignee":          "claude",
+					"claude_session_id": "11111111-2222-3333-4444-555555555555",
+				},
+				Content: lib.TaskContent("do the work"),
+			}
+			err := publisher.PublishSpawnNotification(
+				ctx,
+				task,
+				"claude-20260418120000",
+				"99999999-8888-7777-6666-555555555555",
+			)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(producer.messages).To(HaveLen(1))
+			_, cmd := decodeUpdateFrontmatterCommand(producer.messages[0])
+
+			// The vault API refuses to overwrite a live session UUID and fails the
+			// whole patch, so a second spawn must not name a new one.
+			Expect(cmd.Updates).NotTo(HaveKey("claude_session_id"))
+			Expect(cmd.Updates).To(HaveLen(4))
+			Expect(cmd.Updates["current_job"]).To(Equal("claude-20260418120000"))
+			Expect(cmd.Updates["job_started_at"]).To(Equal("2026-04-18T12:00:00Z"))
+		})
+
 		It("supersedes a stale ## Parked at spawn", func() {
 			task := lib.Task{
 				TaskIdentifier: lib.TaskIdentifier("test-task-rearmed"),
