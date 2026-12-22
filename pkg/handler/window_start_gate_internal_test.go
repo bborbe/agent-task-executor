@@ -178,3 +178,61 @@ func TestAgentWithoutRunWindowIsAdmitted(t *testing.T) {
 		t.Fatalf("spawned = %d, want 1", spawner.spawned)
 	}
 }
+
+// TestStartedExactlyAtWindowStartIsSuppressed pins the boundary: the window
+// opened at 19:00Z (20:00 CET), and a job_started_at equal to it is inside the
+// window, not before it.
+func TestStartedExactlyAtWindowStartIsSuppressed(t *testing.T) {
+	ctx := context.Background()
+	h, spawner := newWindowGateHandler(t, windowClock(), prototypeRunWindow)
+
+	task := windowGateTask("2026-12-22T19:00:00Z")
+	outcome, err := h.spawnIfNeededClaimed(ctx, task, &pkg.AgentConfiguration{
+		Assignee:  "claude",
+		Image:     "img",
+		RunWindow: prototypeRunWindow,
+	}, nil)
+	if err != nil {
+		t.Fatalf("spawn: %v", err)
+	}
+	if outcome != spawnOutcomeSuppressed {
+		t.Fatalf("outcome = %v, want spawnOutcomeSuppressed", outcome)
+	}
+	if spawner.spawned != 0 {
+		t.Fatalf("spawned = %d, want 0", spawner.spawned)
+	}
+}
+
+// TestUnparseableJobStartedAtIsAdmitted pins the fail-open direction: a value
+// the executor cannot read must not strand the task for a whole window.
+func TestUnparseableJobStartedAtIsAdmitted(t *testing.T) {
+	ctx := context.Background()
+	h, spawner := newWindowGateHandler(t, windowClock(), prototypeRunWindow)
+
+	task := windowGateTask("not-a-timestamp")
+	outcome, err := h.spawnIfNeededClaimed(ctx, task, &pkg.AgentConfiguration{
+		Assignee:  "claude",
+		Image:     "img",
+		RunWindow: prototypeRunWindow,
+	}, nil)
+	if err != nil {
+		t.Fatalf("spawn: %v", err)
+	}
+	if outcome != spawnOutcomeSpawned {
+		t.Fatalf("outcome = %v, want spawnOutcomeSpawned", outcome)
+	}
+	if spawner.spawned != 1 {
+		t.Fatalf("spawned = %d, want 1", spawner.spawned)
+	}
+}
+
+// TestNilConfigIsAdmitted pins the gate's nil guard: a nil config cannot carry
+// a run window, so the gate admits.
+func TestNilConfigIsAdmitted(t *testing.T) {
+	h, _ := newWindowGateHandler(t, windowClock(), prototypeRunWindow)
+
+	task := windowGateTask("2026-12-22T20:10:00Z")
+	if h.suppressForStartedInWindow(task, nil) {
+		t.Fatal("suppressForStartedInWindow(nil config) = true, want false")
+	}
+}
