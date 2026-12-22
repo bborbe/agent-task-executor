@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: write each shared park-landed marker once per pod instead of on every reconcile pass. `TaskStore` remembered only one landed completion per task, so a terminal task with several shared markers overwrote its own memory and wrote all of them again (measured on nuke prod 2026-12-22: 119 failed writes in 30 min from 6 tasks, one task writing 8 markers 6 times each). `pkg/task_store.go` now keeps every landed completion of a task, and `noteParkLanded` checks its 5 s budget before each marker, so one task with many markers can no longer overrun it. A successful write logs `event=park_landed_marker_written`, and both outcomes carry `marker=<ref>`.
+
 ## v0.73.3
 
 - fix: stop a task starting more than once inside one run window, and keep the spawn notification landing after the first spawn. The `run_claim` gate is inert — its only producer was removed 2026-11-21 (`bborbe/trading` `7dcb280087`) because the vault API refuses the field, and the operator kept it out of the PATCH allowlist — so a failed prototype run was re-spawned after every Job (10 / 4 / 4 / 4 starts in the 2026-12-21 night window). `pkg/handler/window_start_gate.go` suppresses a spawn when the task's `job_started_at` falls inside the current run window (`event=spawn_suppressed_window_started`, `agent_executor_task_events_total{result="skipped_window_started"}`), using the task's effective window; agents with no run window are unchanged. `PublishSpawnNotification` now omits `claude_session_id` when the task already carries a valid UUID — the vault API's `session_uuid_immutable` refusal failed the whole update-frontmatter patch, so `current_job` and `job_started_at` never updated after the first spawn.

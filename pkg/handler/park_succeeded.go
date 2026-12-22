@@ -386,13 +386,35 @@ func (h *taskEventHandler) noteParkLanded(ctx context.Context, tasks []lib.Task)
 			}
 			continue
 		}
-		for unix := range loadShared()[string(task.TaskIdentifier)] {
-			completedAt := time.Unix(unix, 0).UTC()
-			if h.taskStore.ParkLanded(task.TaskIdentifier, completedAt) {
-				continue
-			}
-			h.markParkLanded(ctx, task.TaskIdentifier, string(*phase), completedAt)
+		h.noteSharedParksLanded(
+			ctx,
+			task.TaskIdentifier,
+			string(*phase),
+			loadShared()[string(task.TaskIdentifier)],
+			deadline,
+		)
+	}
+}
+
+// noteSharedParksLanded records every shared park marker of one task as landed,
+// skipping those this pod already recorded. One task's markers can spend the
+// whole budget, so it stops at the deadline; the next pass picks up the rest.
+func (h *taskEventHandler) noteSharedParksLanded(
+	ctx context.Context,
+	taskID lib.TaskIdentifier,
+	phase string,
+	markers map[int64]claim.ParkMarker,
+	deadline time.Time,
+) {
+	for unix := range markers {
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			return
 		}
+		completedAt := time.Unix(unix, 0).UTC()
+		if h.taskStore.ParkLanded(taskID, completedAt) {
+			continue
+		}
+		h.markParkLanded(ctx, taskID, phase, completedAt)
 	}
 }
 

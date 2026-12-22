@@ -31,12 +31,14 @@ type TaskStore struct {
 	// for, and when it went out. Keyed by the success's completion time because
 	// that is the only part a re-mark by the informer cannot change.
 	parked map[lib.TaskIdentifier]parkRecord
-	// parkLanded records the completion whose park was observed to have landed:
+	// parkLanded records every completion whose park was observed to have landed:
 	// the task was seen at a terminal phase after the park went out. Only a
 	// landed park can be re-armed by an operator; a park that never landed (the
 	// controller's frontmatter patch refused, the write lost) must be
-	// re-published rather than read as a re-arm.
-	parkLanded map[lib.TaskIdentifier]time.Time
+	// re-published rather than read as a re-arm. A task can carry several shared
+	// park markers, so this is a set: remembering only the latest made each
+	// reconcile pass write the others again.
+	parkLanded map[lib.TaskIdentifier]map[int64]struct{}
 }
 
 // parkRecord is one published park: the success it acted on and when the
@@ -60,7 +62,7 @@ func NewTaskStore() *TaskStore {
 		tasks:      make(map[lib.TaskIdentifier]lib.Task),
 		succeeded:  make(map[lib.TaskIdentifier]SucceededJob),
 		parked:     make(map[lib.TaskIdentifier]parkRecord),
-		parkLanded: make(map[lib.TaskIdentifier]time.Time),
+		parkLanded: make(map[lib.TaskIdentifier]map[int64]struct{}),
 	}
 }
 
@@ -110,10 +112,17 @@ func (s *TaskStore) MarkParkPublished(
 // not that signal, because the controller writes the body before the frontmatter
 // patch and a refused patch leaves the section behind on a task that is still at
 // the succeeded phase.
+//
+// Marks accumulate per task until the next MarkParkPublished clears them.
 func (s *TaskStore) MarkParkLanded(id lib.TaskIdentifier, completedAt time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.parkLanded[id] = completedAt
+	landed, ok := s.parkLanded[id]
+	if !ok {
+		landed = make(map[int64]struct{})
+		s.parkLanded[id] = landed
+	}
+	landed[completedAt.UnixNano()] = struct{}{}
 }
 
 // ParkLanded reports whether the park for the success that completed at
@@ -121,8 +130,8 @@ func (s *TaskStore) MarkParkLanded(id lib.TaskIdentifier, completedAt time.Time)
 func (s *TaskStore) ParkLanded(id lib.TaskIdentifier, completedAt time.Time) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	at, ok := s.parkLanded[id]
-	return ok && at.Equal(completedAt)
+	_, ok := s.parkLanded[id][completedAt.UnixNano()]
+	return ok
 }
 
 // ParkPublishedAt returns when the park for the success that completed at
