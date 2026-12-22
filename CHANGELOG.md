@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: stop a task starting more than once inside one run window, and keep the spawn notification landing after the first spawn. The `run_claim` gate is inert — its only producer was removed 2026-11-21 (`bborbe/trading` `7dcb280087`) because the vault API refuses the field, and the operator kept it out of the PATCH allowlist — so a failed prototype run was re-spawned after every Job (10 / 4 / 4 / 4 starts in the 2026-12-21 night window). `pkg/handler/window_start_gate.go` suppresses a spawn when the task's `job_started_at` falls inside the current run window (`event=spawn_suppressed_window_started`, `agent_executor_task_events_total{result="skipped_window_started"}`), using the task's effective window; agents with no run window are unchanged. `PublishSpawnNotification` now omits `claude_session_id` when the task already carries a valid UUID — the vault API's `session_uuid_immutable` refusal failed the whole update-frontmatter patch, so `current_job` and `job_started_at` never updated after the first spawn.
+
 ## v0.73.2
 
 - fix: a push to a pull request whose previous head was just reviewed no longer waits out that review's success hold. The hold (`SuccessGracePeriod`, 900 s) stops a peer cluster from re-running a finished task, but a `pr-review` claim is keyed per pull request, so it also blocked the next head's review with free slots available: on nuke prod (2026-12-21, about 3 h of logs) 11 of 17 lease-blocked review starts waited on this executor's own hold, 12.4 min at the median. `ClaimPair` now hands a pull request claim in its success hold to a different task and logs `event=success_hold_handed_over`. The successor holds the same key, so a peer still conflicts on the finished head. Task and repository claims, a hold for the same task and a claim whose Job is still running are unchanged; a hold owned by a peer cluster still has to expire.

@@ -509,6 +509,14 @@ var TaskViewSkippedTotal = promauto.NewCounter(prometheus.CounterOpts{
 	Help: "Total number of task event messages the task view could not decode.",
 })
 
+// seedWindowStartGateSeries pre-initialises the run-window start gate's only
+// suppression value. Seeded for the reason the init block exists: an absent
+// series makes a `rate(...) == 0` alert on the gate skip silently instead of
+// firing when it stops suppressing.
+func seedWindowStartGateSeries() {
+	TaskEventsTotal.WithLabelValues("skipped_window_started").Add(0)
+}
+
 // seedDeferredAndRefusalOutcomes pre-initialises the closed set of deferred-respawn
 // and refusal-write outcomes. Same reason as the blocks in init: an absent series
 // makes a `rate(...) == 0` alert skip silently instead of firing on a fleet where
@@ -521,6 +529,7 @@ func seedDeferredAndRefusalOutcomes() {
 	TaskEventsTotal.WithLabelValues("deferred_respawn_spawn_failed").Add(0)
 	TaskEventsTotal.WithLabelValues("deferred_respawn_refusal_write_failed").Add(0)
 	TaskEventsTotal.WithLabelValues("event_refusal_write_failed").Add(0)
+	seedWindowStartGateSeries()
 }
 
 // initReconcileRefusedGateSeries pre-initialises the closed reconcile-refusal
