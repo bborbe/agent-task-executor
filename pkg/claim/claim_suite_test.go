@@ -17,5 +17,7 @@ import (
 func TestClaim(t *testing.T) {
 	time.Local = time.UTC
 	RegisterFailHandler(Fail)
-	RunSpecs(t, "Claim Suite")
+	suiteConfig, reporterConfig := GinkgoConfiguration()
+	suiteConfig.Timeout = 120 * time.Second
+	RunSpecs(t, "Claim Suite", suiteConfig, reporterConfig)
 }
