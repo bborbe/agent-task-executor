@@ -310,6 +310,26 @@ func renewDue(now, lastRenewAt libtime.DateTime) bool {
 // shutdown or a fence can be held up by a store that has stopped answering.
 const ReadBackTimeout = 10 * libtime.Second
 
+// boundedContext bounds one claim call with RequestTimeout. It is the bound
+// for the release path, which must still run on a claim already past its fence
+// point — requestContext would cap the deadline at that past fenceAt and
+// cancel the call at once.
+func boundedContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, RequestTimeout.Duration())
+}
+
+// releaseRefBounded releases one ref under boundedContext and reports the same
+// labels as releaseRef.
+func (m *leaseManager) releaseRefBounded(
+	ctx context.Context,
+	target ClaimTarget,
+	token string,
+) (string, error) {
+	reqCtx, cancel := boundedContext(ctx)
+	defer cancel()
+	return m.releaseRef(reqCtx, target, token)
+}
+
 // recoveryContext returns the bounded context used by the claim recovery path:
 // the read that proves a failed write landed, and the compensating release
 // that unwinds a half-written claim pair. Both run after the caller's context
@@ -959,7 +979,14 @@ func (m *leaseManager) releaseLocked(ctx context.Context, held *heldClaim) error
 	target, token := held.target, held.leaseToken
 	secondKey, secondTarget, secondToken := held.secondKey, held.secondTarget, held.secondToken
 	m.mu.Unlock()
-	running, err := m.jobControl.IsJobRunning(ctx, taskID)
+	// Bounded: the caller holds the claim's key lock across this check, and a
+	// hanging Job lookup would keep Tick from renewing or fencing the claim
+	// while its lease runs out — a peer could then take over a running Job.
+	// The bound is RequestTimeout, not requestContext: a release of a claim
+	// already past its fence point must still run.
+	checkCtx, cancel := boundedContext(ctx)
+	running, err := m.jobControl.IsJobRunning(checkCtx, taskID)
+	cancel()
 	if err != nil {
 		countClaim("error")
 		return errors.Wrapf(ctx, err, "check job running before release")
@@ -978,7 +1005,7 @@ func (m *leaseManager) releaseLocked(ctx context.Context, held *heldClaim) error
 		)
 		return nil
 	}
-	primaryResult, err := m.releaseRef(ctx, target, token)
+	primaryResult, err := m.releaseRefBounded(ctx, target, token)
 	if err != nil {
 		m.mu.Lock()
 		held.releasePending = true
@@ -993,7 +1020,7 @@ func (m *leaseManager) releaseLocked(ctx context.Context, held *heldClaim) error
 		countClaimRemoval(key, taskID, primaryResult, token)
 		return nil
 	}
-	secondaryResult, err := m.releaseRef(ctx, secondTarget, secondToken)
+	secondaryResult, err := m.releaseRefBounded(ctx, secondTarget, secondToken)
 	if err != nil {
 		m.mu.Lock()
 		held.releasePending = true

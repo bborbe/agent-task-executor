@@ -66,17 +66,18 @@ func (m *leaseManager) Tick(ctx context.Context) error {
 // operation holds right now is skipped for this pass: that operation is already
 // working on the claim, and waiting here would stall every other held claim
 // behind it. fn must not acquire another key's lock.
-func (m *leaseManager) withKey(key string, fn func(held *heldClaim)) {
+func (m *leaseManager) withKey(key string, fn func(held *heldClaim)) bool {
 	unlock, ok := m.keyLocks.tryLock(key)
 	if !ok {
-		return
+		return false
 	}
 	defer unlock()
 	held, ok := m.getHeld(key)
 	if !ok {
-		return
+		return true
 	}
 	fn(held)
+	return true
 }
 
 // retryPendingDeletions retries the Job deletion of claims that were already
@@ -121,9 +122,15 @@ func (m *leaseManager) evaluateFence(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		m.withKey(key, func(held *heldClaim) {
+		if !m.withKey(key, func(held *heldClaim) {
 			m.evaluateFenceHeld(ctx, key, held, m.currentDateTime.Now())
-		})
+		}) {
+			// The key is busy with another operation (a release, a claim, a
+			// spawn marker). That operation is on this claim now, so the fence
+			// waits for the next tick — but a skipped fence is logged so a
+			// claim that sits fence-due behind a busy key is visible.
+			glog.Warningf("event=claim_fence_skipped key=%s reason=key_busy", key)
+		}
 	}
 }
 
@@ -276,35 +283,55 @@ func (m *leaseManager) releaseJoblessClaims(ctx context.Context) {
 			return
 		}
 		m.withKey(key, func(held *heldClaim) {
-			m.mu.Lock()
-			held.lastJoblessCheckAt = now
-			taskID := held.taskID
-			m.mu.Unlock()
-			checkCtx, cancel := m.requestContext(ctx)
-			running, err := m.jobControl.IsJobRunning(checkCtx, taskID)
-			cancel()
-			if err != nil {
-				countClaim("error")
-				return
-			}
-			if running {
-				m.mu.Lock()
-				held.joblessSince = libtime.DateTime(stdtime.Time{})
-				m.mu.Unlock()
-				return
-			}
-			m.mu.Lock()
-			if held.joblessSince.Time().IsZero() {
-				held.joblessSince = now
-			}
-			since := held.joblessSince
-			m.mu.Unlock()
-			if now.Sub(since) < JoblessGrace {
-				return
-			}
-			m.releaseJoblessClaim(ctx, key, held)
+			m.releaseJoblessForKey(ctx, key, held, now)
 		})
 	}
+}
+
+// releaseJoblessForKey runs one jobless check for one held claim. The caller
+// holds the claim's key lock.
+//
+// Eligibility is re-read under the key lock: the due-key list was computed
+// before the lock, and a claim that ReleaseAfterSuccess has just put on its
+// success hold in between must not be released by the jobless pass — the hold
+// is what keeps a peer from running a finished task again.
+func (m *leaseManager) releaseJoblessForKey(
+	ctx context.Context,
+	key string,
+	held *heldClaim,
+	now libtime.DateTime,
+) {
+	m.mu.Lock()
+	eligible := joblessEligible(held)
+	held.lastJoblessCheckAt = now
+	taskID := held.taskID
+	m.mu.Unlock()
+	if !eligible {
+		return
+	}
+	checkCtx, cancel := m.requestContext(ctx)
+	running, err := m.jobControl.IsJobRunning(checkCtx, taskID)
+	cancel()
+	if err != nil {
+		countClaim("error")
+		return
+	}
+	if running {
+		m.mu.Lock()
+		held.joblessSince = libtime.DateTime(stdtime.Time{})
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Lock()
+	if held.joblessSince.Time().IsZero() {
+		held.joblessSince = now
+	}
+	since := held.joblessSince
+	m.mu.Unlock()
+	if now.Sub(since) < JoblessGrace {
+		return
+	}
+	m.releaseJoblessClaim(ctx, key, held)
 }
 
 // joblessDueKeys returns the keys of held claims the jobless pass owns and
@@ -390,7 +417,9 @@ func (m *leaseManager) recheckRunning(ctx context.Context) {
 			if !needs {
 				return
 			}
-			running, err := m.jobControl.IsJobRunning(ctx, taskID)
+			checkCtx, cancel := m.requestContext(ctx)
+			running, err := m.jobControl.IsJobRunning(checkCtx, taskID)
+			cancel()
 			if err != nil {
 				countClaim("error")
 				return

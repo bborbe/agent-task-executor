@@ -152,6 +152,16 @@ func newBlockingManager(
 	return mgr
 }
 
+// heldKeys returns the primary keys of the manager's held claims.
+func heldKeys(mgr claim.LeaseManager) []string {
+	held := mgr.HeldClaims()
+	keys := make([]string, 0, len(held))
+	for _, h := range held {
+		keys = append(keys, h.Key)
+	}
+	return keys
+}
+
 var _ = Describe("LeaseManager per-key concurrency", func() {
 	var (
 		fake  *fakeGitRest
@@ -221,6 +231,12 @@ var _ = Describe("LeaseManager per-key concurrency", func() {
 				_, err := mgr.Claim(ctx, "claims/task/dup-concurrent", "t-dup-2")
 				results <- err
 			}()
+			// While the first claim is inside its Acquire, an unrelated key
+			// still claims: the lock is per key, not one global mutex.
+			otherCtx, cancelOther := context.WithTimeout(ctx, 2*time.Second)
+			defer cancelOther()
+			_, err := mgr.Claim(otherCtx, "claims/task/dup-unrelated", "t-dup-other")
+			Expect(err).NotTo(HaveOccurred())
 
 			release()
 			errs := []error{<-results, <-results}
@@ -235,7 +251,9 @@ var _ = Describe("LeaseManager per-key concurrency", func() {
 			}
 			Expect(wins).To(Equal(1))
 			Expect(conflicts).To(Equal(1))
-			Expect(mgr.HeldClaims()).To(HaveLen(1))
+			Expect(
+				heldKeys(mgr),
+			).To(ConsistOf("claims/task/dup-concurrent", "claims/task/dup-unrelated"))
 			// Exactly one acquire was written: one claim, so at the handler one Job.
 			puts := requestsMatching(
 				fake.Requests(), http.MethodPut, "claims/task/dup-concurrent",
@@ -267,13 +285,24 @@ var _ = Describe("LeaseManager per-key concurrency", func() {
 			}()
 			// The new claim waits for the in-flight release of the same key.
 			Consistently(claimDone, 200*time.Millisecond).ShouldNot(Receive())
+			// An unrelated key still claims while the release is in flight.
+			otherCtx, cancelOther := context.WithTimeout(ctx, 2*time.Second)
+			defer cancelOther()
+			_, err = mgr.Claim(otherCtx, "claims/task/race-rel-other", "t-race-other")
+			Expect(err).NotTo(HaveOccurred())
 
 			release()
 			Expect(<-releaseDone).To(Succeed())
 			Expect(<-claimDone).NotTo(HaveOccurred())
 			held := mgr.HeldClaims()
-			Expect(held).To(HaveLen(1))
-			Expect(held[0].TaskID).To(Equal("t-race-2"))
+			Expect(
+				heldKeys(mgr),
+			).To(ConsistOf("claims/task/race-rel", "claims/task/race-rel-other"))
+			for _, h := range held {
+				if h.Key == "claims/task/race-rel" {
+					Expect(h.TaskID).To(Equal("t-race-2"))
+				}
+			}
 		})
 
 	It("holds a claim being renewed against a concurrent claim for the same key",
@@ -300,11 +329,18 @@ var _ = Describe("LeaseManager per-key concurrency", func() {
 				claimDone <- err
 			}()
 			Consistently(claimDone, 200*time.Millisecond).ShouldNot(Receive())
+			// An unrelated key still claims while the renew is in flight.
+			otherCtx, cancelOther := context.WithTimeout(ctx, 2*time.Second)
+			defer cancelOther()
+			_, err = mgr.Claim(otherCtx, "claims/task/race-ren-other", "t-ren-other")
+			Expect(err).NotTo(HaveOccurred())
 
 			release()
 			Expect(<-tickDone).To(Succeed())
 			Expect(stderrors.Is(<-claimDone, claim.ErrLeaseConflict)).To(BeTrue())
-			Expect(mgr.HeldClaims()).To(HaveLen(1))
+			Expect(
+				heldKeys(mgr),
+			).To(ConsistOf("claims/task/race-ren", "claims/task/race-ren-other"))
 		})
 
 	It("keeps the claim when the spawn is cancelled between claim and marker",
@@ -367,4 +403,93 @@ var _ = Describe("LeaseManager per-key concurrency", func() {
 			release()
 			Expect(<-releaseDone).To(Succeed())
 		})
+
+	It("bounds the job-running check a release holds the key lock across",
+		SpecTimeout(15*time.Second), func(ctx SpecContext) {
+			job := &deadlineJobControl{}
+			client := newBlockingClaimClient(
+				claimtest.NewClient(claim.NewClaimRefClient(fake.URL(), "", ""), clock.Now),
+			)
+			mgr := newBlockingManager("self", client, job, clock)
+			_, err := mgr.Claim(ctx, "claims/task/release-deadline", "t-rel-deadline")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(
+				mgr.Release(context.Background(), "claims/task/release-deadline"),
+			).To(Succeed())
+			job.mu.Lock()
+			had := job.hadDeadline
+			job.mu.Unlock()
+			Expect(had).To(BeTrue(), "IsJobRunning must run under a bounded context")
+		})
+
+	It("skips a fence due while the key is busy and does not block the tick",
+		SpecTimeout(15*time.Second), func(ctx SpecContext) {
+			mgr, client := newManager()
+			_, err := mgr.Claim(ctx, "claims/task/fence-busy", "t-fence-busy")
+			Expect(err).NotTo(HaveOccurred())
+			// Move the clock past the fence point: leaseUntil - FenceMargin - FenceLead.
+			advance(
+				clock,
+				claim.LeaseDuration-claim.FenceMargin-claim.FenceLead+claim.TickInterval,
+			)
+			entered, release := client.hold("release", "claims/task/fence-busy")
+			releaseDone := make(chan error, 1)
+			go func() {
+				defer GinkgoRecover()
+				releaseDone <- mgr.Release(context.Background(), "claims/task/fence-busy")
+			}()
+			Eventually(entered).Should(Receive())
+
+			tickDone := make(chan error, 1)
+			go func() {
+				defer GinkgoRecover()
+				tickDone <- mgr.Tick(context.Background())
+			}()
+			Eventually(tickDone, 2*time.Second).Should(Receive(BeNil()))
+			// The busy key was skipped, not fenced underneath the in-flight release.
+			Expect(mgr.HeldClaims()).To(HaveLen(1))
+
+			release()
+			Expect(<-releaseDone).To(Succeed())
+		})
+
+	It("serialises pair claims and resolves operations through the secondary key",
+		SpecTimeout(15*time.Second), func(ctx SpecContext) {
+			mgr, _ := newManager()
+			primary := "claims/repo/acme/widgets"
+			secondary := "claims/pr/acme/widgets/7"
+			held, err := mgr.ClaimPair(ctx, primary, secondary, "t-pair")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(held.Key).To(Equal(primary))
+
+			// A claim on the secondary key conflicts while the pair is held.
+			_, err = mgr.Claim(ctx, secondary, "t-other")
+			Expect(stderrors.Is(err, claim.ErrLeaseConflict)).To(BeTrue())
+
+			// MarkSpawned and Release addressed by the secondary key act on the pair.
+			Expect(mgr.MarkSpawned(ctx, secondary)).To(Succeed())
+			Expect(mgr.HeldClaims()).To(HaveLen(2))
+			Expect(mgr.Release(ctx, secondary)).To(Succeed())
+			Expect(mgr.HeldClaims()).To(BeEmpty())
+
+			// Both refs are gone: a fresh claim on the secondary key succeeds.
+			_, err = mgr.Claim(ctx, secondary, "t-next")
+			Expect(err).NotTo(HaveOccurred())
+		})
 })
+
+// deadlineJobControl records whether the job-running check carried a deadline.
+type deadlineJobControl struct {
+	mu          sync.Mutex
+	hadDeadline bool
+}
+
+func (d *deadlineJobControl) IsJobRunning(ctx context.Context, _ string) (bool, error) {
+	_, ok := ctx.Deadline()
+	d.mu.Lock()
+	d.hadDeadline = ok
+	d.mu.Unlock()
+	return false, nil
+}
+
+func (d *deadlineJobControl) DeleteJob(context.Context, string) error { return nil }
