@@ -347,6 +347,13 @@ func (s *parkStore) Snapshot(ctx context.Context) (map[string]map[int64]ParkMark
 	return out, nil
 }
 
+// ParkLandedKey returns the ref key of the landed marker for the success of a
+// task completed at completedAt at the given phase.
+func ParkLandedKey(taskID string, phase string, completedAt libtime.DateTime) string {
+	return ParkLandedPrefix + taskID + "/" + RedriveStreakPhaseComponent(phase) + "/" +
+		strconv.FormatInt(completedAt.Time().Unix(), 10)
+}
+
 // RecordLanded stores one landed marker for the success completed at
 // completedAt. The lease carries now+retention; Landed only accepts a live one.
 func (s *parkStore) RecordLanded(
@@ -362,8 +369,7 @@ func (s *parkStore) RecordLanded(
 	if err := validateClaimComponent(ctx, "phase", component); err != nil {
 		return err
 	}
-	key := ParkLandedPrefix + taskID + "/" + component + "/" +
-		strconv.FormatInt(completedAt.Time().Unix(), 10)
+	key := ParkLandedKey(taskID, phase, completedAt)
 	_, err := s.refClient.Put(
 		ctx,
 		key,
