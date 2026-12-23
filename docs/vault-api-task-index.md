@@ -9,9 +9,11 @@ truth.
 
 ## Endpoint
 
-`GET /api/v1/tasks` — no query parameters.
+`GET /api/v1/tasks?fields=id,status,phase`
 
-The request is deliberately **unfiltered**. See *Do not filter* below.
+The only query parameter is the `fields` projection, naming exactly the three
+fields `TaskIndexItem` decodes. The request is deliberately **unfiltered** —
+the projection narrows each row, never the row set. See *Do not filter* below.
 
 ## Auth
 
@@ -79,6 +81,12 @@ larger than **32 MiB** is a `read_error`; it is not truncated and parsed. The
 bound is larger than the claim client's 10 MiB cap because the index carries
 every task in the vault (9,002 files on the personal vault).
 
+The `fields` projection keeps that full-vault list under the bound: the
+unfiltered response carries all nineteen fields per task (about 43 MiB on the
+openclaw vault, which the executor rejected with `exceeded 33554432 bytes`),
+while the three-field projection carries only `id`, `status` and `phase` for
+the same row set. The bound itself is unchanged and stays fail-closed.
+
 A non-`200` status is a `read_error` naming the status code only. The response
 body is not echoed: a server body can carry a credential or a holder.
 
@@ -88,6 +96,11 @@ Do **not** add a `cluster=` filter (or any other) to this request. Files that
 carry no `cluster` frontmatter are not in the cluster set, so a filtered read
 omits them entirely — and those are exactly the tasks most likely to be stale.
 A filtered read would manufacture `absent` divergences for them.
+
+The `fields` projection is not a filter: vault-api keeps every row and changes
+only the shape of each row. Naming fewer fields therefore cannot lose a row;
+omitting the parameter still returns the full row. vault-api refuses an unknown
+field name with `400 unknown_field` rather than dropping it.
 
 ## Index age
 
@@ -259,3 +272,10 @@ version against which this document can be said to be current. This is an
 explicit open question, not an omission: before changing the client, re-read the
 live endpoint, compare it against this envelope, and update this section (with
 the version you observed) in the same change.
+
+**Observed 2026-12-23:** the `fields` projection was verified in
+`pkg/handler/project.go` on vault-api `origin/master` and in the deployed
+images: `vault-api` **v0.94.4** on nuke dev and nuke prod (all four vaults).
+The projection was introduced in vault-api **v0.69.0**; an older vault-api
+refuses `fields` with `400 unknown_filter`, so an executor carrying this client
+must not run against a vault-api older than v0.69.0.

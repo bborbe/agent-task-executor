@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **the task index read asks vault-api for only the fields it decodes, so a full-vault list fits the 32 MiB response bound.** `Read` in `pkg/claim/vault_api_index_client.go` requested `GET /api/v1/tasks` with no query, so every reconcile pass on `agent-task-executor-openclaw` nuke prod downloaded the whole list (about 43 MiB) and then rejected it with `vault-api task index response exceeded 33554432 bytes` (24 of 24 reads in the 2026-12-23 17:02–17:31 window), leaving `view_divergence` and the terminal-status gate dead. The request now carries `?fields=id,status,phase` — a projection that keeps every row and narrows each row to the three fields `TaskIndexItem` decodes. `docs/vault-api-task-index.md` records the projection and the observed vault-api v0.94.4.
+
 ## v0.73.6
 
 - fix: **the lease manager no longer holds one manager-wide mutex across claim HTTP calls.** Every claim operation — `ClaimPair`, `MarkSpawned`, `Release`, `TakeoverPair` and the 10 s `Tick` — used to take a single `m.mu` and hold it across every `ClaimClient` and `JobControl` call, so one slow claim-ref push (git-rest push retry 21.4 s; vault-api answering 500 at its 10 s cap) queued every unrelated claim behind it, and a reconcile pass spent its 45 s budget waiting (measured on `agent-task-executor-openclaw` nuke prod 2026-12-23: 0 completed in 93 reconcile passes, 33 of 84 claims failed). `pkg/claim` now serialises per claim key (`keyLocks`): `m.mu` guards only the `held` map and its claim fields between calls, each claim operation holds its own key's lock for its duration (a claim pair locks both keys in sorted order), and `Tick` works each held key under that key's lock with a non-blocking try-lock — a key busy with a claim or release is skipped for that pass instead of stalling renewal and fencing of every other claim. The `claim.LeaseManager` interface is unchanged.

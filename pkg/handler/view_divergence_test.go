@@ -233,12 +233,13 @@ var _ = Describe("reconcile pass view/vault divergence check", func() {
 				Expect(out).NotTo(ContainSubstring(c.hiddenAssignee))
 			}
 
-			// The pass sends exactly one unfiltered, authenticated read.
+			// The pass sends exactly one authenticated read carrying the fields
+			// projection (unfiltered — no cluster= or other row filter).
 			Expect(atomic.LoadInt32(requestCount)).To(Equal(int32(1)))
 			method, path, query, gotHeaders := recordSnapshot()
 			Expect(method).To(Equal(http.MethodGet))
 			Expect(path).To(Equal("/api/v1/tasks"))
-			Expect(query).To(Equal(""))
+			Expect(query).To(Equal("fields=id%2Cstatus%2Cphase"))
 			Expect(gotHeaders.Get("X-Gateway-Secret")).To(Equal("secret"))
 			Expect(gotHeaders.Get("X-Gateway-Initator")).To(Equal("agent-task-executor"))
 		},
