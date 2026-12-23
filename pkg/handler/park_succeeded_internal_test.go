@@ -6,6 +6,7 @@ package handler
 
 import (
 	"context"
+	stderrors "errors"
 	"testing"
 	"time"
 
@@ -640,6 +641,84 @@ func TestParkSucceededWithoutPhaseMoveCompleteGateReleaseSurvivesRestart(t *test
 	}
 	if got := len(publisher2.parkedCompleteGate); got != 1 {
 		t.Fatalf("complete-gate park count = %d after restart; want 1", got)
+	}
+}
+
+// TestParkSucceededWithoutPhaseMoveCompleteGateReadErrorKeepsReleasedSuccess pins
+// the read-error fallback: when the shared release-marker read fails but the
+// per-pod floor carries the release for the SAME success, that success stays
+// released and is not parked early.
+func TestParkSucceededWithoutPhaseMoveCompleteGateReadErrorKeepsReleasedSuccess(t *testing.T) {
+	store := newFakeParkStore()
+	h, publisher, task, base := newParkMarkerHandler(t, store)
+	task.Content = lib.TaskContent(openGateBody)
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+	firstSuccess := base.Add(-longAgo)
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", firstSuccess)
+
+	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("first refusal = true; want false (released once)")
+	}
+
+	store.readErr = stderrors.New("git-rest timeout")
+	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("read-error pass = true; want false (the floor keeps the same success released)")
+	}
+	if got := len(publisher.parkedCompleteGate); got != 0 {
+		t.Fatalf("complete-gate park count = %d on a read error; want 0 (no early park)", got)
+	}
+}
+
+// TestParkSucceededWithoutPhaseMoveCompleteGateReadErrorWithNoFloorHolds pins
+// the other read-error direction: with no per-pod floor entry the release state
+// is unknown, so the pass holds without publishing anything — neither a release
+// (an unbounded re-run) nor a terminal park (before the one re-drive).
+func TestParkSucceededWithoutPhaseMoveCompleteGateReadErrorWithNoFloorHolds(t *testing.T) {
+	store := newFakeParkStore()
+	store.readErr = stderrors.New("git-rest timeout")
+	h, publisher, task, base := newParkMarkerHandler(t, store)
+	task.Content = lib.TaskContent(openGateBody)
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", base.Add(-longAgo))
+
+	releasedBefore := testutil.ToFloat64(
+		metrics.TaskEventsTotal.WithLabelValues("park_released_complete_gate"),
+	)
+	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("unknown-state pass = false; want true (held, neither released nor parked)")
+	}
+	if got := len(publisher.parkedSucceeded); got != 0 {
+		t.Fatalf("succeeded-park count = %d; want 0", got)
+	}
+	if got := len(publisher.parkedCompleteGate); got != 0 {
+		t.Fatalf("complete-gate park count = %d; want 0", got)
+	}
+	if got := testutil.ToFloat64(
+		metrics.TaskEventsTotal.WithLabelValues("park_released_complete_gate"),
+	); got != releasedBefore {
+		t.Fatalf("park_released_complete_gate = %v; want %v (no release on unknown state)",
+			got, releasedBefore)
+	}
+
+	// The next good read releases the spawn once.
+	store.readErr = nil
+	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("good-read pass = true; want false (released once)")
+	}
+	if got := testutil.ToFloat64(
+		metrics.TaskEventsTotal.WithLabelValues("park_released_complete_gate"),
+	); got != releasedBefore+1 {
+		t.Fatalf("park_released_complete_gate = %v; want %v (released once after the good read)",
+			got, releasedBefore+1)
+	}
+	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("second good-read pass = true; want false (same success stays released)")
+	}
+	if got := testutil.ToFloat64(
+		metrics.TaskEventsTotal.WithLabelValues("park_released_complete_gate"),
+	); got != releasedBefore+1 {
+		t.Fatalf("park_released_complete_gate = %v; want %v (released once, not twice)",
+			got, releasedBefore+1)
 	}
 }
 

@@ -408,12 +408,15 @@ open gate in two steps:
 Releasing on every refusal would re-spawn an already-succeeded task on every
 reconcile pass — an unbounded agent re-run loop for uncapped tasks — and
 republishing the succeeded park would loop forever. A failed release-marker read
-is treated as "already released" so an unreadable store parks rather than
-loops. A park whose body the gate accepts is still re-published on the
-never-landed path, and the `parked_redrive_cap` park is not checked because it
-already writes `status: hold`. An empty task body is treated as unknown rather
-than open — the task view drops the body of a terminal or foreign-vault task —
-so the existing publish-and-retry behaviour is kept.
+falls back to the per-pod floor; with no floor entry the state is unknown and the
+pass is held without publishing anything (neither a release nor a terminal park)
+until the next pass reads the store again. The same-success comparison is in
+whole seconds because the shared marker stores the completion as unix seconds.
+A park whose body the gate accepts is still re-published on the never-landed
+path, and the `parked_redrive_cap` park is not checked because it already writes
+`status: hold`. An empty task body is treated as unknown rather than open — the
+task view drops the body of a terminal or foreign-vault task — so the existing
+publish-and-retry behaviour is kept.
 
 The lost-claim park fires when this executor takes over an expired claim, the
 task's Config forbids a rerun (`rerunOnLostClaim: false`), and the displaced

@@ -372,8 +372,19 @@ func (h *taskEventHandler) parkCompleteGateRefused(
 	elapsed time.Duration,
 	now time.Time,
 ) bool {
-	releasedAt, released := h.parkReleasedCompletion(ctx, task.TaskIdentifier)
+	releasedAt, released, known := h.parkReleasedCompletion(ctx, task.TaskIdentifier)
 	switch {
+	case !known:
+		// The release marker could not be read and the per-pod floor has no
+		// entry: hold this pass without publishing anything and retry on the
+		// next one. A timeout must neither release again (an unbounded re-run)
+		// nor park the task at human_review before its one re-drive.
+		glog.V(1).Infof(
+			"event=park_release_marker_unknown task=%s phase=%s",
+			task.TaskIdentifier,
+			succeeded.Phase,
+		)
+		return true
 	case !released:
 		h.recordParkRefused(task, succeeded, elapsed)
 		h.markParkReleased(ctx, task.TaskIdentifier, succeeded.Phase, succeeded.CompletedAt)
@@ -385,9 +396,12 @@ func (h *taskEventHandler) parkCompleteGateRefused(
 		)
 		metrics.TaskEventsTotal.WithLabelValues("park_released_complete_gate").Inc()
 		return false
-	case releasedAt.Equal(succeeded.CompletedAt):
+	case releasedAt.Unix() == succeeded.CompletedAt.Unix():
 		// The same success was already released: this pass is a deferred or
 		// repeated retry of that one release, so the spawn stays released.
+		// Compared in whole seconds because the shared marker stores the
+		// completion as unix seconds, so a sub-second CompletedAt would fail an
+		// exact match after a restart and park the task early.
 		return false
 	default:
 		return h.parkCompleteGateTerminal(ctx, task, current, succeeded, elapsed, now)

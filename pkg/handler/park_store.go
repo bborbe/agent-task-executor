@@ -235,46 +235,65 @@ func (h *taskEventHandler) markParkLanded(
 }
 
 // parkReleasedCompletion returns the success completion a complete-gate release
-// was recorded for and whether one is live, from the shared store and the
-// per-pod floor (the later wins).
+// was recorded for, whether one is live, and whether that answer is known, from
+// the shared store and the per-pod floor (the later wins).
 //
-// A failed read is treated as "released": releasing again on an unreadable
-// store would let a restart loop the re-run, while parking terminally at
-// human_review is the safe direction. The read is bounded so a saturated
-// ref store cannot hold the reconcile pass open.
+// A failed shared read falls back to the per-pod floor: if the floor carries an
+// entry the answer is known from it. With no floor entry the answer is UNKNOWN
+// (known=false), and the caller holds the pass without publishing anything — a
+// timeout must neither release again (an unbounded re-run) nor park the task at
+// human_review before its one re-drive. The read is bounded so a saturated ref
+// store cannot hold the reconcile pass open.
 func (h *taskEventHandler) parkReleasedCompletion(
 	ctx context.Context,
 	taskID lib.TaskIdentifier,
-) (time.Time, bool) {
-	var shared time.Time
-	sharedOK := false
-	if store := h.parkStore(); store != nil {
-		readCtx, cancel := context.WithTimeout(ctx, landedMarkerWriteTimeout)
-		at, ok, err := store.Released(readCtx, string(taskID))
-		cancel()
-		if err != nil {
-			glog.Warningf(
-				"event=park_release_marker_read_failed task=%s error=%v", taskID, err,
-			)
-			return time.Time{}, true
-		} else if ok {
-			shared = at.Time()
-			sharedOK = true
-		}
-	}
+) (time.Time, bool, bool) {
 	memory, memoryOK := h.taskStore.ParkReleasedAt(taskID)
+	shared, sharedOK, known := h.sharedParkReleasedCompletion(ctx, taskID)
+	if !known {
+		if memoryOK {
+			return memory, true, true
+		}
+		return time.Time{}, false, false
+	}
 	switch {
 	case sharedOK && memoryOK:
 		if memory.After(shared) {
-			return memory, true
+			return memory, true, true
 		}
-		return shared, true
+		return shared, true, true
 	case sharedOK:
-		return shared, true
+		return shared, true, true
 	case memoryOK:
-		return memory, true
+		return memory, true, true
 	}
-	return time.Time{}, false
+	return time.Time{}, false, true
+}
+
+// sharedParkReleasedCompletion reads the shared release marker for taskID and
+// returns (completion, found, known). known=false means the read failed; the
+// caller then falls back to the per-pod floor or holds the pass.
+func (h *taskEventHandler) sharedParkReleasedCompletion(
+	ctx context.Context,
+	taskID lib.TaskIdentifier,
+) (time.Time, bool, bool) {
+	store := h.parkStore()
+	if store == nil {
+		return time.Time{}, false, true
+	}
+	readCtx, cancel := context.WithTimeout(ctx, landedMarkerWriteTimeout)
+	at, ok, err := store.Released(readCtx, string(taskID))
+	cancel()
+	if err != nil {
+		glog.Warningf(
+			"event=park_release_marker_read_failed task=%s error=%v", taskID, err,
+		)
+		return time.Time{}, false, false
+	}
+	if !ok {
+		return time.Time{}, false, true
+	}
+	return at.Time(), true, true
 }
 
 // markParkReleased records that the complete-gate refusal for the success that
