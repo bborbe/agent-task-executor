@@ -68,6 +68,11 @@ func (q *startQueue) enqueue(task lib.Task, config *pkg.AgentConfiguration) {
 // Returns false when ctx is cancelled.
 func (q *startQueue) next(ctx context.Context) (startEntry, bool) {
 	for {
+		select {
+		case <-ctx.Done():
+			return startEntry{}, false
+		default:
+		}
 		q.mu.Lock()
 		for i, id := range q.order {
 			if _, ok := q.pending[id]; !ok {
@@ -156,6 +161,11 @@ const defaultCandidateTimeout = 60 * time.Second
 // funcs.
 func (h *taskEventHandler) RunStartWorker(ctx context.Context) error {
 	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		default:
+		}
 		entry, ok := h.startQueue.next(ctx)
 		if !ok {
 			return nil

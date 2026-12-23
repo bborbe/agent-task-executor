@@ -490,10 +490,14 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		a.createHTTPServer(eventHandlerConfig, healthcheckRunner),
 		healthcheckCron.Run,
 	)
-	runFuncs = appendClaimLifecycleRunFuncs(
-		ctx, runFuncs, claimMode, taskEventHandler, taskView.Ready,
+	runFuncs = append(
+		runFuncs,
+		factory.CreateClaimLeaseLoopRunFuncs(ctx, claimMode, taskEventHandler, taskView.Ready)...,
 	)
-	runFuncs = appendStartWorkers(runFuncs, a.StartWorkers, taskEventHandler.RunStartWorker)
+	runFuncs = append(
+		runFuncs,
+		factory.CreateStartWorkerRunFuncs(a.StartWorkers, taskEventHandler.RunStartWorker)...,
+	)
 
 	return service.Run(ctx, runFuncs...)
 }
@@ -564,40 +568,4 @@ func (a *application) createHTTPServer(
 			router,
 		).Run(ctx)
 	}
-}
-
-// appendStartWorkers adds the starter pool run funcs: ConsumeMessage only
-// enqueues a task, and these workers run the claim + Job create outside the
-// consumer. Bounded so a burst of old events does not turn into a wave of
-// parallel claims.
-func appendStartWorkers(runFuncs []run.Func, n int, worker run.Func) []run.Func {
-	for i := 0; i < n; i++ {
-		runFuncs = append(runFuncs, worker)
-	}
-	return runFuncs
-}
-
-// appendClaimLifecycleRunFuncs adds the claim lease loop run funcs when the
-// claim mode takes a claim. A manager that cannot be built is not fatal: the
-// mode's own dispatch decision (shadow proceeds, on fails closed) stays
-// authoritative, and killing the executor here would stop every task on the
-// cluster over a claim fault the mode already tolerates.
-func appendClaimLifecycleRunFuncs(
-	ctx context.Context,
-	runFuncs []run.Func,
-	claimMode pkg.ClaimMode,
-	taskEventHandler handler.ClaimLifecycleEventHandler,
-	ready func() bool,
-) []run.Func {
-	if !claimMode.TakesClaim() {
-		return runFuncs
-	}
-	manager, managerErr := taskEventHandler.ClaimLeaseManager(ctx)
-	switch {
-	case managerErr != nil:
-		glog.Warningf("claim lease loop disabled: %v", managerErr)
-	case manager != nil:
-		runFuncs = append(runFuncs, factory.CreateClaimLifecycleRunFuncs(manager, ready)...)
-	}
-	return runFuncs
 }

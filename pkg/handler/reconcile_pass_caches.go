@@ -33,8 +33,7 @@ func withReconcilePassCaches(ctx context.Context) context.Context {
 }
 
 // logReconcileWaiting records the candidate set the pass is about to drive.
-// The prod 15-minute check reads the task ids from this line and confirms each
-// has an event=reconcile_drive within the window.
+// It exposes the waiting candidate ids, paired with event=reconcile_drive.
 func (h *taskEventHandler) logReconcileWaiting(candidates []reconcileCandidate) {
 	if len(candidates) == 0 {
 		return
