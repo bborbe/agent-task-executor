@@ -60,6 +60,26 @@ var ReconcileRedrivenTotal = promauto.NewCounter(
 	},
 )
 
+// StartQueueLength is the number of tasks the event handler has accepted for
+// start and not yet picked up by a starter. A growing value while the consumer
+// keeps reading is the signature of slow claims.
+var StartQueueLength = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Name: "executor_start_queue_length",
+		Help: "Number of tasks queued for a starter.",
+	},
+)
+
+// StartQueueOldestAgeSeconds is the age in seconds of the oldest task waiting
+// in the start queue. It is the alert signal for a starter pool stuck on slow
+// claims.
+var StartQueueOldestAgeSeconds = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Name: "executor_start_queue_oldest_age_seconds",
+		Help: "Age in seconds of the oldest task queued for a starter.",
+	},
+)
+
 // RedriveCappedTotal counts spawns the executor declined because it had already
 // spawned the task maxConsecutiveRedrives times in a row at an unchanged phase.
 // Without this counter the cap is silent: a capped task produces no Job, so the

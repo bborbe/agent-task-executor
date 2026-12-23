@@ -91,6 +91,15 @@ type application struct {
 	// loop. A non-positive value is rejected at startup.
 	ReconcilePassTimeout time.Duration `required:"false" arg:"reconcile-pass-timeout"         env:"RECONCILE_PASS_TIMEOUT"         usage:"Deadline for one reconcile pass over the in-memory task view"                                                                                                                                                                                                                       default:"45s"`
 	ReconcileInterval    time.Duration `required:"false" arg:"reconcile-interval"             env:"RECONCILE_INTERVAL"             usage:"Interval between reconcile passes"                                                                                                                                                                                                                                                  default:"60s"`
+	// StartWorkers is the bounded starter pool size: the Kafka consumer only
+	// queues a task and this many starters run the claim and Job create outside
+	// the consumer. 0 keeps the inline start in the consumer. Default 1 until
+	// pkg/claim is safe for concurrent claims; raise it then.
+	StartWorkers int `required:"false" arg:"start-workers" env:"START_WORKERS" usage:"Number of starter workers that run the spawn path outside the Kafka consumer (0 = inline start)" default:"1"`
+	// ReconcileCandidateTimeout bounds one candidate drive. It is deliberately
+	// separate from ReconcilePassTimeout: the pass deadline must not cancel an
+	// in-flight claim read.
+	ReconcileCandidateTimeout time.Duration `required:"false" arg:"reconcile-candidate-timeout" env:"RECONCILE_CANDIDATE_TIMEOUT" usage:"Deadline for one candidate drive" default:"60s"`
 	// SkipCRCCorruption makes the task-view reader step over a corrupt record
 	// batch instead of exiting. It is off by default because a skipped batch is
 	// lost data: turn it on only for a topic whose compacted log carries bytes
@@ -146,6 +155,13 @@ func (a *application) resolvedVaultAliases() []string {
 
 // validate checks the startup configuration before any client is constructed.
 func (a *application) validate(ctx context.Context) error {
+	if a.StartWorkers < 0 {
+		return errors.Errorf(
+			ctx,
+			"start-workers (START_WORKERS) must be >= 0 (0 keeps the inline start), got %d",
+			a.StartWorkers,
+		)
+	}
 	if a.JobTTLSecondsAfterFinished < 0 {
 		return errors.Errorf(
 			ctx,
@@ -435,6 +451,8 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		claimRefClientFactory,
 		claimClientFactory,
 		vaultAPIIndexClient,
+		a.StartWorkers,
+		a.ReconcileCandidateTimeout,
 	)
 
 	// Built after the handler: a terminal Job releases the claim taken before it
@@ -463,7 +481,7 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 	// renewed while its Job runs and retried when a release fails. off adds
 	// nothing, because no lease manager is constructed in that mode. The mode
 	// decision lives here at boot, not in the factory.
-	runFuncs := make([]run.Func, 0, 11)
+	runFuncs := make([]run.Func, 0, 11+a.StartWorkers)
 	runFuncs = append(
 		runFuncs,
 		func(ctx context.Context) error {
@@ -479,25 +497,37 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		a.createHTTPServer(eventHandlerConfig, healthcheckRunner),
 		healthcheckCron.Run,
 	)
-	if claimMode.TakesClaim() {
-		manager, managerErr := taskEventHandler.ClaimLeaseManager(ctx)
-		switch {
-		case managerErr != nil:
-			// Not fatal: a manager that cannot be built takes no claim, so there
-			// is nothing to renew, and the mode's own dispatch decision (shadow
-			// proceeds, on fails closed) stays authoritative. Killing the
-			// executor here would stop every task on the cluster over a claim
-			// fault the mode already tolerates.
-			glog.Warningf("claim lease loop disabled: %v", managerErr)
-		case manager != nil:
-			runFuncs = append(
-				runFuncs,
-				factory.CreateClaimLifecycleRunFuncs(manager, taskView.Ready)...,
-			)
-		}
-	}
+	runFuncs = append(
+		runFuncs,
+		a.claimLeaseRunFuncs(ctx, claimMode, taskEventHandler, taskView.Ready)...,
+	)
+	runFuncs = append(runFuncs, taskEventHandler.RunStartWorkers)
 
 	return service.Run(ctx, runFuncs...)
+}
+
+// claimLeaseRunFuncs returns the claim lease loop run funcs when the claim mode
+// takes a claim. A manager that cannot be built is not fatal: the mode's own
+// dispatch decision (shadow proceeds, on fails closed) stays authoritative, and
+// killing the executor here would stop every task on the cluster over a claim
+// fault the mode already tolerates.
+func (a *application) claimLeaseRunFuncs(
+	ctx context.Context,
+	claimMode pkg.ClaimMode,
+	taskEventHandler handler.ClaimLifecycleEventHandler,
+	ready func() bool,
+) []run.Func {
+	if !claimMode.TakesClaim() {
+		return nil
+	}
+	manager, managerErr := taskEventHandler.ClaimLeaseManager(ctx)
+	switch {
+	case managerErr != nil:
+		glog.Warningf("claim lease loop disabled: %v", managerErr)
+	case manager != nil:
+		return factory.CreateClaimLifecycleRunFuncs(manager, ready)
+	}
+	return nil
 }
 
 // pprofHandler returns the /debug/pprof surface, or nil when no auth secret is
