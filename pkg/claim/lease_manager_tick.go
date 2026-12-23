@@ -83,6 +83,9 @@ func (m *leaseManager) withKey(key string, fn func(held *heldClaim)) {
 // pending at tick start. A claim that becomes pending later waits one tick.
 func (m *leaseManager) retryPendingDeletions(ctx context.Context) {
 	for _, key := range m.heldKeys() {
+		if ctx.Err() != nil {
+			return
+		}
 		m.withKey(key, func(held *heldClaim) {
 			m.mu.Lock()
 			pending := held.pendingJobDeletion
@@ -115,6 +118,9 @@ func (m *leaseManager) retryPendingDeletions(ctx context.Context) {
 // evaluateFence fences every held claim whose fence point has arrived.
 func (m *leaseManager) evaluateFence(ctx context.Context) {
 	for _, key := range m.heldKeys() {
+		if ctx.Err() != nil {
+			return
+		}
 		m.withKey(key, func(held *heldClaim) {
 			m.evaluateFenceHeld(ctx, key, held, m.currentDateTime.Now())
 		})
@@ -175,6 +181,9 @@ func (m *leaseManager) fenceClaim(ctx context.Context, key string, held *heldCla
 // is already gone, and the pair is dropped only when both are gone.
 func (m *leaseManager) retryPendingReleases(ctx context.Context) {
 	for _, key := range m.heldKeys() {
+		if ctx.Err() != nil {
+			return
+		}
 		m.withKey(key, func(held *heldClaim) {
 			m.mu.Lock()
 			pending := held.releasePending
@@ -225,6 +234,9 @@ func (m *leaseManager) retryPendingReleases(ctx context.Context) {
 // releasePending set and is retried by retryPendingReleases on the next tick.
 func (m *leaseManager) releaseExpiredHolds(ctx context.Context) {
 	for _, key := range m.heldKeys() {
+		if ctx.Err() != nil {
+			return
+		}
 		m.withKey(key, func(held *heldClaim) {
 			m.mu.Lock()
 			holdUntil := held.holdUntil
@@ -367,6 +379,9 @@ func (m *leaseManager) releaseJoblessClaim(
 // unknown Job state. The fence already ran, so a near-expiry claim is gone.
 func (m *leaseManager) recheckRunning(ctx context.Context) {
 	for _, key := range m.heldKeys() {
+		if ctx.Err() != nil {
+			return
+		}
 		m.withKey(key, func(held *heldClaim) {
 			m.mu.Lock()
 			needs := held.needsRunningCheck
@@ -444,6 +459,9 @@ func (m *leaseManager) releaseAfterRunningCheck(
 // renewed.
 func (m *leaseManager) renewDueClaims(ctx context.Context) {
 	for _, key := range m.heldKeys() {
+		if ctx.Err() != nil {
+			return
+		}
 		m.withKey(key, func(held *heldClaim) {
 			now := m.currentDateTime.Now()
 			m.mu.Lock()
