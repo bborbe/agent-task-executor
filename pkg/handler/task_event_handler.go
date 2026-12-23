@@ -289,8 +289,14 @@ type taskEventHandler struct {
 	spawnLocks     map[string]*sync.Mutex
 	// startQueue decouples the Kafka consumer from the spawn path: ConsumeMessage
 	// enqueues the task and returns, and the starters (RunStartWorker) run the
-	// claim and Job create. See start_queue.go.
+	// claim and Job create. See start_queue.go. startWorkers is the number of
+	// starters; 0 keeps the inline start (the legacy path, used by tests that
+	// expect a synchronous spawn).
 	startQueue     *startQueue
+	startWorkers   int
+	// candidateTimeout bounds one candidate drive in the starter. Zero means the
+	// default (60 s). Deliberately independent of the reconcile pass deadline.
+	candidateTimeout time.Duration
 	view           TaskView
 	vaultMatcher   VaultMatcher
 	// viewNotReady is the readiness gate's bookkeeping — the events it dropped and
@@ -592,13 +598,31 @@ func (h *taskEventHandler) ConsumeMessage(ctx context.Context, msg *sarama.Consu
 		)
 		return nil
 	}
-	// The consumer only queues the task: the spawn path (claim + Job create)
-	// runs in a starter (RunStartWorker) outside this goroutine, so a slow claim
-	// never stops the consumer reading the next event. The queue is keyed by
-	// task identifier, so only the newest snapshot is kept. A spawn failure is
-	// logged by the starter; the reconcile pass re-drives the task.
-	h.startQueue.enqueue(task, config)
-	return nil
+	if h.startWorkers > 0 {
+		// The consumer only queues the task: the spawn path (claim + Job create)
+		// runs in a starter (RunStartWorker) outside this goroutine, so a slow
+		// claim never stops the consumer reading the next event. The queue is
+		// keyed by task identifier, so only the newest snapshot is kept. A spawn
+		// failure is logged by the starter; the reconcile pass re-drives the task.
+		h.startQueue.enqueue(task, config)
+		return nil
+	}
+	_, err = h.spawnIfNeeded(ctx, task, config)
+	// A refusal that could not be written must not tear the executor down. The
+	// consumer's error cancels every run func, so a transient publish failure
+	// would restart the process for every assignee at once. The spawn is already
+	// suppressed; the reconcile floor re-drives the task and retries the write,
+	// exactly as it does for a view that has not replayed yet.
+	var refusalErr *triggerRefusalWriteError
+	if stderrors.As(err, &refusalErr) {
+		glog.Warningf(
+			"event=event_refusal_write_failed task=%s err=%v: reconcile will retry",
+			task.TaskIdentifier, err,
+		)
+		metrics.TaskEventsTotal.WithLabelValues("event_refusal_write_failed").Inc()
+		return nil
+	}
+	return h.classifySpawnError(ctx, task, msg, err)
 }
 
 // parseAndFilter unmarshals the message and applies all pre-spawn filter checks.
@@ -1322,6 +1346,7 @@ func (h *taskEventHandler) ReconcileOnce(ctx context.Context) error {
 		return nil
 	}
 	sortCandidatesByAdmissionPriority(candidates)
+	h.logReconcileWaiting(candidates)
 	// One vault-api index read per pass that reaches the drive loop. Advisory:
 	// a read failure is logged and the pass drives its candidates unchanged.
 	if !h.passDone(passCtx) {
@@ -1597,6 +1622,23 @@ func (h *taskEventHandler) gatherCandidate(
 	return candidate, reconcileOutcomeCollected
 }
 
+// logReconcileWaiting records the candidate set the pass is about to drive.
+// The prod 15-minute check reads the task ids from this line and confirms each
+// has an event=reconcile_drive within the window.
+func (h *taskEventHandler) logReconcileWaiting(candidates []reconcileCandidate) {
+	if len(candidates) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		ids = append(ids, string(candidate.task.TaskIdentifier))
+	}
+	glog.Infof(
+		"event=reconcile_waiting count=%d tasks=%s",
+		len(candidates), strings.Join(ids, ","),
+	)
+}
+
 // driveCandidate drives one collected candidate: the consecutive-re-drive cap and
 // the spawn. ReconcileOnce calls it in admission order, so the first candidate
 // that finds a free slot takes it and every later one is deferred by
@@ -1605,6 +1647,17 @@ func (h *taskEventHandler) driveCandidate(
 	ctx context.Context,
 	candidate reconcileCandidate,
 ) reconcileOutcome {
+	glog.Infof("event=reconcile_drive task=%s", candidate.task.TaskIdentifier)
+	if h.startWorkers > 0 {
+		// Hand the candidate to the start queue: the starter runs the claim with
+		// its own deadline (RECONCILE_CANDIDATE_TIMEOUT), so neither the pass
+		// deadline nor a slow claim stops the pass evaluating the rest of its
+		// candidates. The queue coalesces by task id.
+		h.startQueue.enqueue(candidate.task, candidate.config)
+		metrics.ReconcileRedrivenTotal.Inc()
+		glog.Infof("event=reconcile_queued task=%s", candidate.task.TaskIdentifier)
+		return reconcileOutcomeRedriven
+	}
 	outcome, err := h.spawnIfNeededClaimed(
 		ctx,
 		candidate.task,

@@ -91,6 +91,15 @@ type application struct {
 	// loop. A non-positive value is rejected at startup.
 	ReconcilePassTimeout time.Duration `required:"false" arg:"reconcile-pass-timeout"         env:"RECONCILE_PASS_TIMEOUT"         usage:"Deadline for one reconcile pass over the in-memory task view"                                                                                                                                                                                                                       default:"45s"`
 	ReconcileInterval    time.Duration `required:"false" arg:"reconcile-interval"             env:"RECONCILE_INTERVAL"             usage:"Interval between reconcile passes"                                                                                                                                                                                                                                                  default:"60s"`
+	// StartWorkers is the bounded starter pool size: the Kafka consumer only
+	// queues a task and this many starters run the claim and Job create outside
+	// the consumer. 0 keeps the inline start in the consumer. Default 1 until
+	// pkg/claim is safe for concurrent claims; raise it then.
+	StartWorkers int `required:"false" arg:"start-workers" env:"START_WORKERS" usage:"Number of starter workers that run the spawn path outside the Kafka consumer (0 = inline start)" default:"1"`
+	// ReconcileCandidateTimeout bounds one candidate drive. It is deliberately
+	// separate from ReconcilePassTimeout: the pass deadline must not cancel an
+	// in-flight claim read.
+	ReconcileCandidateTimeout time.Duration `required:"false" arg:"reconcile-candidate-timeout" env:"RECONCILE_CANDIDATE_TIMEOUT" usage:"Deadline for one candidate drive" default:"60s"`
 	// SkipCRCCorruption makes the task-view reader step over a corrupt record
 	// batch instead of exiting. It is off by default because a skipped batch is
 	// lost data: turn it on only for a topic whose compacted log carries bytes
@@ -435,6 +444,8 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		claimRefClientFactory,
 		claimClientFactory,
 		vaultAPIIndexClient,
+		a.StartWorkers,
+		a.ReconcileCandidateTimeout,
 	)
 
 	// Built after the handler: a terminal Job releases the claim taken before it
@@ -463,7 +474,7 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 	// renewed while its Job runs and retried when a release fails. off adds
 	// nothing, because no lease manager is constructed in that mode. The mode
 	// decision lives here at boot, not in the factory.
-	runFuncs := make([]run.Func, 0, 11+handler.DefaultStartWorkers)
+	runFuncs := make([]run.Func, 0, 11+a.StartWorkers)
 	runFuncs = append(
 		runFuncs,
 		func(ctx context.Context) error {
@@ -500,7 +511,7 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 	// The starter pool: ConsumeMessage only enqueues a task, and these workers
 	// run the claim + Job create outside the consumer. Bounded so a burst of
 	// old events does not turn into a wave of parallel claims.
-	for i := 0; i < handler.DefaultStartWorkers; i++ {
+	for i := 0; i < a.StartWorkers; i++ {
 		runFuncs = append(runFuncs, taskEventHandler.RunStartWorker)
 	}
 

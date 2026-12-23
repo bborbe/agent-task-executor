@@ -142,6 +142,11 @@ const DefaultStartWorkers = 2
 // the queue is idle.
 const startQueueMetricsInterval = 5 * time.Second
 
+// defaultCandidateTimeout bounds one candidate drive when no
+// RECONCILE_CANDIDATE_TIMEOUT is configured. It is independent of the reconcile
+// pass deadline so a pass deadline cannot cancel an in-flight claim read.
+const defaultCandidateTimeout = 60 * time.Second
+
 // RunStartWorker is one starter: it takes queued starts and runs the spawn path
 // outside the Kafka consumer. main.go runs a bounded number of these as run
 // funcs.
@@ -151,7 +156,13 @@ func (h *taskEventHandler) RunStartWorker(ctx context.Context) error {
 		if !ok {
 			return nil
 		}
-		h.runQueuedStart(ctx, entry)
+		timeout := h.candidateTimeout
+		if timeout <= 0 {
+			timeout = defaultCandidateTimeout
+		}
+		driveCtx, cancel := context.WithTimeout(ctx, timeout)
+		h.runQueuedStart(driveCtx, entry)
+		cancel()
 		h.startQueue.done(entry.task.TaskIdentifier)
 	}
 }

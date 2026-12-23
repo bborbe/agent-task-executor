@@ -1,0 +1,107 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package handler
+
+// Plain Go tests, not Ginkgo: specs declared in an internal test package of
+// this repository are not discovered by the package-external suite.
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	lib "github.com/bborbe/agent"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	pkg "github.com/bborbe/agent-task-executor/pkg"
+	"github.com/bborbe/agent-task-executor/pkg/metrics"
+)
+
+func startTask(id, content string) lib.Task {
+	return lib.Task{
+		TaskIdentifier: lib.TaskIdentifier(id),
+		Content:        lib.TaskContent(content),
+	}
+}
+
+func TestStartQueueCoalescesToNewestSnapshotPerTask(t *testing.T) {
+	q := newStartQueue()
+	cfg := &pkg.AgentConfiguration{Assignee: "a"}
+
+	q.enqueue(startTask("t1", "old"), cfg)
+	q.enqueue(startTask("t1", "new"), cfg)
+
+	if got := len(q.pending); got != 1 {
+		t.Fatalf("pending entries = %d, want 1 (coalesced by task id)", got)
+	}
+	entry, ok := q.next(context.Background())
+	if !ok {
+		t.Fatal("next returned false")
+	}
+	if string(entry.task.Content) != "new" {
+		t.Fatalf("content = %q, want newest snapshot %q", entry.task.Content, "new")
+	}
+}
+
+func TestStartQueueInFlightBlocksSecondStarterAndRequeuesNewest(t *testing.T) {
+	q := newStartQueue()
+	cfg := &pkg.AgentConfiguration{Assignee: "a"}
+
+	q.enqueue(startTask("t1", "first"), cfg)
+	first, ok := q.next(context.Background())
+	if !ok {
+		t.Fatal("first next returned false")
+	}
+	if string(first.task.Content) != "first" {
+		t.Fatalf("first content = %q", first.task.Content)
+	}
+
+	// A second starter must not pick the in-flight task.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, ok := q.next(ctx); ok {
+		t.Fatal("second starter picked an in-flight task")
+	}
+
+	// A newer snapshot arriving while the task is in flight is kept and queued
+	// again once the starter finishes.
+	q.enqueue(startTask("t1", "second"), cfg)
+	q.done(lib.TaskIdentifier("t1"))
+
+	next, ok := q.next(context.Background())
+	if !ok {
+		t.Fatal("next after done returned false")
+	}
+	if string(next.task.Content) != "second" {
+		t.Fatalf("content after re-queue = %q, want %q", next.task.Content, "second")
+	}
+}
+
+func TestStartQueueNextReturnsFalseWhenContextCancelled(t *testing.T) {
+	q := newStartQueue()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, ok := q.next(ctx); ok {
+		t.Fatal("next returned true with a cancelled context")
+	}
+}
+
+func TestStartQueueMetricsReportLengthAndOldestAge(t *testing.T) {
+	q := newStartQueue()
+	q.enqueue(startTask("t1", "x"), nil)
+	if got := testutil.ToFloat64(metrics.StartQueueLength); got != 1 {
+		t.Fatalf("executor_start_queue_length = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(metrics.StartQueueOldestAgeSeconds); got <= 0 {
+		t.Fatalf("executor_start_queue_oldest_age_seconds = %v, want > 0", got)
+	}
+	if _, ok := q.next(context.Background()); !ok {
+		t.Fatal("next returned false")
+	}
+	q.done(lib.TaskIdentifier("t1"))
+	if got := testutil.ToFloat64(metrics.StartQueueLength); got != 0 {
+		t.Fatalf("executor_start_queue_length after drain = %v, want 0", got)
+	}
+}

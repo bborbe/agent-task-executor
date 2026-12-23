@@ -254,6 +254,7 @@ func CreateConsumer(
 	reconcileInterval time.Duration,
 	claimMode pkg.ClaimMode, claimRefClientFactory pkg.ClaimRefClientFactory,
 	claimClientFactory pkg.ClaimClientFactory, vaultIndexClient claim.VaultAPIIndexClient,
+	startWorkers int, reconcileCandidateTimeout time.Duration,
 ) (libkafka.Consumer, handler.ClaimLifecycleEventHandler) {
 	jobSpawner := CreateJobSpawner(
 		kubeClient,
@@ -294,6 +295,8 @@ func CreateConsumer(
 			handler.NewKubeJobControl(kubeClient, namespace, resolver, view),
 		),
 		handler.WithDeadLetterPublisher(newDeadLetterPublisher(syncProducer, topicPrefix)),
+		handler.WithStartWorkers(startWorkers),
+		handler.WithCandidateTimeout(reconcileCandidateTimeout),
 	)
 	topic := lib.TaskV1SchemaID.EventTopic(topicPrefix)
 	offsetManager := newTaskOffsetManager(saramaClient, consumerGroup)
