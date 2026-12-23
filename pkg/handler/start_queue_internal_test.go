@@ -121,3 +121,26 @@ func TestStartQueueMetricsReportLengthAndOldestAge(t *testing.T) {
 		t.Fatalf("executor_start_queue_length after drain = %v, want 0", got)
 	}
 }
+
+func TestStartQueueIdenticalRepeatsLeaveNoOrderEntries(t *testing.T) {
+	q := newStartQueue(libtime.NewCurrentDateTime())
+	cfg := &pkg.AgentConfiguration{Assignee: "a"}
+	q.enqueue(startTask("t1", "x"), cfg, nil, false)
+	if _, ok := q.next(context.Background()); !ok {
+		t.Fatal("next returned false")
+	}
+	for i := 0; i < 1000; i++ {
+		q.enqueue(startTask("t1", "x"), cfg, nil, false)
+	}
+	q.done(lib.TaskIdentifier("t1"), true)
+	q.mu.Lock()
+	orderLen := len(q.order)
+	pendingLen := len(q.pending)
+	q.mu.Unlock()
+	if orderLen != 0 {
+		t.Fatalf("len(order) = %d after 1000 identical repeats, want 0", orderLen)
+	}
+	if pendingLen != 0 {
+		t.Fatalf("len(pending) = %d after 1000 identical repeats, want 0", pendingLen)
+	}
+}

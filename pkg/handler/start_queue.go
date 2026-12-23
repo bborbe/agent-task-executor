@@ -105,10 +105,16 @@ func (q *startQueue) next(ctx context.Context) (startEntry, bool) {
 		default:
 		}
 		q.mu.Lock()
-		for i, id := range q.order {
-			if _, ok := q.pending[id]; !ok {
-				continue
+		// Drop ids that are no longer pending so the list does not grow over a
+		// long-lived pod.
+		kept := q.order[:0]
+		for _, id := range q.order {
+			if _, ok := q.pending[id]; ok {
+				kept = append(kept, id)
 			}
+		}
+		q.order = kept
+		for i, id := range q.order {
 			if _, busy := q.inFlight[id]; busy {
 				continue
 			}
@@ -143,11 +149,22 @@ func (q *startQueue) done(id lib.TaskIdentifier, started bool) {
 		// duplicate. A failed start leaves it pending to be retried.
 		if pending, ok := q.pending[id]; ok && reflect.DeepEqual(pending.task, running) {
 			delete(q.pending, id)
+			q.removeOrderLocked(id)
 		}
 	}
 	metrics.StartQueueLength.Set(float64(len(q.pending)))
 	q.mu.Unlock()
 	q.signal()
+}
+
+// removeOrderLocked drops id from the pending order list.
+func (q *startQueue) removeOrderLocked(id lib.TaskIdentifier) {
+	for i, existing := range q.order {
+		if existing == id {
+			q.order = append(q.order[:i], q.order[i+1:]...)
+			return
+		}
+	}
 }
 
 func (q *startQueue) signal() {
@@ -177,8 +194,12 @@ func (q *startQueue) refreshMetrics() {
 
 // DefaultStartWorkers is the bounded starter pool size: enough to keep the
 // consumer flowing while one claim hangs, small enough not to multiply load on
-// git-rest and vault-api. One until pkg/claim is safe for concurrent claims
-// (per-key locking, no mutex across HTTP); raise it then.
+// git-rest and vault-api. pkg/claim has been safe for concurrent claims since
+// v0.73.6 (per-key locking), but the per-assignee spawn lock
+// (task_event_handler.go lockAssigneeSpawn, held across the claim) still
+// serialises the starts of one assignee — and all reviews share
+// pr-reviewer-agent — so a second starter would wait on that lock. Keep one
+// until the assignee lock is narrowed to the admission count.
 const DefaultStartWorkers = 1
 
 // startQueueMetricsInterval is how often the queue gauges are refreshed while

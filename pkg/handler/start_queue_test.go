@@ -180,6 +180,36 @@ var _ = Describe("start queue", func() {
 		Eventually(fakeSpawner.SpawnJobCallCount).Should(Equal(2))
 	})
 
+	It("runs starts of different assignees in parallel", func() {
+		unblock := make(chan struct{})
+		fakeSpawner.SpawnJobCalls(func(
+			ctx context.Context, task lib.Task, config pkg.AgentConfiguration, sessionID string,
+		) (string, error) {
+			<-unblock
+			return "job-1", nil
+		})
+		fakeResolver.ResolveCalls(func(
+			ctx context.Context, assignee string,
+		) (pkg.AgentConfiguration, error) {
+			return pkg.AgentConfiguration{Assignee: assignee, Image: "my-image:latest"}, nil
+		})
+		h := newHandler(handler.WithStartWorkers(4))
+		workerCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		for i := 0; i < 4; i++ {
+			go func() { _ = h.RunStartWorker(workerCtx) }()
+		}
+		for _, assignee := range []string{"a1", "a2", "a3", "a4"} {
+			task := executionTask("tid-" + assignee)
+			task.Frontmatter["assignee"] = assignee
+			Expect(h.ConsumeMessage(ctx, buildMsg(task))).To(BeNil())
+		}
+		// Four starters each hold their own assignee's lock, so all four starts
+		// run concurrently: the per-assignee lock is the only serialiser.
+		Eventually(fakeSpawner.SpawnJobCallCount).Should(Equal(4))
+		close(unblock)
+	})
+
 	It("gives each candidate its own deadline, not the pass deadline", func() {
 		deadlines := make(chan time.Time, 1)
 		fakeSpawner.SpawnJobCalls(func(
