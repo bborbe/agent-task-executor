@@ -482,8 +482,10 @@ func TestJobProvablyFinishedTreatsAnExpiredClaimAsFinished(t *testing.T) {
 	h := claimedCurrentJobHandler(
 		func(context.Context, claim.ClaimTarget) (*claim.Claim, error) {
 			return &claim.Claim{
-				Holder:     "sun",
-				LeaseUntil: libtime.DateTime(time.Now().Add(-time.Minute)),
+				Holder: "sun",
+				LeaseUntil: libtime.DateTime(
+					time.Now().Add(-time.Duration(claim.TakeoverGrace) - time.Minute),
+				),
 			}, nil
 		},
 	)

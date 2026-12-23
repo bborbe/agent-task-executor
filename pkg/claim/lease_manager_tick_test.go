@@ -77,7 +77,7 @@ var _ = Describe("LeaseManager tick", func() {
 			"t-other",
 			rfc3339(leaseTestT0.Add(claim.LeaseDuration)),
 		)
-		clock.SetNow(leaseTestT0.Add(60 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(claim.RenewInterval))
 		before := snapshotClaims()
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		Expect(job.DeleteCallCount(tickTask)).To(Equal(1))
@@ -87,23 +87,24 @@ var _ = Describe("LeaseManager tick", func() {
 		Expect(held.LeaseToken).NotTo(BeEmpty())
 	})
 
-	It("fences at T0+240 before any renew request", func() {
+	It("survives failed renewals until the fence tick and fences before any renew request", func() {
 		held, err := mgr.Claim(ctx, tickKey, tickTask)
 		Expect(err).NotTo(HaveOccurred())
+		job.SetRunning(map[string]bool{tickTask: true})
 		fake.SetFault(func(fakeRequest) *fakeFault {
 			return &fakeFault{Status: http.StatusInternalServerError}
 		})
 		before := snapshotClaims()
-		renewTicks := recordRenewTicks(mgr, clock, fake, tickKey, 10, 230)
-		Expect(renewTicks).To(Equal([]libtime.Duration{
-			60 * libtime.Second,
-			120 * libtime.Second,
-			180 * libtime.Second,
-		}))
+		// A renew every 120 s inside the 1130 s window: 120, 240, ..., 1080.
+		fenceOffset := fenceTickOffset(0)
+		renewTicks := recordRenewTicks(mgr, clock, fake, tickKey, 10, fenceOffset-10)
+		Expect(renewTicks).To(HaveLen(9))
+		Expect(renewTicks[0]).To(Equal(claim.RenewInterval))
+		Expect(renewTicks[8]).To(Equal(9 * claim.RenewInterval))
 		Expect(job.DeleteCallCount(tickTask)).To(Equal(0))
 
 		fake.ResetRequests()
-		clock.SetNow(leaseTestT0.Add(240 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(libtime.Duration(fenceOffset) * libtime.Second))
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		Expect(job.DeleteCallCount(tickTask)).To(Equal(1))
 		Expect(requestsMatching(fake.Requests(), http.MethodPut, tickKey)).To(BeEmpty())
@@ -113,35 +114,37 @@ var _ = Describe("LeaseManager tick", func() {
 		Expect(deletes[0].RawQuery).To(ContainSubstring("expected_sha=" + held.LeaseToken))
 		Expect(mgr.HeldClaims()).To(BeEmpty())
 		expectClaimDelta(before, snapshotClaims(), map[string]float64{
-			"renew_failed": 3,
+			"renew_failed": 9,
 			"fenced":       1,
 		})
 
 		fake.ResetRequests()
-		clock.SetNow(leaseTestT0.Add(250 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(libtime.Duration(fenceOffset+10) * libtime.Second))
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		Expect(fake.Requests()).To(BeEmpty())
 	})
 
-	It("fences a mid-phase claim at T0+280", func() {
+	It("fences a mid-phase claim at its own fence tick", func() {
 		clock.SetNow(leaseTestT0.Add(45 * libtime.Second))
 		_, err := mgr.Claim(ctx, tickKey, tickTask)
 		Expect(err).NotTo(HaveOccurred())
+		job.SetRunning(map[string]bool{tickTask: true})
 		fake.SetFault(func(fakeRequest) *fakeFault {
 			return &fakeFault{Status: http.StatusInternalServerError}
 		})
 		before := snapshotClaims()
+		fenceOffset := fenceTickOffset(45)
 		clock.SetNow(leaseTestT0.Add(50 * libtime.Second))
-		for offset := 50; offset <= 270; offset += 10 {
+		for offset := 50; offset <= fenceOffset-10; offset += 10 {
 			clock.SetNow(leaseTestT0.Add(libtime.Duration(offset) * libtime.Second))
 			Expect(mgr.Tick(ctx)).To(Succeed())
 			Expect(job.DeleteCallCount(tickTask)).To(Equal(0))
 		}
-		clock.SetNow(leaseTestT0.Add(280 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(libtime.Duration(fenceOffset) * libtime.Second))
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		Expect(job.DeleteCallCount(tickTask)).To(Equal(1))
 		expectClaimDelta(before, snapshotClaims(), map[string]float64{
-			"renew_failed": 3,
+			"renew_failed": 9,
 			"fenced":       1,
 		})
 	})
@@ -157,6 +160,10 @@ var _ = Describe("LeaseManager tick", func() {
 			yLists    int
 			xLists    int
 		)
+		// y is fenced at its own fence tick; x's renew due just before it is the
+		// one that hangs, so the request deadline is capped at y's fenceAt.
+		yFenceOffset := fenceTickOffset(0)
+		hangOffset := yFenceOffset - 20
 		client.PutStub = func(
 			reqCtx context.Context,
 			key string,
@@ -173,7 +180,9 @@ var _ = Describe("LeaseManager tick", func() {
 			if key == "claims/task/y" {
 				return "", stderrors.New("renew failed")
 			}
-			if clock.Now().Equal(leaseTestT0.Add(220 * libtime.Second)) {
+			if clock.Now().Equal(
+				leaseTestT0.Add(libtime.Duration(hangOffset) * libtime.Second),
+			) {
 				deadline, ok := reqCtx.Deadline()
 				Expect(ok).To(BeTrue())
 				remaining = deadline.Sub(clock.Now().Time())
@@ -217,6 +226,7 @@ var _ = Describe("LeaseManager tick", func() {
 			}
 		}
 		client.DeleteStub = func(context.Context, string, string) error { return nil }
+		job.SetRunning(map[string]bool{"t-y": true, "t-x": true})
 		hanging := newTestManager("self", client, job, clock)
 		_, err := hanging.Claim(ctx, "claims/task/y", "t-y")
 		Expect(err).NotTo(HaveOccurred())
@@ -225,7 +235,7 @@ var _ = Describe("LeaseManager tick", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		before := snapshotClaims()
-		for offset := 40; offset <= 220; offset += 10 {
+		for offset := 40; offset <= yFenceOffset; offset += 10 {
 			clock.SetNow(leaseTestT0.Add(libtime.Duration(offset) * libtime.Second))
 			Expect(hanging.Tick(ctx)).To(Succeed())
 		}
@@ -233,13 +243,15 @@ var _ = Describe("LeaseManager tick", func() {
 		Expect(remaining).To(BeNumerically("<=", 20*time.Second))
 		Expect(job.Deleted()).To(HaveLen(1))
 		Expect(job.Deleted()[0].taskID).To(Equal("t-y"))
-		Expect(job.Deleted()[0].at.Equal(leaseTestT0.Add(240 * libtime.Second))).To(BeTrue())
+		Expect(job.Deleted()[0].at.Equal(
+			leaseTestT0.Add(libtime.Duration(yFenceOffset) * libtime.Second),
+		)).To(BeTrue())
 		held := hanging.HeldClaims()
 		Expect(held).To(HaveLen(1))
 		Expect(held[0].Key).To(Equal("claims/task/x"))
 		expectClaimDelta(before, snapshotClaims(), map[string]float64{
-			"renewed":      2,
-			"renew_failed": 4,
+			"renewed":      8,
+			"renew_failed": 10,
 			"fenced":       1,
 		})
 	})
@@ -256,11 +268,12 @@ var _ = Describe("LeaseManager tick", func() {
 			}
 			return nil
 		}
-		clock.SetNow(leaseTestT0.Add(230 * libtime.Second))
+		fenceOffset := fenceTickOffset(0)
+		clock.SetNow(leaseTestT0.Add(libtime.Duration(fenceOffset-10) * libtime.Second))
 		Expect(mgr.Tick(ctx)).To(Succeed())
 
 		fake.ResetRequests()
-		clock.SetNow(leaseTestT0.Add(240 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(libtime.Duration(fenceOffset) * libtime.Second))
 		before := snapshotClaims()
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		Expect(job.DeleteCallCount(tickTask)).To(Equal(1))
@@ -273,7 +286,7 @@ var _ = Describe("LeaseManager tick", func() {
 		})
 
 		fake.ResetRequests()
-		clock.SetNow(leaseTestT0.Add(250 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(libtime.Duration(fenceOffset+10) * libtime.Second))
 		before = snapshotClaims()
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		Expect(job.DeleteCallCount(tickTask)).To(Equal(2))
@@ -298,7 +311,7 @@ var _ = Describe("LeaseManager tick", func() {
 			}
 			return nil
 		}
-		clock.SetNow(leaseTestT0.Add(60 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(claim.RenewInterval))
 		before := snapshotClaims()
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		Expect(job.DeleteCallCount(tickTask)).To(Equal(1))
@@ -309,7 +322,7 @@ var _ = Describe("LeaseManager tick", func() {
 		})
 
 		fake.ResetRequests()
-		clock.SetNow(leaseTestT0.Add(70 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(claim.RenewInterval + claim.TickInterval))
 		before = snapshotClaims()
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		Expect(job.DeleteCallCount(tickTask)).To(Equal(2))
@@ -336,7 +349,7 @@ var _ = Describe("LeaseManager tick", func() {
 			return &fakeFault{Status: http.StatusInternalServerError}
 		})
 		before := snapshotSpawnClaims()
-		clock.SetNow(leaseTestT0.Add(60 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(claim.RenewInterval))
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		expectSpawnClaimDelta(before, snapshotSpawnClaims(), map[string]float64{
 			"lapsed/renew": 1,
@@ -354,7 +367,7 @@ var _ = Describe("LeaseManager tick", func() {
 			rfc3339(leaseTestT0.Add(claim.LeaseDuration)),
 		)
 		before := snapshotSpawnClaims()
-		clock.SetNow(leaseTestT0.Add(60 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(claim.RenewInterval))
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		expectSpawnClaimDelta(before, snapshotSpawnClaims(), map[string]float64{
 			"lapsed/lost": 1,

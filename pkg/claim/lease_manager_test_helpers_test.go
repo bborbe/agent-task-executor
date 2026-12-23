@@ -101,6 +101,21 @@ func advance(clock libtime.CurrentDateTime, d libtime.Duration) {
 	clock.SetNow(clock.Now().Add(d))
 }
 
+// fenceTickOffset returns the first TickInterval tick offset, in seconds from
+// leaseTestT0, strictly after the fence threshold for a claim whose lease
+// started at startOffset seconds. The threshold is
+// LeaseDuration - FenceMargin - FenceLead after the lease start, and the fence
+// fires on the first tick whose clock is after it.
+func fenceTickOffset(startOffset int) int {
+	threshold := startOffset + int(
+		claim.LeaseDuration/libtime.Second-
+			claim.FenceMargin/libtime.Second-
+			claim.FenceLead/libtime.Second,
+	)
+	tick := int(claim.TickInterval / libtime.Second)
+	return (threshold/tick + 1) * tick
+}
+
 // tickAt ticks the manager in TickInterval steps until the clock reaches
 // target. It never sleeps.
 func tickAt(mgr claim.LeaseManager, clock libtime.CurrentDateTime, target libtime.DateTime) {
@@ -145,12 +160,13 @@ func newTestManager(
 	client claim.ClaimRefClient,
 	job claim.JobControl,
 	clock libtime.CurrentDateTimeGetter,
+	recorders ...claim.RunFailureRecorder,
 ) claim.LeaseManager {
 	mgr, err := claim.NewLeaseManager(
 		cluster,
 		claimtest.NewClient(client, clock.Now),
 		job,
-		clock, libtime.NewWaiterDuration())
+		clock, libtime.NewWaiterDuration(), recorders...)
 	Expect(err).NotTo(HaveOccurred())
 	return mgr
 }

@@ -168,7 +168,7 @@ var _ = Describe("LeaseManager read-back recovery", func() {
 			}
 			return &fakeFault{Status: http.StatusConflict, Apply: true}
 		})
-		clock.SetNow(leaseTestT0.Add(60 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(claim.RenewInterval))
 		before := snapshotClaims()
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		stored, ok := fake.Ref("refs/claims/task/renew-lost")
@@ -178,6 +178,28 @@ var _ = Describe("LeaseManager read-back recovery", func() {
 		Expect(mgr.HeldClaims()).To(HaveLen(1))
 		Expect(mgr.HeldClaims()[0].LeaseToken).To(Equal(stored.Sha))
 		expectClaimDelta(before, snapshotClaims(), map[string]float64{"recovered": 1})
+	})
+
+	// A 409 on the holder's own renewal is not proof of a takeover: a git-rest
+	// conflict while the claim still names this holder must keep the Job. The
+	// claim is re-read before fencing and, because it still names us with the
+	// same token, the interval is a failed renew — not a lost lease.
+	It("keeps the Job when a 409 renew finds the claim still naming this holder", func() {
+		mgr := newTestManager("self", claim.NewClaimRefClient(fake.URL(), "", ""), job, clock)
+		_, err := mgr.Claim(ctx, "claims/task/renew-same-holder", "t-renew-same-holder")
+		Expect(err).NotTo(HaveOccurred())
+		fake.SetFault(func(req fakeRequest) *fakeFault {
+			if req.Method != http.MethodPut {
+				return nil
+			}
+			return &fakeFault{Status: http.StatusConflict}
+		})
+		clock.SetNow(leaseTestT0.Add(claim.RenewInterval))
+		before := snapshotClaims()
+		Expect(mgr.Tick(ctx)).To(Succeed())
+		Expect(job.DeleteCallCount("t-renew-same-holder")).To(Equal(0))
+		Expect(mgr.HeldClaims()).To(HaveLen(1))
+		expectClaimDelta(before, snapshotClaims(), map[string]float64{"renew_failed": 1})
 	})
 
 	// A genuine lost lease still loses the claim: the seeded claim names another
@@ -193,7 +215,7 @@ var _ = Describe("LeaseManager read-back recovery", func() {
 			"t-other",
 			rfc3339(leaseTestT0.Add(claim.LeaseDuration)),
 		)
-		clock.SetNow(leaseTestT0.Add(60 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(claim.RenewInterval))
 		before := snapshotClaims()
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		Expect(job.DeleteCallCount("t-renew-other")).To(Equal(1))
@@ -222,7 +244,7 @@ var _ = Describe("LeaseManager read-back recovery", func() {
 
 		fake.SetFault(nil)
 		fake.ResetRequests()
-		clock.SetNow(leaseTestT0.Add(60 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(claim.RenewInterval))
 		before := snapshotClaims()
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		puts := requestsMatching(fake.Requests(), http.MethodPut, "claims/task/mark-lost")

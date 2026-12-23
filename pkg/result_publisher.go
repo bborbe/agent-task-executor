@@ -147,6 +147,14 @@ type ResultPublisher interface {
 	// status is unchanged — the last one because a failure section under a
 	// terminal status otherwise reads as a status change that never happened.
 	PublishStoreMissFailure(ctx context.Context, task lib.Task, jobName string, reason string) error
+	// PublishRunFailure records that a run was stopped without a result by the
+	// claim lease manager (claim_fenced or claim_lost). It writes a
+	// "## Failure" body section naming the run and reason, clears current_job
+	// and sets last_result_status failed — and deliberately does NOT increment
+	// trigger_count, arm max_triggers or record a re-drive failure: an
+	// infrastructure stop must allow a later re-run and must never count toward
+	// the crash class or the trigger cap.
+	PublishRunFailure(ctx context.Context, task lib.Task, jobName string, reason string) error
 	// PublishClearCurrentJob clears current_job in the vault task frontmatter
 	// (writes "" only — no body section, no trigger_count bump, no status/phase
 	// touch). Used on the job-success path, where the agent already published its
@@ -1043,6 +1051,36 @@ func (p *resultPublisher) publishFailure(
 	p.recordRedriveReason(ctx, task, reason)
 
 	return nil
+}
+
+// PublishRunFailure records a run stopped without a result by the claim lease
+// manager. See the interface contract for what it deliberately does not write.
+func (p *resultPublisher) PublishRunFailure(
+	ctx context.Context,
+	task lib.Task,
+	jobName string,
+	reason string,
+) error {
+	now := p.currentDateTime.Now().UTC().Format(time.RFC3339)
+	section := fmt.Sprintf(
+		"## Failure\n\n- **Timestamp:** %s\n- **Job:** %s\n- **Reason:** %s\n",
+		now,
+		jobName,
+		reason,
+	)
+	cmd := taskcmd.UpdateFrontmatterCommand{
+		TaskIdentifier: task.TaskIdentifier,
+		TargetVault:    targetVaultFromTask(task),
+		Updates: lib.TaskFrontmatter{
+			"current_job":        "",
+			"last_result_status": string(lib.AgentStatusFailed),
+		},
+		Body: &taskcmd.BodySection{
+			Heading: "## Failure",
+			Section: section,
+		},
+	}
+	return p.publishRaw(ctx, taskcmd.UpdateFrontmatterCommandOperation, cmd)
 }
 
 func (p *resultPublisher) PublishClearCurrentJob(
