@@ -148,6 +148,96 @@ var _ = Describe("SuccessStore", func() {
 		})
 	})
 
+	Describe("RecordFailure", func() {
+		// runFailureRef is the key a RecordFailure at failedAt produces.
+		runFailureRef := func(taskID string, at time.Time) string {
+			return "refs/" + claim.RunFailurePrefix + taskID + "/" +
+				strconv.FormatInt(at.Unix(), 10)
+		}
+
+		It("supersedes the task's older success record", func() {
+			successAt := leaseTestT0.Add(-2 * libtime.Hour).Time()
+			failedAt := leaseTestT0.Add(-1 * libtime.Hour).Time()
+			Expect(store.Record(ctx, "tid-a", "execution", libtime.DateTime(successAt))).
+				To(Succeed())
+
+			Expect(store.RecordFailure(ctx, "tid-a", libtime.DateTime(failedAt))).
+				To(Succeed())
+
+			got, ok, err := store.Lookup(ctx, "tid-a", "execution")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ok).To(BeFalse(), "got %v", got)
+			_, successExists := fake.Ref(successRef("tid-a", "execution", successAt))
+			Expect(successExists).To(BeFalse())
+			_, failureExists := fake.Ref(runFailureRef("tid-a", failedAt))
+			Expect(failureExists).To(BeTrue())
+
+			snapshot, err := store.Snapshot(ctx)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(snapshot).ToNot(HaveKey("tid-a"))
+		})
+
+		It("hides an older success at any phase", func() {
+			planning := leaseTestT0.Add(-2 * libtime.Hour).Time()
+			failedAt := leaseTestT0.Add(-1 * libtime.Hour).Time()
+			seedSuccess("tid-a", "planning", planning, leaseTestT0.Add(retention))
+
+			Expect(store.RecordFailure(ctx, "tid-a", libtime.DateTime(failedAt))).
+				To(Succeed())
+
+			_, ok, err := store.Lookup(ctx, "tid-a", "planning")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ok).To(BeFalse())
+			snapshot, err := store.Snapshot(ctx)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(snapshot).ToNot(HaveKey("tid-a"))
+		})
+
+		It("is superseded by a later success", func() {
+			failedAt := leaseTestT0.Add(-2 * libtime.Hour).Time()
+			successAt := leaseTestT0.Add(-1 * libtime.Hour).Time()
+			Expect(store.RecordFailure(ctx, "tid-a", libtime.DateTime(failedAt))).
+				To(Succeed())
+
+			Expect(store.Record(ctx, "tid-a", "execution", libtime.DateTime(successAt))).
+				To(Succeed())
+
+			got, ok, err := store.Lookup(ctx, "tid-a", "execution")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ok).To(BeTrue())
+			Expect(got.Time().Equal(successAt)).To(BeTrue())
+			_, failureExists := fake.Ref(runFailureRef("tid-a", failedAt))
+			Expect(failureExists).To(BeFalse())
+		})
+
+		It("ignores an expired failure record", func() {
+			successAt := leaseTestT0.Add(-1 * libtime.Hour).Time()
+			seedSuccess("tid-a", "execution", successAt, leaseTestT0.Add(retention))
+			fake.Seed(
+				runFailureRef("tid-a", leaseTestT0.Add(-2*libtime.Hour).Time()),
+				"sha-old-failure",
+				claim.RunFailureCluster,
+				"tid-a",
+				leaseTestT0.Add(-libtime.Hour).Time().UTC().Format(time.RFC3339),
+			)
+
+			got, ok, err := store.Lookup(ctx, "tid-a", "execution")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ok).To(BeTrue())
+			Expect(got.Time().Equal(successAt)).To(BeTrue())
+		})
+
+		It("treats a repeated failure second as already recorded", func() {
+			failedAt := leaseTestT0.Add(-1 * libtime.Hour).Time()
+			Expect(store.RecordFailure(ctx, "tid-a", libtime.DateTime(failedAt))).
+				To(Succeed())
+			Expect(store.RecordFailure(ctx, "tid-a", libtime.DateTime(failedAt))).
+				To(Succeed())
+			_, exists := fake.Ref(runFailureRef("tid-a", failedAt))
+			Expect(exists).To(BeTrue())
+		})
+	})
+
 	Describe("Lookup", func() {
 		It("ignores a record at another phase", func() {
 			seedSuccess(

@@ -103,9 +103,12 @@ var _ = Describe("LeaseManager claim release log", func() {
 		task := "t-log-fenced"
 		_, err := mgr.Claim(ctx, key, task)
 		Expect(err).NotTo(HaveOccurred())
+		job.SetRunning(map[string]bool{task: true})
 
 		out := captureGlogStderr(func() {
-			clock.SetNow(leaseTestT0.Add(240 * libtime.Second))
+			clock.SetNow(leaseTestT0.Add(
+				libtime.Duration(fenceTickOffset(0)) * libtime.Second,
+			))
 			Expect(mgr.Tick(ctx)).To(Succeed())
 		})
 
@@ -125,10 +128,12 @@ var _ = Describe("LeaseManager claim release log", func() {
 		}
 		_, err := mgr.Claim(ctx, key, task)
 		Expect(err).NotTo(HaveOccurred())
+		job.SetRunning(map[string]bool{task: true})
 		before := snapshotClaims()
 
+		fenceOffset := fenceTickOffset(0)
 		first := captureGlogStderr(func() {
-			clock.SetNow(leaseTestT0.Add(240 * libtime.Second))
+			clock.SetNow(leaseTestT0.Add(libtime.Duration(fenceOffset) * libtime.Second))
 			Expect(mgr.Tick(ctx)).To(Succeed())
 		})
 		Expect(first).To(ContainSubstring("event=claim_fence_pending key=" + key + " task=" + task))
@@ -136,7 +141,9 @@ var _ = Describe("LeaseManager claim release log", func() {
 		Expect(mgr.HeldClaims()).To(HaveLen(1))
 
 		second := captureGlogStderr(func() {
-			clock.SetNow(leaseTestT0.Add(250 * libtime.Second))
+			clock.SetNow(
+				leaseTestT0.Add(libtime.Duration(fenceOffset+10) * libtime.Second),
+			)
 			Expect(mgr.Tick(ctx)).To(Succeed())
 		})
 		Expect(strings.Count(
@@ -161,7 +168,7 @@ var _ = Describe("LeaseManager claim release log", func() {
 		)
 
 		out := captureGlogStderr(func() {
-			clock.SetNow(leaseTestT0.Add(60 * libtime.Second))
+			clock.SetNow(leaseTestT0.Add(claim.RenewInterval))
 			Expect(mgr.Tick(ctx)).To(Succeed())
 		})
 

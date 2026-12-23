@@ -489,6 +489,15 @@ func (f *fakeResultPublisher) PublishStoreMissFailure(
 	return nil
 }
 
+func (f *fakeResultPublisher) PublishRunFailure(
+	context.Context,
+	lib.Task,
+	string,
+	string,
+) error {
+	return nil
+}
+
 func (f *fakeResultPublisher) PublishStoreMissFailureCallCount() int {
 	return len(f.publishStoreMissFailCalls)
 }

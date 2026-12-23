@@ -156,6 +156,20 @@ type FakeResultPublisher struct {
 	publishRestoreAssigneeReturnsOnCall map[int]struct {
 		result1 error
 	}
+	PublishRunFailureStub        func(context.Context, lib.Task, string, string) error
+	publishRunFailureMutex       sync.RWMutex
+	publishRunFailureArgsForCall []struct {
+		arg1 context.Context
+		arg2 lib.Task
+		arg3 string
+		arg4 string
+	}
+	publishRunFailureReturns struct {
+		result1 error
+	}
+	publishRunFailureReturnsOnCall map[int]struct {
+		result1 error
+	}
 	PublishSetTriggerScopeStub        func(context.Context, lib.Task, string, int) error
 	publishSetTriggerScopeMutex       sync.RWMutex
 	publishSetTriggerScopeArgsForCall []struct {
@@ -920,6 +934,70 @@ func (fake *FakeResultPublisher) PublishRestoreAssigneeReturnsOnCall(i int, resu
 		})
 	}
 	fake.publishRestoreAssigneeReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeResultPublisher) PublishRunFailure(arg1 context.Context, arg2 lib.Task, arg3 string, arg4 string) error {
+	fake.publishRunFailureMutex.Lock()
+	ret, specificReturn := fake.publishRunFailureReturnsOnCall[len(fake.publishRunFailureArgsForCall)]
+	fake.publishRunFailureArgsForCall = append(fake.publishRunFailureArgsForCall, struct {
+		arg1 context.Context
+		arg2 lib.Task
+		arg3 string
+		arg4 string
+	}{arg1, arg2, arg3, arg4})
+	stub := fake.PublishRunFailureStub
+	fakeReturns := fake.publishRunFailureReturns
+	fake.recordInvocation("PublishRunFailure", []interface{}{arg1, arg2, arg3, arg4})
+	fake.publishRunFailureMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3, arg4)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeResultPublisher) PublishRunFailureCallCount() int {
+	fake.publishRunFailureMutex.RLock()
+	defer fake.publishRunFailureMutex.RUnlock()
+	return len(fake.publishRunFailureArgsForCall)
+}
+
+func (fake *FakeResultPublisher) PublishRunFailureCalls(stub func(context.Context, lib.Task, string, string) error) {
+	fake.publishRunFailureMutex.Lock()
+	defer fake.publishRunFailureMutex.Unlock()
+	fake.PublishRunFailureStub = stub
+}
+
+func (fake *FakeResultPublisher) PublishRunFailureArgsForCall(i int) (context.Context, lib.Task, string, string) {
+	fake.publishRunFailureMutex.RLock()
+	defer fake.publishRunFailureMutex.RUnlock()
+	argsForCall := fake.publishRunFailureArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+}
+
+func (fake *FakeResultPublisher) PublishRunFailureReturns(result1 error) {
+	fake.publishRunFailureMutex.Lock()
+	defer fake.publishRunFailureMutex.Unlock()
+	fake.PublishRunFailureStub = nil
+	fake.publishRunFailureReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeResultPublisher) PublishRunFailureReturnsOnCall(i int, result1 error) {
+	fake.publishRunFailureMutex.Lock()
+	defer fake.publishRunFailureMutex.Unlock()
+	fake.PublishRunFailureStub = nil
+	if fake.publishRunFailureReturnsOnCall == nil {
+		fake.publishRunFailureReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.publishRunFailureReturnsOnCall[i] = struct {
 		result1 error
 	}{result1}
 }

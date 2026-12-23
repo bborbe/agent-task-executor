@@ -91,6 +91,15 @@ func (s *TaskStore) MarkSucceeded(id lib.TaskIdentifier, phase string, at time.T
 	s.succeeded[id] = SucceededJob{Phase: phase, CompletedAt: at}
 }
 
+// ClearSucceeded drops the task's in-memory success record. A fenced or lost
+// run produced no result, so the older success must not be read as its outcome
+// on this pod even when the shared failure record is still landing.
+func (s *TaskStore) ClearSucceeded(id lib.TaskIdentifier) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.succeeded, id)
+}
+
 // MarkParkPublished records that a park for the success that completed at
 // completedAt went out at publishedAt.
 //

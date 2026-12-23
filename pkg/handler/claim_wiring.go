@@ -110,6 +110,7 @@ func (h *taskEventHandler) createLeaseManager(
 		jobControl,
 		h.currentDateTime,
 		libtime.NewWaiterDuration(),
+		h,
 	)
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "create claim lease manager")

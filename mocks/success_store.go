@@ -41,6 +41,19 @@ type FakeSuccessStore struct {
 	recordReturnsOnCall map[int]struct {
 		result1 error
 	}
+	RecordFailureStub        func(context.Context, string, time.DateTime) error
+	recordFailureMutex       sync.RWMutex
+	recordFailureArgsForCall []struct {
+		arg1 context.Context
+		arg2 string
+		arg3 time.DateTime
+	}
+	recordFailureReturns struct {
+		result1 error
+	}
+	recordFailureReturnsOnCall map[int]struct {
+		result1 error
+	}
 	SnapshotStub        func(context.Context) (map[string]map[string]time.DateTime, error)
 	snapshotMutex       sync.RWMutex
 	snapshotArgsForCall []struct {
@@ -187,6 +200,69 @@ func (fake *FakeSuccessStore) RecordReturnsOnCall(i int, result1 error) {
 		})
 	}
 	fake.recordReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeSuccessStore) RecordFailure(arg1 context.Context, arg2 string, arg3 time.DateTime) error {
+	fake.recordFailureMutex.Lock()
+	ret, specificReturn := fake.recordFailureReturnsOnCall[len(fake.recordFailureArgsForCall)]
+	fake.recordFailureArgsForCall = append(fake.recordFailureArgsForCall, struct {
+		arg1 context.Context
+		arg2 string
+		arg3 time.DateTime
+	}{arg1, arg2, arg3})
+	stub := fake.RecordFailureStub
+	fakeReturns := fake.recordFailureReturns
+	fake.recordInvocation("RecordFailure", []interface{}{arg1, arg2, arg3})
+	fake.recordFailureMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeSuccessStore) RecordFailureCallCount() int {
+	fake.recordFailureMutex.RLock()
+	defer fake.recordFailureMutex.RUnlock()
+	return len(fake.recordFailureArgsForCall)
+}
+
+func (fake *FakeSuccessStore) RecordFailureCalls(stub func(context.Context, string, time.DateTime) error) {
+	fake.recordFailureMutex.Lock()
+	defer fake.recordFailureMutex.Unlock()
+	fake.RecordFailureStub = stub
+}
+
+func (fake *FakeSuccessStore) RecordFailureArgsForCall(i int) (context.Context, string, time.DateTime) {
+	fake.recordFailureMutex.RLock()
+	defer fake.recordFailureMutex.RUnlock()
+	argsForCall := fake.recordFailureArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+}
+
+func (fake *FakeSuccessStore) RecordFailureReturns(result1 error) {
+	fake.recordFailureMutex.Lock()
+	defer fake.recordFailureMutex.Unlock()
+	fake.RecordFailureStub = nil
+	fake.recordFailureReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeSuccessStore) RecordFailureReturnsOnCall(i int, result1 error) {
+	fake.recordFailureMutex.Lock()
+	defer fake.recordFailureMutex.Unlock()
+	fake.RecordFailureStub = nil
+	if fake.recordFailureReturnsOnCall == nil {
+		fake.recordFailureReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.recordFailureReturnsOnCall[i] = struct {
 		result1 error
 	}{result1}
 }

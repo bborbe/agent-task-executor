@@ -14,6 +14,7 @@ import (
 	stdtime "time"
 
 	pkg "github.com/bborbe/agent-task-executor/pkg"
+	"github.com/bborbe/agent-task-executor/pkg/claim"
 )
 
 const acquiredLogLine = "event=claim_acquired key=claims/task/tid-gate-1 task=tid-gate-1"
@@ -39,7 +40,7 @@ func TestAcquireSpawnClaimLogsAcquiredOnTakeover(t *testing.T) {
 	ctx := context.Background()
 	client := takeoverClient(takeoverClaimRef(
 		"expired-sha",
-		stdtime.Now().UTC().Add(-31*stdtime.Second),
+		stdtime.Now().UTC().Add(-stdtime.Duration(claim.TakeoverGrace)-stdtime.Second),
 	))
 	h := newGateHandler(pkg.ClaimModeOn, client)
 

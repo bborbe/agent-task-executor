@@ -62,6 +62,10 @@ var transientRedriveReasons = map[string]struct{}{
 	pkg.ZombieReasonPodEvicted.String():        {},
 	pkg.ZombieReasonPodNotScheduled.String():   {},
 	pkg.ZombieReasonExecutorWatchLost.String(): {},
+	// A claim fence or lost lease is an infrastructure stop: it re-runs once
+	// the outage clears and never counts toward the cap's broken class.
+	pkg.ZombieReasonClaimFenced.String(): {},
+	pkg.ZombieReasonClaimLost.String():   {},
 }
 
 // redriveStreak is the executor's record of consecutive spawns for one task at
