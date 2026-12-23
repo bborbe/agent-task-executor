@@ -236,6 +236,26 @@ var _ = Describe("terminal gate divergence", func() {
 		Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(0))
 	})
 
+	It("still refuses a terminal view over an aborted vault (AC 7)", func() {
+		fakeView.SnapshotReturns([]lib.Task{
+			terminalGateTask("tid-a", "completed", "execution"),
+		})
+		fakeResolver.ResolveReturns(terminalGateConfig(domain.TaskPhaseExecution), nil)
+		stub := &terminalGateIndexStub{items: []claim.TaskIndexItem{
+			{ID: "tid-a", Status: "aborted", Phase: "execution"},
+		}}
+		h := terminalGateBuild(fakeView, stub)
+
+		out := deferredGateCaptureStderr(func() {
+			Expect(h.ReconcileOnce(ctx)).To(Succeed())
+		})
+
+		Expect(strings.Count(out, "event=reconcile_refused")).To(Equal(1))
+		Expect(out).To(ContainSubstring("gate=terminal_status"))
+		Expect(strings.Count(out, "event=terminal_gate_divergence")).To(Equal(0))
+		Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(0))
+	})
+
 	It("falls back to view-only when the index has no entry", func() {
 		fakeView.SnapshotReturns([]lib.Task{
 			terminalGateTask("tid-a", "completed", "execution"),
