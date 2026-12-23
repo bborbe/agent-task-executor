@@ -609,6 +609,16 @@ func initReconcileRefusedGateSeries() {
 	}
 }
 
+// initViewDivergenceSeries pre-initialises the closed divergence result set:
+// `rate(...) == 0` must be able to fire on a check that never ran, and an absent
+// series would make the never-ran case indistinguishable from a healthy quiet
+// fleet.
+func initViewDivergenceSeries() {
+	for _, result := range []string{"ok", "mismatch", "absent", "read_error"} {
+		ViewDivergenceTotal.WithLabelValues(result).Add(0)
+	}
+}
+
 // initJobEndOutcomeSeries pre-initialises the closed job-end outcome set so a
 // rate() alert can see a dropped pass even before the first drop.
 func initJobEndOutcomeSeries() {
@@ -676,12 +686,7 @@ func init() {
 	} {
 		ReconcilePassesTotal.WithLabelValues(result).Add(0)
 	}
-	// Pre-initialise the closed divergence result set: `rate(...) == 0` must be
-	// able to fire on a check that never ran, and an absent series would make
-	// the never-ran case indistinguishable from a healthy quiet fleet.
-	for _, result := range []string{"ok", "mismatch", "absent", "read_error"} {
-		ViewDivergenceTotal.WithLabelValues(result).Add(0)
-	}
+	initViewDivergenceSeries()
 	initReconcileRefusedGateSeries()
 	// Pre-initialise the closed refresh result set so `rate(...) == 0` can fire on
 	// a refresh that never ran, rather than skipping silently on an absent series.
