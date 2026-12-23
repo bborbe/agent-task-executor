@@ -463,7 +463,7 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 	// renewed while its Job runs and retried when a release fails. off adds
 	// nothing, because no lease manager is constructed in that mode. The mode
 	// decision lives here at boot, not in the factory.
-	runFuncs := make([]run.Func, 0, 11)
+	runFuncs := make([]run.Func, 0, 11+handler.DefaultStartWorkers)
 	runFuncs = append(
 		runFuncs,
 		func(ctx context.Context) error {
@@ -495,6 +495,13 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 				factory.CreateClaimLifecycleRunFuncs(manager, taskView.Ready)...,
 			)
 		}
+	}
+
+	// The starter pool: ConsumeMessage only enqueues a task, and these workers
+	// run the claim + Job create outside the consumer. Bounded so a burst of
+	// old events does not turn into a wave of parallel claims.
+	for i := 0; i < handler.DefaultStartWorkers; i++ {
+		runFuncs = append(runFuncs, taskEventHandler.RunStartWorker)
 	}
 
 	return service.Run(ctx, runFuncs...)

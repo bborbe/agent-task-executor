@@ -195,6 +195,10 @@ type TaskEventHandler interface {
 	// reconcile interval until ctx is cancelled. Must be run
 	// alongside the Kafka consumer.
 	RunReconcileLoop(ctx context.Context) error
+	// RunStartWorker is one starter: it takes queued starts from the consumer and
+	// runs the spawn path (claim + Job create) outside the consumer goroutine.
+	// main.go runs DefaultStartWorkers of these as run funcs.
+	RunStartWorker(ctx context.Context) error
 }
 
 // NewTaskEventHandler creates a new TaskEventHandler.
@@ -236,6 +240,7 @@ func NewTaskEventHandler(
 		refusedGates:            make(map[lib.TaskIdentifier]string),
 		queuedAtStamps:          make(map[lib.TaskIdentifier]string),
 		spawnLocks:              make(map[string]*sync.Mutex),
+		startQueue:              newStartQueue(),
 		view:                    view,
 		vaultMatcher:            NewVaultMatcher(taskVault, nil),
 		configAcceptedPairs:     make(map[configAcceptedPair]struct{}),
@@ -282,6 +287,10 @@ type taskEventHandler struct {
 	queuedAtStamps map[lib.TaskIdentifier]string
 	spawnLocksMu   sync.Mutex
 	spawnLocks     map[string]*sync.Mutex
+	// startQueue decouples the Kafka consumer from the spawn path: ConsumeMessage
+	// enqueues the task and returns, and the starters (RunStartWorker) run the
+	// claim and Job create. See start_queue.go.
+	startQueue     *startQueue
 	view           TaskView
 	vaultMatcher   VaultMatcher
 	// viewNotReady is the readiness gate's bookkeeping — the events it dropped and
@@ -583,22 +592,13 @@ func (h *taskEventHandler) ConsumeMessage(ctx context.Context, msg *sarama.Consu
 		)
 		return nil
 	}
-	_, err = h.spawnIfNeeded(ctx, task, config)
-	// A refusal that could not be written must not tear the executor down. The
-	// consumer's error cancels every run func, so a transient publish failure
-	// would restart the process for every assignee at once. The spawn is already
-	// suppressed; the reconcile floor re-drives the task and retries the write,
-	// exactly as it does for a view that has not replayed yet.
-	var refusalErr *triggerRefusalWriteError
-	if stderrors.As(err, &refusalErr) {
-		glog.Warningf(
-			"event=event_refusal_write_failed task=%s err=%v: reconcile will retry",
-			task.TaskIdentifier, err,
-		)
-		metrics.TaskEventsTotal.WithLabelValues("event_refusal_write_failed").Inc()
-		return nil
-	}
-	return h.classifySpawnError(ctx, task, msg, err)
+	// The consumer only queues the task: the spawn path (claim + Job create)
+	// runs in a starter (RunStartWorker) outside this goroutine, so a slow claim
+	// never stops the consumer reading the next event. The queue is keyed by
+	// task identifier, so only the newest snapshot is kept. A spawn failure is
+	// logged by the starter; the reconcile pass re-drives the task.
+	h.startQueue.enqueue(task, config)
+	return nil
 }
 
 // parseAndFilter unmarshals the message and applies all pre-spawn filter checks.
