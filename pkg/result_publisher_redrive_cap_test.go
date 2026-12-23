@@ -131,10 +131,10 @@ var _ = Describe("PublishParkCompleteGate", func() {
 		func() {
 			// The complete gate refuses the park's status: completed write while an
 			// open Success Criteria box or a missing # Results section exists, so the
-			// park can never land. The escalation must leave the in_progress
-			// population (the only trigger status) without closing the record: status
-			// hold does both, and the phase moves to planning because vault-cli's
-			// lint flags hold beside an active phase.
+			// park can never land. The escalation writes phase human_review — a
+			// terminal phase, so the reconcile never re-spawns the task — and leaves
+			// status untouched: the complete gate only refuses `status: completed`, so
+			// it accepts this write.
 			f := newRedriveCapFixture()
 			task := lib.Task{
 				TaskIdentifier: lib.TaskIdentifier("test-task-complete-gate"),
@@ -153,9 +153,9 @@ var _ = Describe("PublishParkCompleteGate", func() {
 			Expect(f.producer.messages).To(HaveLen(1))
 			_, cmd := decodeUpdateFrontmatterCommand(f.producer.messages[0])
 
-			Expect(cmd.Updates).To(HaveLen(2))
-			Expect(cmd.Updates["status"]).To(Equal("hold"))
-			Expect(cmd.Updates["phase"]).To(Equal("planning"))
+			Expect(cmd.Updates).To(HaveLen(1))
+			Expect(cmd.Updates["phase"]).To(Equal("human_review"))
+			Expect(cmd.Updates).NotTo(HaveKey("status"))
 			Expect(cmd.Updates).NotTo(HaveKey("assignee"))
 			Expect(cmd.Updates).NotTo(HaveKey("current_job"))
 

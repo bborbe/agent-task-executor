@@ -25,6 +25,12 @@ const (
 	// the park went out). It travels beside the park record under its own
 	// prefix so it cannot collide with a park, success, streak or claim ref.
 	ParkLandedPrefix = "claims/park-landed/"
+	// ParkReleasedPrefix is the frozen key prefix of the release marker: a park
+	// the complete gate refused was released once (the spawn was let through so
+	// the agent could re-drive the task). It travels beside the park and landed
+	// markers under its own prefix so it cannot collide with a park, success,
+	// streak or claim ref.
+	ParkReleasedPrefix = "claims/park-released/"
 	// ParkRecordCluster is the sentinel cluster field on every park ref.
 	// git-rest refuses an empty cluster, and this value must never equal a
 	// real executor cluster name.
@@ -102,6 +108,25 @@ type ParkStore interface {
 		taskID string,
 		completedAt libtime.DateTime,
 	) (bool, error)
+	// RecordReleased stores that the complete-gate refusal of the park for the
+	// success completed at completedAt released the spawn once, so the agent can
+	// re-drive the task. The lease carries now+retention; Released only accepts a
+	// live marker.
+	RecordReleased(
+		ctx context.Context,
+		taskID string,
+		phase string,
+		completedAt libtime.DateTime,
+	) error
+	// Released returns the completion time of the task's most recent release
+	// marker and whether one is live. A caller compares that completion with the
+	// success it is judging: the same success keeps the one release open (a
+	// deferred or repeated retry of that release), a later success parks
+	// terminally instead of releasing a second time.
+	Released(
+		ctx context.Context,
+		taskID string,
+	) (libtime.DateTime, bool, error)
 	// Snapshot returns every live park marker as taskID → completion unix
 	// seconds → marker, from ONE list over the park prefix. The reconcile pass
 	// uses it to see which terminal tasks were parked by an earlier pod, whose
@@ -465,4 +490,104 @@ func (s *parkStore) keepOnly(ctx context.Context, taskID string, keep string) {
 		}
 		redriveDeleteRef(ctx, s.refClient, "park_record_prune_failed", taskID, ref)
 	}
+}
+
+// ParkReleasedKey returns the ref key of the release marker for the success of
+// a task completed at completedAt at the given phase.
+func ParkReleasedKey(taskID string, phase string, completedAt libtime.DateTime) string {
+	return ParkReleasedPrefix + taskID + "/" + RedriveStreakPhaseComponent(phase) + "/" +
+		strconv.FormatInt(completedAt.Time().Unix(), 10)
+}
+
+// parseParkReleasedRef parses a full ref
+// ("refs/claims/park-released/<taskid>/<phase>/<unix>"). Same shape as
+// parseParkRef under the released prefix.
+func parseParkReleasedRef(ref string) (taskID string, phase string, at libtime.DateTime, ok bool) {
+	key := strings.TrimPrefix(ref, "refs/")
+	parts := strings.Split(key, "/")
+	if len(parts) != 5 || parts[0] != "claims" || parts[1] != "park-released" {
+		return "", "", libtime.DateTime{}, false
+	}
+	unix, err := strconv.ParseInt(parts[4], 10, 64)
+	if err != nil || unix < 1 {
+		return "", "", libtime.DateTime{}, false
+	}
+	return parts[2], parts[3], libtime.DateTime(time.Unix(unix, 0).UTC()), true
+}
+
+// RecordReleased stores one release marker for the success completed at
+// completedAt. The lease carries now+retention; Released only accepts a live
+// one.
+func (s *parkStore) RecordReleased(
+	ctx context.Context,
+	taskID string,
+	phase string,
+	completedAt libtime.DateTime,
+) error {
+	component := RedriveStreakPhaseComponent(phase)
+	if err := validateClaimComponent(ctx, "task id", taskID); err != nil {
+		return err
+	}
+	if err := validateClaimComponent(ctx, "phase", component); err != nil {
+		return err
+	}
+	key := ParkReleasedKey(taskID, phase, completedAt)
+	_, err := s.refClient.Put(
+		ctx,
+		key,
+		"",
+		ParkRecordCluster,
+		taskID,
+		s.currentDateTime.Now().Add(s.retention),
+	)
+	if err != nil && !stderrors.Is(err, ErrLeaseConflict) {
+		return errors.Wrapf(
+			ctx, err, "record park release for task %s at phase %s", taskID, component,
+		)
+	}
+	return nil
+}
+
+// Released returns the completion time of the task's most recent live release
+// marker and whether one is found.
+func (s *parkStore) Released(
+	ctx context.Context,
+	taskID string,
+) (libtime.DateTime, bool, error) {
+	if err := validateClaimComponent(ctx, "task id", taskID); err != nil {
+		return libtime.DateTime{}, false, err
+	}
+	refs, err := redriveListForTask(ctx, s.refClient, ParkReleasedPrefix, taskID)
+	if err != nil {
+		return libtime.DateTime{}, false, errors.Wrapf(
+			ctx, err, "list park release records for task %s", taskID,
+		)
+	}
+	now := s.currentDateTime.Now()
+	var latest libtime.DateTime
+	found := false
+	for _, ref := range refs {
+		refTaskID, _, at, ok := parseParkReleasedRef(ref.Ref)
+		if !ok || refTaskID != taskID {
+			continue
+		}
+		leaseUntil, parseErr := libtime.ParseDateTime(ctx, ref.LeaseUntil)
+		if parseErr != nil {
+			glog.Warningf(
+				"event=park_released_lease_unparsed ref=%s lease_until=%q error=%v",
+				ref.Ref,
+				ref.LeaseUntil,
+				parseErr,
+			)
+			continue
+		}
+		if !now.Time().Before(leaseUntil.Time()) {
+			continue
+		}
+		if !found || at.Time().After(latest.Time()) {
+			latest = at
+			found = true
+		}
+	}
+	return latest, found, nil
 }

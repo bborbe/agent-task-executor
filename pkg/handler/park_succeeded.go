@@ -351,13 +351,54 @@ func (h *taskEventHandler) publishPark(
 	return true
 }
 
-// parkCompleteGateRefused escalates a task whose succeeded-Job park vault-api's
-// complete gate refuses. It publishes the terminal complete-gate park (status:
-// hold, phase: planning, `## Parked` reason parked_complete_gate), records the
-// refusal once per success and holds the spawn for this pass. The task leaves
-// the trigger population once the write lands, so the reconcile stops driving
-// it; until then the park write-back window suppresses a second publish.
+// parkCompleteGateRefused handles a succeeded-Job park vault-api's complete
+// gate refuses. The park's `status: completed` write can never land while the
+// gate is open, so the executor neither republishes it forever nor releases the
+// spawn every pass (an unbounded agent re-run loop for uncapped tasks).
+//
+// The first refusal for a success releases the spawn once, so the agent can
+// re-drive and finish the record itself (closing the criteria or writing the
+// evidence section lets the park land). The release is recorded in the shared
+// park store keyed by the success completion, so it survives a restart and a
+// peer cluster. The same success stays released while the spawn is deferred
+// (for example by the agent's run window). A later success — a re-drive that
+// again succeeded without moving the phase while the gate still refuses — parks
+// the task terminally at phase human_review.
 func (h *taskEventHandler) parkCompleteGateRefused(
+	ctx context.Context,
+	task lib.Task,
+	current lib.Task,
+	succeeded pkg.SucceededJob,
+	elapsed time.Duration,
+	now time.Time,
+) bool {
+	releasedAt, released := h.parkReleasedCompletion(ctx, task.TaskIdentifier)
+	switch {
+	case !released:
+		h.recordParkRefused(task, succeeded, elapsed)
+		h.markParkReleased(ctx, task.TaskIdentifier, succeeded.Phase, succeeded.CompletedAt)
+		glog.Infof(
+			"event=park_released_complete_gate task=%s phase=%s elapsed=%.0fs reason=complete_gate_failed",
+			task.TaskIdentifier,
+			succeeded.Phase,
+			elapsed.Seconds(),
+		)
+		metrics.TaskEventsTotal.WithLabelValues("park_released_complete_gate").Inc()
+		return false
+	case releasedAt.Equal(succeeded.CompletedAt):
+		// The same success was already released: this pass is a deferred or
+		// repeated retry of that one release, so the spawn stays released.
+		return false
+	default:
+		return h.parkCompleteGateTerminal(ctx, task, current, succeeded, elapsed, now)
+	}
+}
+
+// parkCompleteGateTerminal publishes the terminal complete-gate park (phase
+// human_review, `## Parked` reason parked_complete_gate) after the one release
+// did not let the park land. It holds the pass and restarts the write-back
+// window so a lagging view cannot publish the park twice.
+func (h *taskEventHandler) parkCompleteGateTerminal(
 	ctx context.Context,
 	task lib.Task,
 	current lib.Task,
@@ -379,6 +420,13 @@ func (h *taskEventHandler) parkCompleteGateRefused(
 	}
 	h.recordParkRefused(task, succeeded, elapsed)
 	h.markParkPublished(ctx, task.TaskIdentifier, succeeded.Phase, succeeded.CompletedAt, now)
+	glog.Infof(
+		"event=parked_complete_gate task=%s phase=%s elapsed=%.0fs reason=complete_gate_failed",
+		task.TaskIdentifier,
+		succeeded.Phase,
+		elapsed.Seconds(),
+	)
+	metrics.TaskEventsTotal.WithLabelValues("parked_complete_gate").Inc()
 	return true
 }
 

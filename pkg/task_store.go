@@ -44,6 +44,11 @@ type TaskStore struct {
 	// is open, so the terminal refusal is recorded once per success and the park
 	// is not republished.
 	parkRefused map[lib.TaskIdentifier]time.Time
+	// parkReleased records the success completion for which a complete-gate
+	// refusal released the spawn once (so the agent could re-drive the task).
+	// It is the per-pod floor of the shared release marker: a restart loses it
+	// and the shared store answers instead.
+	parkReleased map[lib.TaskIdentifier]time.Time
 }
 
 // parkRecord is one published park: the success it acted on and when the
@@ -64,11 +69,12 @@ type SucceededJob struct {
 // NewTaskStore creates an empty TaskStore.
 func NewTaskStore() *TaskStore {
 	return &TaskStore{
-		tasks:       make(map[lib.TaskIdentifier]lib.Task),
-		succeeded:   make(map[lib.TaskIdentifier]SucceededJob),
-		parked:      make(map[lib.TaskIdentifier]parkRecord),
-		parkLanded:  make(map[lib.TaskIdentifier]map[int64]struct{}),
-		parkRefused: make(map[lib.TaskIdentifier]time.Time),
+		tasks:        make(map[lib.TaskIdentifier]lib.Task),
+		succeeded:    make(map[lib.TaskIdentifier]SucceededJob),
+		parked:       make(map[lib.TaskIdentifier]parkRecord),
+		parkLanded:   make(map[lib.TaskIdentifier]map[int64]struct{}),
+		parkRefused:  make(map[lib.TaskIdentifier]time.Time),
+		parkReleased: make(map[lib.TaskIdentifier]time.Time),
 	}
 }
 
@@ -126,6 +132,24 @@ func (s *TaskStore) ParkRefused(id lib.TaskIdentifier, completedAt time.Time) bo
 	defer s.mu.RUnlock()
 	at, ok := s.parkRefused[id]
 	return ok && at.Equal(completedAt)
+}
+
+// MarkParkReleased records that the complete-gate refusal for the success that
+// completed at completedAt released the spawn once, so the same success stays
+// released and a later success parks terminally instead of releasing again.
+func (s *TaskStore) MarkParkReleased(id lib.TaskIdentifier, completedAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.parkReleased[id] = completedAt
+}
+
+// ParkReleasedAt returns the success completion a complete-gate release was
+// recorded for, and whether one is recorded.
+func (s *TaskStore) ParkReleasedAt(id lib.TaskIdentifier) (time.Time, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	at, ok := s.parkReleased[id]
+	return at, ok
 }
 
 // MarkParkLanded records that the park published for the success that completed

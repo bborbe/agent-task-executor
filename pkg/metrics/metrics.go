@@ -530,6 +530,8 @@ func seedDeferredAndRefusalOutcomes() {
 	TaskEventsTotal.WithLabelValues("deferred_respawn_refusal_write_failed").Add(0)
 	TaskEventsTotal.WithLabelValues("event_refusal_write_failed").Add(0)
 	TaskEventsTotal.WithLabelValues("park_refused_complete_gate").Add(0)
+	TaskEventsTotal.WithLabelValues("park_released_complete_gate").Add(0)
+	TaskEventsTotal.WithLabelValues("parked_complete_gate").Add(0)
 	seedWindowStartGateSeries()
 }
 

@@ -87,6 +87,36 @@ type FakeParkStore struct {
 	recordLandedReturnsOnCall map[int]struct {
 		result1 error
 	}
+	RecordReleasedStub        func(context.Context, string, string, time.DateTime) error
+	recordReleasedMutex       sync.RWMutex
+	recordReleasedArgsForCall []struct {
+		arg1 context.Context
+		arg2 string
+		arg3 string
+		arg4 time.DateTime
+	}
+	recordReleasedReturns struct {
+		result1 error
+	}
+	recordReleasedReturnsOnCall map[int]struct {
+		result1 error
+	}
+	ReleasedStub        func(context.Context, string) (time.DateTime, bool, error)
+	releasedMutex       sync.RWMutex
+	releasedArgsForCall []struct {
+		arg1 context.Context
+		arg2 string
+	}
+	releasedReturns struct {
+		result1 time.DateTime
+		result2 bool
+		result3 error
+	}
+	releasedReturnsOnCall map[int]struct {
+		result1 time.DateTime
+		result2 bool
+		result3 error
+	}
 	SnapshotStub        func(context.Context) (map[string]map[int64]claim.ParkMarker, error)
 	snapshotMutex       sync.RWMutex
 	snapshotArgsForCall []struct {
@@ -434,6 +464,138 @@ func (fake *FakeParkStore) RecordLandedReturnsOnCall(i int, result1 error) {
 	fake.recordLandedReturnsOnCall[i] = struct {
 		result1 error
 	}{result1}
+}
+
+func (fake *FakeParkStore) RecordReleased(arg1 context.Context, arg2 string, arg3 string, arg4 time.DateTime) error {
+	fake.recordReleasedMutex.Lock()
+	ret, specificReturn := fake.recordReleasedReturnsOnCall[len(fake.recordReleasedArgsForCall)]
+	fake.recordReleasedArgsForCall = append(fake.recordReleasedArgsForCall, struct {
+		arg1 context.Context
+		arg2 string
+		arg3 string
+		arg4 time.DateTime
+	}{arg1, arg2, arg3, arg4})
+	stub := fake.RecordReleasedStub
+	fakeReturns := fake.recordReleasedReturns
+	fake.recordInvocation("RecordReleased", []interface{}{arg1, arg2, arg3, arg4})
+	fake.recordReleasedMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3, arg4)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeParkStore) RecordReleasedCallCount() int {
+	fake.recordReleasedMutex.RLock()
+	defer fake.recordReleasedMutex.RUnlock()
+	return len(fake.recordReleasedArgsForCall)
+}
+
+func (fake *FakeParkStore) RecordReleasedCalls(stub func(context.Context, string, string, time.DateTime) error) {
+	fake.recordReleasedMutex.Lock()
+	defer fake.recordReleasedMutex.Unlock()
+	fake.RecordReleasedStub = stub
+}
+
+func (fake *FakeParkStore) RecordReleasedArgsForCall(i int) (context.Context, string, string, time.DateTime) {
+	fake.recordReleasedMutex.RLock()
+	defer fake.recordReleasedMutex.RUnlock()
+	argsForCall := fake.recordReleasedArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+}
+
+func (fake *FakeParkStore) RecordReleasedReturns(result1 error) {
+	fake.recordReleasedMutex.Lock()
+	defer fake.recordReleasedMutex.Unlock()
+	fake.RecordReleasedStub = nil
+	fake.recordReleasedReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeParkStore) RecordReleasedReturnsOnCall(i int, result1 error) {
+	fake.recordReleasedMutex.Lock()
+	defer fake.recordReleasedMutex.Unlock()
+	fake.RecordReleasedStub = nil
+	if fake.recordReleasedReturnsOnCall == nil {
+		fake.recordReleasedReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.recordReleasedReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeParkStore) Released(arg1 context.Context, arg2 string) (time.DateTime, bool, error) {
+	fake.releasedMutex.Lock()
+	ret, specificReturn := fake.releasedReturnsOnCall[len(fake.releasedArgsForCall)]
+	fake.releasedArgsForCall = append(fake.releasedArgsForCall, struct {
+		arg1 context.Context
+		arg2 string
+	}{arg1, arg2})
+	stub := fake.ReleasedStub
+	fakeReturns := fake.releasedReturns
+	fake.recordInvocation("Released", []interface{}{arg1, arg2})
+	fake.releasedMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2, ret.result3
+	}
+	return fakeReturns.result1, fakeReturns.result2, fakeReturns.result3
+}
+
+func (fake *FakeParkStore) ReleasedCallCount() int {
+	fake.releasedMutex.RLock()
+	defer fake.releasedMutex.RUnlock()
+	return len(fake.releasedArgsForCall)
+}
+
+func (fake *FakeParkStore) ReleasedCalls(stub func(context.Context, string) (time.DateTime, bool, error)) {
+	fake.releasedMutex.Lock()
+	defer fake.releasedMutex.Unlock()
+	fake.ReleasedStub = stub
+}
+
+func (fake *FakeParkStore) ReleasedArgsForCall(i int) (context.Context, string) {
+	fake.releasedMutex.RLock()
+	defer fake.releasedMutex.RUnlock()
+	argsForCall := fake.releasedArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2
+}
+
+func (fake *FakeParkStore) ReleasedReturns(result1 time.DateTime, result2 bool, result3 error) {
+	fake.releasedMutex.Lock()
+	defer fake.releasedMutex.Unlock()
+	fake.ReleasedStub = nil
+	fake.releasedReturns = struct {
+		result1 time.DateTime
+		result2 bool
+		result3 error
+	}{result1, result2, result3}
+}
+
+func (fake *FakeParkStore) ReleasedReturnsOnCall(i int, result1 time.DateTime, result2 bool, result3 error) {
+	fake.releasedMutex.Lock()
+	defer fake.releasedMutex.Unlock()
+	fake.ReleasedStub = nil
+	if fake.releasedReturnsOnCall == nil {
+		fake.releasedReturnsOnCall = make(map[int]struct {
+			result1 time.DateTime
+			result2 bool
+			result3 error
+		})
+	}
+	fake.releasedReturnsOnCall[i] = struct {
+		result1 time.DateTime
+		result2 bool
+		result3 error
+	}{result1, result2, result3}
 }
 
 func (fake *FakeParkStore) Snapshot(arg1 context.Context) (map[string]map[int64]claim.ParkMarker, error) {

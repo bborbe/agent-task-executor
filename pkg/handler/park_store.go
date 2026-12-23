@@ -233,3 +233,72 @@ func (h *taskEventHandler) markParkLanded(
 	}
 	glog.Infof("event=park_landed_marker_written task=%s marker=%s", taskID, marker)
 }
+
+// parkReleasedCompletion returns the success completion a complete-gate release
+// was recorded for and whether one is live, from the shared store and the
+// per-pod floor (the later wins).
+//
+// A failed read is treated as "released": releasing again on an unreadable
+// store would let a restart loop the re-run, while parking terminally at
+// human_review is the safe direction. The read is bounded so a saturated
+// ref store cannot hold the reconcile pass open.
+func (h *taskEventHandler) parkReleasedCompletion(
+	ctx context.Context,
+	taskID lib.TaskIdentifier,
+) (time.Time, bool) {
+	var shared time.Time
+	sharedOK := false
+	if store := h.parkStore(); store != nil {
+		readCtx, cancel := context.WithTimeout(ctx, landedMarkerWriteTimeout)
+		at, ok, err := store.Released(readCtx, string(taskID))
+		cancel()
+		if err != nil {
+			glog.Warningf(
+				"event=park_release_marker_read_failed task=%s error=%v", taskID, err,
+			)
+			return time.Time{}, true
+		} else if ok {
+			shared = at.Time()
+			sharedOK = true
+		}
+	}
+	memory, memoryOK := h.taskStore.ParkReleasedAt(taskID)
+	switch {
+	case sharedOK && memoryOK:
+		if memory.After(shared) {
+			return memory, true
+		}
+		return shared, true
+	case sharedOK:
+		return shared, true
+	case memoryOK:
+		return memory, true
+	}
+	return time.Time{}, false
+}
+
+// markParkReleased records that the complete-gate refusal for the success that
+// completed at completedAt released the spawn once, in memory first and then in
+// the shared store. The shared write is best-effort: a failed write leaves the
+// per-pod floor in place and is logged, never propagated.
+func (h *taskEventHandler) markParkReleased(
+	ctx context.Context,
+	taskID lib.TaskIdentifier,
+	phase string,
+	completedAt time.Time,
+) {
+	h.taskStore.MarkParkReleased(taskID, completedAt)
+	store := h.parkStore()
+	if store == nil {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, landedMarkerWriteTimeout)
+	defer cancel()
+	if err := store.RecordReleased(
+		writeCtx, string(taskID), phase, libtime.DateTime(completedAt),
+	); err != nil {
+		glog.Warningf(
+			"event=park_release_marker_write_failed task=%s error=%v", taskID, err,
+		)
+	}
+}

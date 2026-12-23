@@ -471,73 +471,92 @@ const openGateBody = "Tags: [[Task]]\n\n" +
 	"# Success Criteria\n\n- [ ] the run leaves a result\n\n" +
 	"# Tasks\n\n- [ ] run\n"
 
-// TestParkSucceededWithoutPhaseMoveRefusesATerminalParkWhenTheCompleteGateIsOpen
-// pins the fix for the republish loop: when vault-api's complete gate refuses
-// the park's `status: completed` write (an open Success Criteria box or no
-// # Results / # Pull Requests section), the executor records the terminal
-// refusal once and publishes the complete-gate escalation park (status: hold)
-// instead of republishing the succeeded park forever or releasing the spawn.
+// TestParkSucceededWithoutPhaseMoveReleasesOnceThenParksCompleteGate pins the
+// complete-gate refusal handling: the first refusal for a success releases the
+// spawn once so the agent can re-drive and finish the record itself; the same
+// success stays released while that spawn is deferred; a later success — a
+// re-drive that again succeeded without moving the phase while the gate still
+// refuses — parks terminally at phase human_review instead of releasing again.
 //
-// Releasing the spawn was the first attempt and the review rejected it: an
-// already-succeeded task would be re-spawned on the next reconcile pass, which
-// replaces the republish loop with an unbounded agent re-run loop for uncapped
-// tasks. status: hold leaves the in_progress population (the only trigger
-// status) so the reconcile stops driving the task while a human decides.
+// The reviewer found the first attempt's loop: returning false on every refusal
+// released the spawn on every pass, replacing the park-republish loop with an
+// unbounded agent re-run loop for uncapped tasks. The one-release marker is
+// recorded in the shared park store keyed by the success completion, so it
+// survives a restart (pinned by the restart test below).
 //
 // The refusal is a property of the task body the gate reads, and the publish is
 // asynchronous — the executor never sees the refusal — so the executor evaluates
-// the same gate before publishing. Holding the spawn forever on a park that can
-// never land is the defect measured 2026-12-20 on the dev personal executor:
-// `event=park_republished` every ~15 min for Prototype Multi GoldSilver 1-2-3
-// Pattern 15min and Prototype Multi FXMajors 3DayHigh Fade 5DayHold Daily, whose
-// status: completed write vault-api refused with complete_gate_failed.
-func TestParkSucceededWithoutPhaseMoveRefusesATerminalParkWhenTheCompleteGateIsOpen(t *testing.T) {
+// the same gate before publishing.
+func TestParkSucceededWithoutPhaseMoveReleasesOnceThenParksCompleteGate(t *testing.T) {
 	h, publisher, task, now := parkFixture(t, "execution")
 	task.Content = lib.TaskContent(openGateBody)
 	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
-	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", now.Add(-longAgo))
+	firstSuccess := now.Add(-longAgo)
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", firstSuccess)
 
-	before := testutil.ToFloat64(
+	refusedBefore := testutil.ToFloat64(
 		metrics.TaskEventsTotal.WithLabelValues("park_refused_complete_gate"),
 	)
+	releasedBefore := testutil.ToFloat64(
+		metrics.TaskEventsTotal.WithLabelValues("park_released_complete_gate"),
+	)
 
-	// The pass must hold the spawn (true) — not release it — and escalate.
-	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
-		t.Fatal("parkSucceededWithoutPhaseMove = false; want true (spawn held) " +
-			"when the complete gate refuses the park")
+	// First refusal: release the spawn once, publish neither park.
+	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("first refusal = true; want false (spawn released once so the agent can re-drive)")
 	}
 	if got := len(publisher.parkedSucceeded); got != 0 {
 		t.Fatalf("succeeded-park count = %d; want 0 — the complete gate refuses the write", got)
 	}
-	if got := len(publisher.parkedCompleteGate); got != 1 {
-		t.Fatalf("complete-gate park count = %d; want 1 (escalated to status hold)", got)
+	if got := len(publisher.parkedCompleteGate); got != 0 {
+		t.Fatalf("complete-gate park count = %d; want 0 on the first refusal", got)
 	}
 	if got := testutil.ToFloat64(
 		metrics.TaskEventsTotal.WithLabelValues("park_refused_complete_gate"),
-	); got != before+1 {
-		t.Fatalf("park_refused_complete_gate = %v; want %v", got, before+1)
+	); got != refusedBefore+1 {
+		t.Fatalf("park_refused_complete_gate = %v; want %v", got, refusedBefore+1)
+	}
+	if got := testutil.ToFloat64(
+		metrics.TaskEventsTotal.WithLabelValues("park_released_complete_gate"),
+	); got != releasedBefore+1 {
+		t.Fatalf("park_released_complete_gate = %v; want %v", got, releasedBefore+1)
 	}
 
-	// A second reconcile pass for the same park must neither republish the
-	// succeeded park, nor release the spawn, nor record the refusal again: the
-	// escalation park restarted the write-back window, which suppresses the pass.
+	// A second pass for the SAME success (the deferred spawn retrying) stays
+	// released and does not escalate or publish anything.
+	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("same-success retry = true; want false (the one release stays open)")
+	}
+	if got := len(publisher.parkedCompleteGate); got != 0 {
+		t.Fatalf("complete-gate park count = %d on the same-success retry; want 0", got)
+	}
+
+	// The re-drive succeeds again without moving the phase: a new success. The
+	// one release is spent, so this refusal parks terminally at human_review.
+	nextSuccess := firstSuccess.Add(time.Minute)
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", nextSuccess)
 	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
-		t.Fatal("second pass = false; want true (spawn stays held, not released)")
+		t.Fatal("post-redrive refusal = false; want true (parked terminally, not released)")
 	}
 	if got := len(publisher.parkedSucceeded); got != 0 {
-		t.Fatalf("succeeded-park count = %d after second pass; want 0", got)
+		t.Fatalf("succeeded-park count = %d; want 0", got)
 	}
 	if got := len(publisher.parkedCompleteGate); got != 1 {
-		t.Fatalf(
-			"complete-gate park count = %d after second pass; want 1 (no re-publish inside the window)",
-			got,
-		)
+		t.Fatalf("complete-gate park count = %d; want 1 (parked terminally)", got)
 	}
 	if got := testutil.ToFloat64(
-		metrics.TaskEventsTotal.WithLabelValues("park_refused_complete_gate"),
-	); got != before+1 {
-		t.Fatalf("park_refused_complete_gate = %v after second pass; want %v (recorded once)",
-			got, before+1)
+		metrics.TaskEventsTotal.WithLabelValues("parked_complete_gate"),
+	); got != 1 {
+		t.Fatalf("parked_complete_gate = %v; want 1", got)
+	}
+
+	// No third run: a further pass for the same success neither republishes nor
+	// releases the spawn again (the write-back window suppresses it).
+	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("third pass = false; want true (spawn stays held after the terminal park)")
+	}
+	if got := len(publisher.parkedCompleteGate); got != 1 {
+		t.Fatalf("complete-gate park count = %d after third pass; want 1", got)
 	}
 }
 
@@ -564,24 +583,63 @@ func TestParkSucceededWithoutPhaseMoveRepublishesWhenTheCompleteGateIsClosed(t *
 // TestParkSucceededWithoutPhaseMoveRefusesAParkWithNoEvidenceSection pins the
 // other half of vault-api's complete gate: a task whose Success Criteria are
 // all ticked but which carries no # Results / # Pull Requests evidence section
-// is refused the same way, and its park is terminal too.
+// is refused the same way — the first refusal releases the spawn once, and a
+// later success parks terminally at human_review.
 func TestParkSucceededWithoutPhaseMoveRefusesAParkWithNoEvidenceSection(t *testing.T) {
 	h, publisher, task, now := parkFixture(t, "execution")
 	task.Content = lib.TaskContent(
 		"Tags: [[Task]]\n\n# Success Criteria\n\n- [x] the run leaves a result\n\n# Tasks\n\n- [x] run\n",
 	)
 	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
-	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", now.Add(-longAgo))
+	firstSuccess := now.Add(-longAgo)
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", firstSuccess)
 
-	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
-		t.Fatal("parkSucceededWithoutPhaseMove = false; want true (spawn held) " +
+	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("first refusal = true; want false (released once) " +
 			"when the evidence section is missing")
 	}
 	if got := len(publisher.parkedSucceeded); got != 0 {
 		t.Fatalf("succeeded-park count = %d; want 0 — no evidence section refuses the write", got)
 	}
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", firstSuccess.Add(time.Minute))
+	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("post-redrive refusal = false; want true (parked terminally)")
+	}
 	if got := len(publisher.parkedCompleteGate); got != 1 {
-		t.Fatalf("complete-gate park count = %d; want 1 (escalated to status hold)", got)
+		t.Fatalf("complete-gate park count = %d; want 1", got)
+	}
+}
+
+// TestParkSucceededWithoutPhaseMoveCompleteGateReleaseSurvivesRestart pins the
+// durable side of the one-release limit: the release marker is recorded in the
+// shared park store keyed by the success completion, so a fresh pod (empty
+// per-pod memory) still sees it and parks a later success terminally instead of
+// releasing the spawn a second time.
+func TestParkSucceededWithoutPhaseMoveCompleteGateReleaseSurvivesRestart(t *testing.T) {
+	store := newFakeParkStore()
+	h1, _, task, base := newParkMarkerHandler(t, store)
+	task.Content = lib.TaskContent(openGateBody)
+	h1.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+	firstSuccess := base.Add(-longAgo)
+	h1.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", firstSuccess)
+
+	if h1.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("first refusal = true; want false (released once)")
+	}
+
+	// Restart: a fresh handler with empty per-pod memory, same shared store.
+	h2, publisher2, task2, _ := newParkMarkerHandler(t, store)
+	task2.Content = lib.TaskContent(openGateBody)
+	h2.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task2.TaskIdentifier: task2}}
+	h2.taskStore.MarkSucceeded(
+		task2.TaskIdentifier, "execution", firstSuccess.Add(time.Minute),
+	)
+
+	if !h2.parkSucceededWithoutPhaseMove(context.Background(), task2) {
+		t.Fatal("post-restart refusal = false; want true (the shared release marker is spent)")
+	}
+	if got := len(publisher2.parkedCompleteGate); got != 1 {
+		t.Fatalf("complete-gate park count = %d after restart; want 1", got)
 	}
 }
 

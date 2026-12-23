@@ -253,15 +253,15 @@ type ResultPublisher interface {
 	// succeeded park's bare token.
 	PublishParkRedriveCap(ctx context.Context, task lib.Task) error
 	// PublishParkCompleteGate escalates a task whose succeeded-Job park
-	// vault-api's complete gate refuses. The park's `status: completed` write can
-	// never land while the gate is open (an open # Success Criteria box or no
-	// # Results / # Pull Requests evidence section), so the executor must neither
-	// republish it forever nor release the spawn for an unbounded re-run: it
-	// writes status hold and phase planning plus a "## Parked" body section
-	// naming the refusal. status hold leaves the in_progress population (the
-	// only trigger status) so the reconcile stops driving the task, while the
-	// record stays open for a human to finish the criteria or the evidence and
-	// resume it.
+	// vault-api's complete gate refuses, after the one release that let the
+	// agent re-drive it. The park's `status: completed` write can never land
+	// while the gate is open (an open # Success Criteria box or no # Results /
+	// # Pull Requests evidence section), so the executor must neither republish
+	// it forever nor release the spawn again (an unbounded agent re-run loop for
+	// uncapped tasks). It writes phase human_review plus a "## Parked" body
+	// section naming the refusal. human_review is a terminal phase, so the
+	// reconcile never re-spawns the task, and the complete gate only refuses
+	// `status: completed`, so it accepts this write.
 	PublishParkCompleteGate(ctx context.Context, task lib.Task) error
 	// PublishAbort closes a record the consecutive-re-drive cap has decided to
 	// stop driving. It writes status aborted plus the close-out pair vault-cli
@@ -1407,18 +1407,18 @@ func redriveCapReason(task lib.Task) string {
 }
 
 // PublishParkCompleteGate escalates a task whose succeeded-Job park vault-api's
-// complete gate refuses. It writes status hold and phase planning plus a
-// "## Parked" body section naming the refusal.
+// complete gate refuses, after the one release that let the agent re-drive it.
+// It writes phase human_review plus a "## Parked" body section naming the
+// refusal.
 //
-// It must not release the spawn: returning "spawn allowed" would re-run a task
-// whose Job already succeeded, replacing the republish loop with an unbounded
-// agent re-run loop for uncapped tasks. It must not keep republishing the
-// succeeded park either: its `status: completed` write can never land while the
-// gate is open. status hold is the executor's escalation channel — it leaves the
-// in_progress population so the reconcile stops driving the task, while the
-// record stays open for a human to finish the criteria or the evidence section
-// and resume it. The phase moves to planning in the same write because
-// vault-cli's lint flags hold alongside an active phase.
+// It must not release the spawn again: returning "spawn allowed" would re-run a
+// task whose Job already succeeded, replacing the republish loop with an
+// unbounded agent re-run loop for uncapped tasks. It must not keep republishing
+// the succeeded park either: its `status: completed` write can never land while
+// the gate is open. human_review is a terminal phase — the reconcile never
+// re-spawns a task at a terminal phase — and the complete gate only refuses
+// `status: completed`, so it accepts this write. The record stays open for a
+// human to finish the criteria or the evidence section and decide.
 func (p *resultPublisher) PublishParkCompleteGate(
 	ctx context.Context,
 	task lib.Task,
@@ -1427,8 +1427,7 @@ func (p *resultPublisher) PublishParkCompleteGate(
 		TaskIdentifier: task.TaskIdentifier,
 		TargetVault:    targetVaultFromTask(task),
 		Updates: lib.TaskFrontmatter{
-			"status": string(domain.TaskStatusHold),
-			"phase":  string(domain.TaskPhasePlanning),
+			"phase": string(domain.TaskPhaseHumanReview),
 		},
 		Body: &taskcmd.BodySection{
 			Heading: "## Parked",

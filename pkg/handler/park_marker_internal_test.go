@@ -29,15 +29,63 @@ type fakeParkStore struct {
 	mu       sync.Mutex
 	records  map[string]map[int64]time.Time
 	landed   map[string]map[int64]bool
+	released map[string]map[int64]bool
 	readErr  error
 	writeErr error
 }
 
 func newFakeParkStore() *fakeParkStore {
 	return &fakeParkStore{
-		records: map[string]map[int64]time.Time{},
-		landed:  map[string]map[int64]bool{},
+		records:  map[string]map[int64]time.Time{},
+		landed:   map[string]map[int64]bool{},
+		released: map[string]map[int64]bool{},
 	}
+}
+
+// RecordReleased stores a release marker for the completion.
+func (s *fakeParkStore) RecordReleased(
+	_ context.Context,
+	taskID string,
+	_ string,
+	completedAt libtime.DateTime,
+) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.writeErr != nil {
+		return s.writeErr
+	}
+	byCompletion := s.released[taskID]
+	if byCompletion == nil {
+		byCompletion = map[int64]bool{}
+		s.released[taskID] = byCompletion
+	}
+	byCompletion[completedAt.Time().Unix()] = true
+	return nil
+}
+
+// Released returns the latest release completion for the task, mirroring the
+// real store's task-keyed read.
+func (s *fakeParkStore) Released(
+	_ context.Context,
+	taskID string,
+) (libtime.DateTime, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readErr != nil {
+		return libtime.DateTime{}, false, s.readErr
+	}
+	var latest int64
+	found := false
+	for unix := range s.released[taskID] {
+		if !found || unix > latest {
+			latest = unix
+			found = true
+		}
+	}
+	if !found {
+		return libtime.DateTime{}, false, nil
+	}
+	return libtime.DateTime(time.Unix(latest, 0).UTC()), true, nil
 }
 
 // seedLanded records a landed marker without going through the failure knobs,
