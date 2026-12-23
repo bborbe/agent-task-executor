@@ -277,7 +277,9 @@ var _ = Describe("TaskView", func() {
 
 		stored, ok := view.Get("tid-foreign")
 		Expect(ok).To(BeTrue())
-		Expect(stored.Vault).To(Equal("openclaw"), "the stamp stays so classifyVaults still sees it")
+		Expect(
+			stored.Vault,
+		).To(Equal("openclaw"), "the stamp stays so classifyVaults still sees it")
 		Expect(stored.Frontmatter).To(BeEmpty(), "a foreign task's frontmatter is dead weight")
 		Expect(stored.Content).To(BeEmpty(), "a foreign task's body is dead weight")
 
