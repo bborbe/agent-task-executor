@@ -1622,23 +1622,6 @@ func (h *taskEventHandler) gatherCandidate(
 	return candidate, reconcileOutcomeCollected
 }
 
-// logReconcileWaiting records the candidate set the pass is about to drive.
-// The prod 15-minute check reads the task ids from this line and confirms each
-// has an event=reconcile_drive within the window.
-func (h *taskEventHandler) logReconcileWaiting(candidates []reconcileCandidate) {
-	if len(candidates) == 0 {
-		return
-	}
-	ids := make([]string, 0, len(candidates))
-	for _, candidate := range candidates {
-		ids = append(ids, string(candidate.task.TaskIdentifier))
-	}
-	glog.Infof(
-		"event=reconcile_waiting count=%d tasks=%s",
-		len(candidates), strings.Join(ids, ","),
-	)
-}
-
 // driveCandidate drives one collected candidate: the consecutive-re-drive cap and
 // the spawn. ReconcileOnce calls it in admission order, so the first candidate
 // that finds a free slot takes it and every later one is deferred by

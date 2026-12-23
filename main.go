@@ -490,30 +490,10 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		a.createHTTPServer(eventHandlerConfig, healthcheckRunner),
 		healthcheckCron.Run,
 	)
-	if claimMode.TakesClaim() {
-		manager, managerErr := taskEventHandler.ClaimLeaseManager(ctx)
-		switch {
-		case managerErr != nil:
-			// Not fatal: a manager that cannot be built takes no claim, so there
-			// is nothing to renew, and the mode's own dispatch decision (shadow
-			// proceeds, on fails closed) stays authoritative. Killing the
-			// executor here would stop every task on the cluster over a claim
-			// fault the mode already tolerates.
-			glog.Warningf("claim lease loop disabled: %v", managerErr)
-		case manager != nil:
-			runFuncs = append(
-				runFuncs,
-				factory.CreateClaimLifecycleRunFuncs(manager, taskView.Ready)...,
-			)
-		}
-	}
-
-	// The starter pool: ConsumeMessage only enqueues a task, and these workers
-	// run the claim + Job create outside the consumer. Bounded so a burst of
-	// old events does not turn into a wave of parallel claims.
-	for i := 0; i < a.StartWorkers; i++ {
-		runFuncs = append(runFuncs, taskEventHandler.RunStartWorker)
-	}
+	runFuncs = appendClaimLifecycleRunFuncs(
+		ctx, runFuncs, claimMode, taskEventHandler, taskView.Ready,
+	)
+	runFuncs = appendStartWorkers(runFuncs, a.StartWorkers, taskEventHandler.RunStartWorker)
 
 	return service.Run(ctx, runFuncs...)
 }
@@ -584,4 +564,40 @@ func (a *application) createHTTPServer(
 			router,
 		).Run(ctx)
 	}
+}
+
+// appendStartWorkers adds the starter pool run funcs: ConsumeMessage only
+// enqueues a task, and these workers run the claim + Job create outside the
+// consumer. Bounded so a burst of old events does not turn into a wave of
+// parallel claims.
+func appendStartWorkers(runFuncs []run.Func, n int, worker run.Func) []run.Func {
+	for i := 0; i < n; i++ {
+		runFuncs = append(runFuncs, worker)
+	}
+	return runFuncs
+}
+
+// appendClaimLifecycleRunFuncs adds the claim lease loop run funcs when the
+// claim mode takes a claim. A manager that cannot be built is not fatal: the
+// mode's own dispatch decision (shadow proceeds, on fails closed) stays
+// authoritative, and killing the executor here would stop every task on the
+// cluster over a claim fault the mode already tolerates.
+func appendClaimLifecycleRunFuncs(
+	ctx context.Context,
+	runFuncs []run.Func,
+	claimMode pkg.ClaimMode,
+	taskEventHandler handler.ClaimLifecycleEventHandler,
+	ready func() bool,
+) []run.Func {
+	if !claimMode.TakesClaim() {
+		return runFuncs
+	}
+	manager, managerErr := taskEventHandler.ClaimLeaseManager(ctx)
+	switch {
+	case managerErr != nil:
+		glog.Warningf("claim lease loop disabled: %v", managerErr)
+	case manager != nil:
+		runFuncs = append(runFuncs, factory.CreateClaimLifecycleRunFuncs(manager, ready)...)
+	}
+	return runFuncs
 }

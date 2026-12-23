@@ -175,19 +175,9 @@ func (h *taskEventHandler) RunStartWorker(ctx context.Context) error {
 // can be old, so the task's current state is re-read from the view first and a
 // task that is now terminal or no longer spawnable is skipped.
 func (h *taskEventHandler) runQueuedStart(ctx context.Context, entry startEntry) {
-	task := entry.task
-	if h.view != nil {
-		if fresh, ok := h.view.Get(task.TaskIdentifier); ok {
-			if IsTerminalStatus(fresh.Frontmatter.Status()) {
-				metrics.TaskEventsTotal.WithLabelValues("skipped_terminal_status").Inc()
-				return
-			}
-			if phase := fresh.Frontmatter.Phase(); phase != nil && applyPhaseGate(fresh, *phase) {
-				metrics.TaskEventsTotal.WithLabelValues("skipped_terminal_phase").Inc()
-				return
-			}
-			task = fresh
-		}
+	task, ok := h.freshStartTask(entry.task)
+	if !ok {
+		return
 	}
 	if _, err := h.spawnIfNeeded(ctx, task, entry.config); err != nil {
 		glog.Warningf(
@@ -196,4 +186,26 @@ func (h *taskEventHandler) runQueuedStart(ctx context.Context, entry startEntry)
 		)
 		metrics.TaskEventsTotal.WithLabelValues("error").Inc()
 	}
+}
+
+// freshStartTask re-reads the task's current state from the view and reports
+// whether the queued start may proceed. A task that is now terminal or no
+// longer in a spawnable phase is skipped.
+func (h *taskEventHandler) freshStartTask(task lib.Task) (lib.Task, bool) {
+	if h.view == nil {
+		return task, true
+	}
+	fresh, ok := h.view.Get(task.TaskIdentifier)
+	if !ok {
+		return task, true
+	}
+	if IsTerminalStatus(fresh.Frontmatter.Status()) {
+		metrics.TaskEventsTotal.WithLabelValues("skipped_terminal_status").Inc()
+		return task, false
+	}
+	if phase := fresh.Frontmatter.Phase(); phase != nil && applyPhaseGate(fresh, *phase) {
+		metrics.TaskEventsTotal.WithLabelValues("skipped_terminal_phase").Inc()
+		return task, false
+	}
+	return fresh, true
 }

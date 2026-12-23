@@ -285,19 +285,37 @@ func CreateConsumer(
 		reconcileInterval,
 		claimMode,
 		claimRefClientFactory,
-		handler.WithClaimClientFactory(claimClientFactory),
-		handler.WithConfigProvider(configProvider),
-		handler.WithVaultAPIIndexClient(vaultIndexClient),
-		handler.WithTokenSpendReader(tokenSpendReaderFor(vaultIndexClient)),
-		handler.WithVaultAliases(vaultAliases),
-		handler.WithPodQuotaLimiter(spawner.NewPodQuotaLimiter(kubeClient, currentDateTimeGetter)),
-		handler.WithClaimJobControl(
-			handler.NewKubeJobControl(kubeClient, namespace, resolver, view),
-		),
-		handler.WithDeadLetterPublisher(newDeadLetterPublisher(syncProducer, topicPrefix)),
-		handler.WithStartWorkers(startWorkers),
-		handler.WithCandidateTimeout(reconcileCandidateTimeout),
+		taskEventHandlerOptions(
+			claimClientFactory,
+			configProvider,
+			vaultIndexClient,
+			vaultAliases,
+			kubeClient,
+			namespace,
+			resolver,
+			view,
+			syncProducer,
+			topicPrefix,
+			currentDateTimeGetter,
+			startWorkers,
+			reconcileCandidateTimeout,
+		)...,
 	)
+	return newTaskEventConsumer(
+		saramaClient, topicPrefix, consumerGroup, taskEventHandler, logSamplerFactory,
+	), taskEventHandler
+}
+
+// newTaskEventConsumer builds the highwater-mark offset consumer the task
+// events are read through. Extracted so CreateConsumer stays under the
+// function-length limit.
+func newTaskEventConsumer(
+	saramaClient sarama.Client,
+	topicPrefix base.TopicPrefix,
+	consumerGroup string,
+	taskEventHandler handler.TaskEventHandler,
+	logSamplerFactory log.SamplerFactory,
+) libkafka.Consumer {
 	topic := lib.TaskV1SchemaID.EventTopic(topicPrefix)
 	offsetManager := newTaskOffsetManager(saramaClient, consumerGroup)
 	return libkafka.NewOffsetConsumerHighwaterMarks(
@@ -307,7 +325,7 @@ func CreateConsumer(
 		taskEventHandler,
 		run.NewTrigger(),
 		logSamplerFactory,
-	), taskEventHandler
+	)
 }
 
 // newDeadLetterPublisher returns the durable sink a provably unprocessable task
@@ -433,4 +451,37 @@ func tokenSpendReaderFor(client claim.VaultAPIIndexClient) claim.TokenSpendReade
 		return reader
 	}
 	return nil
+}
+
+// taskEventHandlerOptions builds the optional handler dependencies for
+// CreateConsumer, keeping that constructor under the length limit.
+func taskEventHandlerOptions(
+	claimClientFactory pkg.ClaimClientFactory,
+	configProvider libk8s.Provider[agentv1.Config],
+	vaultIndexClient claim.VaultAPIIndexClient,
+	vaultAliases []string,
+	kubeClient kubernetes.Interface,
+	namespace libk8s.Namespace,
+	resolver pkg.ConfigResolver,
+	view handler.TaskView,
+	syncProducer libkafka.SyncProducer,
+	topicPrefix base.TopicPrefix,
+	currentDateTimeGetter libtime.CurrentDateTimeGetter,
+	startWorkers int,
+	reconcileCandidateTimeout time.Duration,
+) []handler.HandlerOption {
+	return []handler.HandlerOption{
+		handler.WithClaimClientFactory(claimClientFactory),
+		handler.WithConfigProvider(configProvider),
+		handler.WithVaultAPIIndexClient(vaultIndexClient),
+		handler.WithTokenSpendReader(tokenSpendReaderFor(vaultIndexClient)),
+		handler.WithVaultAliases(vaultAliases),
+		handler.WithPodQuotaLimiter(spawner.NewPodQuotaLimiter(kubeClient, currentDateTimeGetter)),
+		handler.WithClaimJobControl(
+			handler.NewKubeJobControl(kubeClient, namespace, resolver, view),
+		),
+		handler.WithDeadLetterPublisher(newDeadLetterPublisher(syncProducer, topicPrefix)),
+		handler.WithStartWorkers(startWorkers),
+		handler.WithCandidateTimeout(reconcileCandidateTimeout),
+	}
 }

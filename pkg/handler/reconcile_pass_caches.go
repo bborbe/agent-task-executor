@@ -4,7 +4,12 @@
 
 package handler
 
-import "context"
+import (
+	"context"
+	"strings"
+
+	"github.com/golang/glog"
+)
 
 // withReconcilePassCaches returns ctx carrying every per-pass cache a reconcile
 // pass shares across its candidates. Each cache is scoped to the pass context,
@@ -25,4 +30,21 @@ func withReconcilePassCaches(ctx context.Context) context.Context {
 	ctx = withSuccessCache(ctx)
 	ctx = withVaultIndexCache(ctx)
 	return withTokenSpendCache(ctx)
+}
+
+// logReconcileWaiting records the candidate set the pass is about to drive.
+// The prod 15-minute check reads the task ids from this line and confirms each
+// has an event=reconcile_drive within the window.
+func (h *taskEventHandler) logReconcileWaiting(candidates []reconcileCandidate) {
+	if len(candidates) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		ids = append(ids, string(candidate.task.TaskIdentifier))
+	}
+	glog.Infof(
+		"event=reconcile_waiting count=%d tasks=%s",
+		len(candidates), strings.Join(ids, ","),
+	)
 }
