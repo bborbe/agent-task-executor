@@ -135,8 +135,9 @@ func (q *startQueue) updateMetricsLocked() {
 
 // DefaultStartWorkers is the bounded starter pool size: enough to keep the
 // consumer flowing while one claim hangs, small enough not to multiply load on
-// git-rest and vault-api.
-const DefaultStartWorkers = 2
+// git-rest and vault-api. One until pkg/claim is safe for concurrent claims
+// (per-key locking, no mutex across HTTP); raise it then.
+const DefaultStartWorkers = 1
 
 // startQueueMetricsInterval is how often the queue gauges are refreshed while
 // the queue is idle.

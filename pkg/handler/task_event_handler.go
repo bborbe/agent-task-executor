@@ -197,7 +197,7 @@ type TaskEventHandler interface {
 	RunReconcileLoop(ctx context.Context) error
 	// RunStartWorker is one starter: it takes queued starts from the consumer and
 	// runs the spawn path (claim + Job create) outside the consumer goroutine.
-	// main.go runs DefaultStartWorkers of these as run funcs.
+	// main.go runs START_WORKERS (default DefaultStartWorkers) of these as run funcs.
 	RunStartWorker(ctx context.Context) error
 }
 
