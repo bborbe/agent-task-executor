@@ -170,6 +170,32 @@ var _ = Describe("start queue", func() {
 		Expect(time.Until(deadline)).To(BeNumerically(">", 10*time.Second))
 	})
 
+	It("skips a stale in_progress event when the view shows the task finished", func() {
+		// Old in_progress event, task finished since (the view is authoritative),
+		// vault index unavailable and no success record: only the starter's
+		// re-check against the view stops the spawn.
+		stale := executionTask("tid-f")
+		fresh := lib.Task{
+			TaskIdentifier: stale.TaskIdentifier,
+			Vault:          testTaskVault,
+			Frontmatter: lib.TaskFrontmatter{
+				"status":   "completed",
+				"phase":    string(domain.TaskPhaseDone),
+				"assignee": "claude",
+				"stage":    "prod",
+			},
+		}
+		fakeView.GetReturns(fresh, true)
+		h := newHandler(handler.WithStartWorkers(1))
+
+		Expect(h.ConsumeMessage(ctx, buildMsg(stale))).To(BeNil())
+		workerCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() { _ = h.RunStartWorker(workerCtx) }()
+
+		Consistently(fakeSpawner.SpawnJobCallCount, 300*time.Millisecond).Should(Equal(0))
+	})
+
 	It("reconcile hands its candidate to the queue instead of starting it inline", func() {
 		task := lib.Task{
 			TaskIdentifier: "tid-e",
