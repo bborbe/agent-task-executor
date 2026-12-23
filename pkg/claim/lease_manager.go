@@ -82,8 +82,8 @@ type RunFailureRecorder interface {
 	RecordRunFailure(ctx context.Context, taskID string, reason string) error
 }
 
-// pendingRunFailure is one run-failure notification waiting for the lease
-// manager's lock to be released.
+// pendingRunFailure is one run-failure notification waiting to be handed to the
+// recorder.
 type pendingRunFailure struct {
 	taskID string
 	reason string
@@ -227,6 +227,7 @@ func NewLeaseManager(
 		waiter:             waiter,
 		runFailureRecorder: recorder,
 		held:               map[string]*heldClaim{},
+		keyLocks:           newKeyLocks(),
 	}, nil
 }
 
@@ -269,7 +270,14 @@ type heldClaim struct {
 }
 
 type leaseManager struct {
-	mu                 sync.Mutex
+	// mu guards the held map and every field of the heldClaim values in it. It
+	// is a state lock only and is never held across a network call: an operation
+	// serialises against other operations on the same claim key through
+	// keyLocks, and takes mu only to read or update state between HTTP calls.
+	mu sync.Mutex
+	// keyLocks serialises operations per claim key so a slow claim HTTP call on
+	// one key cannot block ClaimPair, MarkSpawned or Tick on another key.
+	keyLocks           *keyLocks
 	cluster            string
 	claimClient        ClaimClient
 	jobControl         JobControl
@@ -278,19 +286,20 @@ type leaseManager struct {
 	runFailureRecorder RunFailureRecorder
 	held               map[string]*heldClaim
 	// pendingRunFailures holds run-failure notifications that have not landed
-	// yet. They are collected under m.mu and handed to the recorder after the
-	// lock is released; a failed attempt stays queued and is retried on every
-	// later tick, because the store that failed is usually the one whose
-	// outage caused the fence.
+	// yet. They are collected under m.mu and handed to the recorder outside it;
+	// a failed attempt stays queued and is retried on every later tick, because
+	// the store that failed is usually the one whose outage caused the fence.
 	pendingRunFailures []pendingRunFailure
 }
 
-// noteRunFailure queues a run-failure notification. The caller holds m.mu.
-// A task already queued is not queued again, so a retry is not duplicated.
+// noteRunFailure queues a run-failure notification. A task already queued is
+// not queued again, so a retry is not duplicated.
 func (m *leaseManager) noteRunFailure(taskID string, reason string) {
 	if m.runFailureRecorder == nil || taskID == "" {
 		return
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for _, pending := range m.pendingRunFailures {
 		if pending.taskID == taskID && pending.reason == reason {
 			return
@@ -437,6 +446,26 @@ func renewDue(now, lastRenewAt libtime.DateTime) bool {
 // shutdown or a fence can be held up by a store that has stopped answering.
 const ReadBackTimeout = 10 * libtime.Second
 
+// boundedContext bounds one claim call with RequestTimeout. It is the bound
+// for the release path, which must still run on a claim already past its fence
+// point — requestContext would cap the deadline at that past fenceAt and
+// cancel the call at once.
+func boundedContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, RequestTimeout.Duration())
+}
+
+// releaseRefBounded releases one ref under boundedContext and reports the same
+// labels as releaseRef.
+func (m *leaseManager) releaseRefBounded(
+	ctx context.Context,
+	target ClaimTarget,
+	token string,
+) (string, error) {
+	reqCtx, cancel := boundedContext(ctx)
+	defer cancel()
+	return m.releaseRef(reqCtx, target, token)
+}
+
 // recoveryContext returns the bounded context used by the claim recovery path:
 // the read that proves a failed write landed, and the compensating release
 // that unwinds a half-written claim pair. Both run after the caller's context
@@ -497,18 +526,19 @@ func (m *leaseManager) heldByUs(claim *Claim) bool {
 }
 
 // heldKeys returns the held keys sorted, so every tick phase is deterministic.
+// The snapshot is taken under mu; the caller operates on each key under that
+// key's lock.
 func (m *leaseManager) heldKeys() []string {
-	keys := make([]string, 0, len(m.held))
-	for key := range m.held {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return sortedHeldKeys(m.held)
 }
 
 // requestDeadline is now+RequestTimeout, capped at the earliest fenceAt of the
 // held claims so no fence is delayed by a hanging request.
 func (m *leaseManager) requestDeadline(now libtime.DateTime) libtime.DateTime {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	deadline := now.Add(RequestTimeout)
 	var earliest libtime.DateTime
 	found := false
@@ -538,11 +568,15 @@ func (m *leaseManager) requestContext(
 
 // bestEffortRelease releases the claim's refs and ignores the outcome.
 func (m *leaseManager) bestEffortRelease(ctx context.Context, held *heldClaim) {
+	m.mu.Lock()
+	target, token := held.target, held.leaseToken
+	secondKey, secondTarget, secondToken := held.secondKey, held.secondTarget, held.secondToken
+	m.mu.Unlock()
 	reqCtx, cancel := m.requestContext(ctx)
 	defer cancel()
-	_ = m.claimClient.Release(reqCtx, held.target, held.leaseToken)
-	if held.secondKey != "" {
-		_ = m.claimClient.Release(reqCtx, held.secondTarget, held.secondToken)
+	_ = m.claimClient.Release(reqCtx, target, token)
+	if secondKey != "" {
+		_ = m.claimClient.Release(reqCtx, secondTarget, secondToken)
 	}
 }
 
@@ -557,20 +591,24 @@ func (m *leaseManager) Claim(
 
 // ClaimPair creates the claim at primary and, when secondary is non-empty, the
 // claim at secondary too.
+//
+// The operation holds the per-key locks of both keys for its duration and
+// releases them around no other claim's key: a slow claim HTTP call on this
+// key never blocks a ClaimPair on a different key.
 func (m *leaseManager) ClaimPair(
 	ctx context.Context,
 	primary string,
 	secondary string,
 	taskID string,
 ) (*HeldClaim, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	unlock := m.keyLocks.lock(primary, secondary)
+	defer unlock()
 	return m.claimPairLocked(ctx, primary, secondary, taskID)
 }
 
-// findHeld returns the held claim that owns key, whether key is its primary or
-// its secondary. The caller must hold m.mu.
-func (m *leaseManager) findHeld(key string) (*heldClaim, bool) {
+// findHeldLocked returns the held claim that owns key, whether key is its
+// primary or its secondary. The caller holds m.mu.
+func (m *leaseManager) findHeldLocked(key string) (*heldClaim, bool) {
 	if held, ok := m.held[key]; ok {
 		return held, true
 	}
@@ -580,6 +618,47 @@ func (m *leaseManager) findHeld(key string) (*heldClaim, bool) {
 		}
 	}
 	return nil, false
+}
+
+// findHeld returns the held claim that owns key. It takes m.mu only for the map
+// lookup.
+func (m *leaseManager) findHeld(key string) (*heldClaim, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.findHeldLocked(key)
+}
+
+// getHeld returns the held claim stored under primary key.
+func (m *leaseManager) getHeld(key string) (*heldClaim, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	held, ok := m.held[key]
+	return held, ok
+}
+
+// lockHeldForKey resolves key to the held claim that owns it and acquires that
+// claim's key lock. The returned held claim has its key lock held until the
+// returned unlock function is called; ok is false when no held claim owns key.
+//
+// The lookup loops because the held claim can change between the lookup and
+// the lock: another goroutine may release and re-acquire the same key while we
+// wait. The claim pointer is the identity re-checked on retry.
+func (m *leaseManager) lockHeldForKey(key string) (*heldClaim, func(), bool) {
+	for {
+		held, ok := m.findHeld(key)
+		if !ok {
+			return nil, nil, false
+		}
+		unlock := m.keyLocks.lock(held.key)
+		m.mu.Lock()
+		current, still := m.held[held.key]
+		same := still && current == held
+		m.mu.Unlock()
+		if same {
+			return held, unlock, true
+		}
+		unlock()
+	}
 }
 
 // claimPairLocked is ClaimPair without taking the lock.
@@ -602,7 +681,10 @@ func (m *leaseManager) claimPairLocked(
 			return nil, errors.Errorf(ctx, "claim key %q is not a claim address", secondary)
 		}
 	}
-	if held, found := m.findHeld(primary); found && !m.handOverSuccessHold(ctx, held, taskID) {
+	if held, found := m.findHeld(primary); found &&
+		(held.key != primary || !m.handOverSuccessHold(ctx, held, taskID)) {
+		// A claim owned through its secondary key is never handed over: the
+		// handover exists only for the single-ref pull request claim.
 		glog.V(3).Infof("claim pair: key %s already held by task %s", primary, held.taskID)
 		countClaim("conflict")
 		return nil, ErrLeaseConflict
@@ -675,29 +757,35 @@ func (m *leaseManager) claimPairLocked(
 //
 // Every other claim keeps its hold: a task claim has no other task to serve,
 // and releaseLocked refuses while the finished task's Job still runs. The
-// caller holds m.mu.
+// caller holds the key lock of held.key.
 func (m *leaseManager) handOverSuccessHold(
 	ctx context.Context,
 	held *heldClaim,
 	taskID string,
 ) bool {
-	if !held.target.isPR() || held.taskID == taskID ||
-		!m.currentDateTime.Now().Time().Before(held.holdUntil.Time()) {
+	m.mu.Lock()
+	isPR := held.target.isPR()
+	heldTaskID := held.taskID
+	holdUntil := held.holdUntil
+	key := held.key
+	m.mu.Unlock()
+	if !isPR || heldTaskID == taskID ||
+		!m.currentDateTime.Now().Time().Before(holdUntil.Time()) {
 		return false
 	}
 	if err := m.releaseLocked(ctx, held); err != nil {
 		glog.Warningf(
 			"event=success_hold_handover_failed key=%s task_id=%s next_task_id=%s error=%v",
-			held.key, held.taskID, taskID, err,
+			key, heldTaskID, taskID, err,
 		)
 		return false
 	}
-	if _, found := m.findHeld(held.key); found {
+	if _, found := m.findHeld(key); found {
 		return false
 	}
 	glog.Infof(
 		"event=success_hold_handed_over key=%s task_id=%s next_task_id=%s",
-		held.key, held.taskID, taskID,
+		key, heldTaskID, taskID,
 	)
 	return true
 }
@@ -791,7 +879,9 @@ func (m *leaseManager) storeClaim(
 	if secondaryClaim != nil {
 		held.secondToken = secondaryClaim.LeaseToken
 	}
+	m.mu.Lock()
 	m.held[primaryKey] = held
+	m.mu.Unlock()
 	return &HeldClaim{
 		Key:        primaryKey,
 		TaskID:     taskID,
@@ -812,24 +902,30 @@ func logDualConflict(secondary, taskID string) {
 
 // Release deletes the held claim. A lost lease means already released and is
 // nil. A claim inside its success hold is kept until the hold expires.
+//
+// Only the claim's own key is locked; an unrelated key's claim operation runs
+// concurrently.
 func (m *leaseManager) Release(ctx context.Context, key string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	held, ok := m.findHeld(key)
+	held, unlock, ok := m.lockHeldForKey(key)
 	if !ok {
 		return nil
 	}
+	defer unlock()
 	// A success hold outranks a plain release. The terminal phase reaches this
 	// cluster's vault view before a peer's does, so releasing here would end the
 	// hold exactly while the peer still reads the task as eligible (observed
 	// 2026-10-23: task 70688157 re-ran on sun 149 s after succeeding on nuke
 	// prod). The hold's own expiry in releaseExpiredHolds releases it.
-	if m.currentDateTime.Now().Time().Before(held.holdUntil.Time()) {
+	m.mu.Lock()
+	holdUntil := held.holdUntil
+	heldTaskID := held.taskID
+	m.mu.Unlock()
+	if m.currentDateTime.Now().Time().Before(holdUntil.Time()) {
 		glog.Infof(
 			"event=release_kept_success_grace key=%s task_id=%s hold_until=%s",
 			key,
-			held.taskID,
-			held.holdUntil.Time().UTC().Format(stdtime.RFC3339),
+			heldTaskID,
+			holdUntil.Time().UTC().Format(stdtime.RFC3339),
 		)
 		return nil
 	}
@@ -856,12 +952,11 @@ func (m *leaseManager) ReleaseAfterSuccess(
 	key string,
 	completedAt libtime.DateTime,
 ) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	held, ok := m.findHeld(key)
+	held, unlock, ok := m.lockHeldForKey(key)
 	if !ok {
 		return nil
 	}
+	defer unlock()
 	now := m.currentDateTime.Now().Time()
 	holdUntil := completedAt.Time().Add(SuccessGracePeriod)
 	if holdUntil.After(now.Add(SuccessGracePeriod)) {
@@ -870,26 +965,35 @@ func (m *leaseManager) ReleaseAfterSuccess(
 		holdUntil = now.Add(SuccessGracePeriod)
 	}
 	if now.Before(holdUntil) {
+		m.mu.Lock()
 		// Extend, never shorten: an older completion must not pull a newer hold in.
 		if holdUntil.After(held.holdUntil.Time()) {
 			held.holdUntil = libtime.DateTime(holdUntil)
 		}
+		heldTaskID := held.taskID
+		currentHold := held.holdUntil
+		m.mu.Unlock()
 		glog.Infof(
 			"event=release_deferred_success_grace key=%s task_id=%s hold_until=%s",
 			key,
-			held.taskID,
-			held.holdUntil.Time().UTC().Format(stdtime.RFC3339),
+			heldTaskID,
+			currentHold.Time().UTC().Format(stdtime.RFC3339),
 		)
 		return nil
 	}
 	// A stale success — an older Job of the same task re-reported after a newer
 	// run already took a hold — must not release the claim that hold protects.
-	if now.Before(held.holdUntil.Time()) {
+	m.mu.Lock()
+	kept := now.Before(held.holdUntil.Time())
+	heldTaskID := held.taskID
+	currentHold := held.holdUntil
+	m.mu.Unlock()
+	if kept {
 		glog.Infof(
 			"event=release_kept_success_grace key=%s task_id=%s hold_until=%s",
 			key,
-			held.taskID,
-			held.holdUntil.Time().UTC().Format(stdtime.RFC3339),
+			heldTaskID,
+			currentHold.Time().UTC().Format(stdtime.RFC3339),
 		)
 		return nil
 	}
@@ -908,49 +1012,58 @@ func (m *leaseManager) ReleaseAfterSuccess(
 // leaves a peer with the evidence it had before, while failing the spawn would
 // strand a task whose Job is already running.
 func (m *leaseManager) MarkSpawned(ctx context.Context, key string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	held, ok := m.findHeld(key)
+	held, unlock, ok := m.lockHeldForKey(key)
 	if !ok {
 		// A mark racing a release has nothing to write to, and that is not a
 		// failure: the claim is gone, so no peer can take it over and read a stale
 		// "never spawned" answer from it.
 		return nil
 	}
+	defer unlock()
+	m.mu.Lock()
+	target, token, heldTaskID := held.target, held.leaseToken, held.taskID
+	m.mu.Unlock()
 	spawnedAt := m.currentDateTime.Now().Time().UTC().Format(stdtime.RFC3339)
 	reqCtx, cancel := m.requestContext(ctx)
-	defer cancel()
 	renewed, err := m.claimClient.Renew(
 		reqCtx,
-		held.target,
+		target,
 		m.cluster,
-		held.leaseToken,
-		claimantTaskID(held.target, held.taskID),
+		token,
+		claimantTaskID(target, heldTaskID),
 		spawnedAt,
 		leaseSeconds(),
 	)
+	cancel()
 	if err != nil {
-		listed, readErr := m.readBackRecovery(ctx, held.target)
-		if readErr == nil && m.heldByUs(listed) && listed.LeaseToken != held.leaseToken {
+		listed, readErr := m.readBackRecovery(ctx, target)
+		m.mu.Lock()
+		adopted := readErr == nil && m.heldByUs(listed) && listed.LeaseToken != held.leaseToken
+		if adopted {
 			held.leaseToken = listed.LeaseToken
 			held.leaseUntil = listed.LeaseUntil
 			held.lastRenewAt = m.currentDateTime.Now()
 			held.spawnedAt = spawnedAt
+		}
+		m.mu.Unlock()
+		if adopted {
 			glog.V(2).Infof(
 				"event=claim_spawned key=%s task=%s spawned_at=%s",
 				key,
-				held.taskID,
+				heldTaskID,
 				spawnedAt,
 			)
 			return nil
 		}
 		return errors.Wrapf(ctx, err, "mark claim %s spawned", key)
 	}
+	m.mu.Lock()
 	held.leaseToken = renewed.LeaseToken
 	held.leaseUntil = renewed.LeaseUntil
 	held.lastRenewAt = m.currentDateTime.Now()
 	held.spawnedAt = spawnedAt
-	glog.V(2).Infof("event=claim_spawned key=%s task=%s spawned_at=%s", key, held.taskID, spawnedAt)
+	m.mu.Unlock()
+	glog.V(2).Infof("event=claim_spawned key=%s task=%s spawned_at=%s", key, heldTaskID, spawnedAt)
 	return nil
 }
 
@@ -993,11 +1106,23 @@ func pairRemovalResult(primary, secondary string) string {
 }
 
 // releaseLocked releases both refs of a held claim as one unit. The caller
-// holds m.mu. A non-lost-lease failure on either ref leaves the whole claim
-// pending-release so the retry pass finishes it; the primary is never counted
-// as released while the secondary is still there.
+// holds the claim's key lock (and not m.mu). A non-lost-lease failure on either
+// ref leaves the whole claim pending-release so the retry pass finishes it; the
+// primary is never counted as released while the secondary is still there.
 func (m *leaseManager) releaseLocked(ctx context.Context, held *heldClaim) error {
-	running, err := m.jobControl.IsJobRunning(ctx, held.taskID)
+	m.mu.Lock()
+	taskID, key := held.taskID, held.key
+	target, token := held.target, held.leaseToken
+	secondKey, secondTarget, secondToken := held.secondKey, held.secondTarget, held.secondToken
+	m.mu.Unlock()
+	// Bounded: the caller holds the claim's key lock across this check, and a
+	// hanging Job lookup would keep Tick from renewing or fencing the claim
+	// while its lease runs out — a peer could then take over a running Job.
+	// The bound is RequestTimeout, not requestContext: a release of a claim
+	// already past its fence point must still run.
+	checkCtx, cancel := boundedContext(ctx)
+	running, err := m.jobControl.IsJobRunning(checkCtx, taskID)
+	cancel()
 	if err != nil {
 		countClaim("error")
 		return errors.Wrapf(ctx, err, "check job running before release")
@@ -1011,34 +1136,42 @@ func (m *leaseManager) releaseLocked(ctx context.Context, held *heldClaim) error
 		// alive, and the Job's own terminal event releases it.
 		glog.Infof(
 			"event=release_deferred_job_running key=%s task_id=%s",
-			held.key,
-			held.taskID,
+			key,
+			taskID,
 		)
 		return nil
 	}
-	primaryResult, err := m.releaseRef(ctx, held.target, held.leaseToken)
+	primaryResult, err := m.releaseRefBounded(ctx, target, token)
 	if err != nil {
+		m.mu.Lock()
 		held.releasePending = true
+		m.mu.Unlock()
 		countClaim("error")
 		return err
 	}
-	if held.secondKey == "" {
-		delete(m.held, held.key)
-		countClaimRemoval(held.key, held.taskID, primaryResult, held.leaseToken)
+	if secondKey == "" {
+		m.mu.Lock()
+		delete(m.held, key)
+		m.mu.Unlock()
+		countClaimRemoval(key, taskID, primaryResult, token)
 		return nil
 	}
-	secondaryResult, err := m.releaseRef(ctx, held.secondTarget, held.secondToken)
+	secondaryResult, err := m.releaseRefBounded(ctx, secondTarget, secondToken)
 	if err != nil {
+		m.mu.Lock()
 		held.releasePending = true
+		m.mu.Unlock()
 		countClaim("error")
 		return err
 	}
-	delete(m.held, held.key)
+	m.mu.Lock()
+	delete(m.held, key)
+	m.mu.Unlock()
 	countClaimRemoval(
-		held.key,
-		held.taskID,
+		key,
+		taskID,
 		pairRemovalResult(primaryResult, secondaryResult),
-		held.leaseToken,
+		token,
 	)
 	return nil
 }
@@ -1067,8 +1200,8 @@ func (m *leaseManager) TakeoverPair(
 	secondary string,
 	taskID string,
 ) (*TakeoverResult, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	unlock := m.keyLocks.lock(primary, secondary)
+	defer unlock()
 	primaryTarget, secondaryTarget, err := takeoverTargets(primary, secondary)
 	if err != nil {
 		countClaim("error")
@@ -1269,7 +1402,6 @@ func (m *leaseManager) acquireForTakeover(
 // HeldClaims returns a copy of the held claims sorted by key.
 func (m *leaseManager) HeldClaims() []HeldClaim {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	result := make([]HeldClaim, 0, len(m.held))
 	for _, held := range m.held {
 		result = append(result, HeldClaim{
@@ -1287,6 +1419,7 @@ func (m *leaseManager) HeldClaims() []HeldClaim {
 			})
 		}
 	}
+	m.mu.Unlock()
 	sort.Slice(result, func(i, j int) bool { return result[i].Key < result[j].Key })
 	return result
 }
@@ -1301,15 +1434,6 @@ func (m *leaseManager) HeldClaims() []HeldClaim {
 // none of its own. Acquiring instead would be refused, because the server
 // answers 409 to a live claim regardless of who asks.
 func (m *leaseManager) Recover(ctx context.Context) error {
-	m.mu.Lock()
-	err := m.recoverLocked(ctx)
-	m.mu.Unlock()
-	m.flushRunFailures(ctx)
-	return err
-}
-
-// recoverLocked is Recover's body with m.mu held.
-func (m *leaseManager) recoverLocked(ctx context.Context) error {
 	claims, err := m.claimClient.List(ctx, m.cluster)
 	if err != nil {
 		countClaim("error")
@@ -1331,6 +1455,7 @@ func (m *leaseManager) recoverLocked(ctx context.Context) error {
 	for _, taskID := range taskIDs {
 		m.recoverTaskGroup(ctx, byTask[taskID])
 	}
+	m.flushRunFailures(ctx)
 	return nil
 }
 
@@ -1364,8 +1489,11 @@ func (m *leaseManager) recoverTaskGroup(ctx context.Context, claims []Claim) {
 }
 
 // recoverGroup applies the restart rule to one claim, which is either a single
-// listed claim or the repository/per-PR pair.
+// listed claim or the repository/per-PR pair. It holds the keys' locks for the
+// group, so recovery of one claim never races an operation on it.
 func (m *leaseManager) recoverGroup(ctx context.Context, primary Claim, secondary *Claim) {
+	unlock := m.keyLocks.lock(claimKeyOf(primary), secondKeyOf(secondary))
+	defer unlock()
 	now := m.currentDateTime.Now()
 	leaseUntil := recoveredLeaseUntil(now, primary)
 	if secondary != nil {
@@ -1438,7 +1566,9 @@ func (m *leaseManager) recoverFenceGroup(
 				held.secondTarget = targetFor(*secondary)
 				held.secondToken = secondary.LeaseToken
 			}
+			m.mu.Lock()
 			m.held[key] = held
+			m.mu.Unlock()
 			return
 		}
 		m.noteRunFailure(primary.TaskID, RunFailureReasonFenced)
@@ -1547,6 +1677,8 @@ func (m *leaseManager) storeRecoveredPair(
 	now libtime.DateTime,
 	needsRunningCheck bool,
 ) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.held[claimKeyOf(primary)] = &heldClaim{
 		key:               claimKeyOf(primary),
 		target:            targetFor(primary),
@@ -1577,6 +1709,7 @@ func (m *leaseManager) repairOrAdoptSingle(
 	needsRunningCheck bool,
 ) {
 	key := claimKeyOf(primary)
+	m.mu.Lock()
 	m.held[key] = &heldClaim{
 		key:               key,
 		target:            targetFor(primary),
@@ -1589,6 +1722,7 @@ func (m *leaseManager) repairOrAdoptSingle(
 		// Re-adopted from the listing, so the first tick does not erase it.
 		spawnedAt: primary.SpawnedAt,
 	}
+	m.mu.Unlock()
 	if !needsRunningCheck {
 		countClaim("adopted")
 	}

@@ -235,7 +235,7 @@ var _ = Describe("LeaseManager tick", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		before := snapshotClaims()
-		for offset := 40; offset <= hangOffset; offset += 10 {
+		for offset := 40; offset <= yFenceOffset; offset += 10 {
 			clock.SetNow(leaseTestT0.Add(libtime.Duration(offset) * libtime.Second))
 			Expect(hanging.Tick(ctx)).To(Succeed())
 		}

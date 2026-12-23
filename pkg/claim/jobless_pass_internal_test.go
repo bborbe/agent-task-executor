@@ -43,6 +43,7 @@ func TestReleaseJoblessClaimsStopsOnCancelledContext(t *testing.T) {
 		cluster:         "self",
 		jobControl:      job,
 		currentDateTime: clock,
+		keyLocks:        newKeyLocks(),
 		held: map[string]*heldClaim{
 			"claims/task/ctx": {
 				key:        "claims/task/ctx",
