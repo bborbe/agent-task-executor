@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.73.7
 
 - fix: **`requestDeadline` ignores a held claim whose fence point has already passed.** With per-key locking a fence-due claim whose key is busy is skipped for that tick (`event=claim_fence_skipped`), but its past `fenceAt` still capped `requestContext`, so every request in that tick was already expired and renewals of all other held claims failed behind one busy claim. The cap now only considers fence points still ahead of now.
 
