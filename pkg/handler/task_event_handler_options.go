@@ -5,6 +5,8 @@
 package handler
 
 import (
+	"time"
+
 	libk8s "github.com/bborbe/k8s"
 
 	agentv1 "github.com/bborbe/agent-task-executor/k8s/apis/agent.benjamin-borbe.de/v1"
@@ -106,5 +108,23 @@ func WithPodQuotaLimiter(limiter spawner.PodQuotaLimiter) HandlerOption {
 func WithDeadLetterPublisher(publisher pkg.DeadLetterPublisher) HandlerOption {
 	return func(h *taskEventHandler) {
 		h.deadLetterPublisher = publisher
+	}
+}
+
+// WithStartWorkers turns on the start queue: ConsumeMessage only enqueues the
+// task and n starters (RunStartWorker) run the claim and Job create outside the
+// consumer. Zero (the default) keeps the inline start in ConsumeMessage.
+func WithStartWorkers(n int) HandlerOption {
+	return func(h *taskEventHandler) {
+		h.startWorkers = n
+	}
+}
+
+// WithCandidateTimeout bounds one candidate drive in the starter. It is
+// deliberately independent of the reconcile pass deadline: a pass deadline must
+// not cancel an in-flight claim read. Zero falls back to the default 60 s.
+func WithCandidateTimeout(timeout time.Duration) HandlerOption {
+	return func(h *taskEventHandler) {
+		h.candidateTimeout = timeout
 	}
 }

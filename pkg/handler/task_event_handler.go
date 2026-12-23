@@ -195,6 +195,12 @@ type TaskEventHandler interface {
 	// reconcile interval until ctx is cancelled. Must be run
 	// alongside the Kafka consumer.
 	RunReconcileLoop(ctx context.Context) error
+	// RunStartWorker is one starter: it takes queued starts from the consumer and
+	// runs the spawn path (claim + Job create) outside the consumer goroutine.
+	RunStartWorker(ctx context.Context) error
+	// RunStartWorkers runs the configured number of starters concurrently. main.go
+	// runs this as one run func.
+	RunStartWorkers(ctx context.Context) error
 }
 
 // NewTaskEventHandler creates a new TaskEventHandler.
@@ -236,6 +242,7 @@ func NewTaskEventHandler(
 		refusedGates:            make(map[lib.TaskIdentifier]string),
 		queuedAtStamps:          make(map[lib.TaskIdentifier]string),
 		spawnLocks:              make(map[string]*sync.Mutex),
+		startQueue:              newStartQueue(currentDateTime),
 		view:                    view,
 		vaultMatcher:            NewVaultMatcher(taskVault, nil),
 		configAcceptedPairs:     make(map[configAcceptedPair]struct{}),
@@ -282,8 +289,18 @@ type taskEventHandler struct {
 	queuedAtStamps map[lib.TaskIdentifier]string
 	spawnLocksMu   sync.Mutex
 	spawnLocks     map[string]*sync.Mutex
-	view           TaskView
-	vaultMatcher   VaultMatcher
+	// startQueue decouples the Kafka consumer from the spawn path: ConsumeMessage
+	// enqueues the task and returns, and the starters (RunStartWorker) run the
+	// claim and Job create. See start_queue.go. startWorkers is the number of
+	// starters; 0 keeps the inline start (the legacy path, used by tests that
+	// expect a synchronous spawn).
+	startQueue   *startQueue
+	startWorkers int
+	// candidateTimeout bounds one candidate drive in the starter. Zero means the
+	// default (60 s). Deliberately independent of the reconcile pass deadline.
+	candidateTimeout time.Duration
+	view             TaskView
+	vaultMatcher     VaultMatcher
 	// viewNotReady is the readiness gate's bookkeeping — the events it dropped and
 	// when it first refused. It lives in view_not_ready_pending.go beside the
 	// helpers that read it, and it exists because the readiness gate is the one
@@ -581,6 +598,15 @@ func (h *taskEventHandler) ConsumeMessage(ctx context.Context, msg *sarama.Consu
 			"event=event_view_not_ready task=%s: task view has not replayed yet; held until readiness",
 			task.TaskIdentifier,
 		)
+		return nil
+	}
+	if h.startWorkers > 0 {
+		// The consumer only queues the task: the spawn path (claim + Job create)
+		// runs in a starter (RunStartWorker) outside this goroutine, so a slow
+		// claim never stops the consumer reading the next event. The queue is
+		// keyed by task identifier, so only the newest snapshot is kept. A spawn
+		// failure is logged by the starter; the reconcile pass re-drives the task.
+		h.startQueue.enqueue(task, config, nil, false)
 		return nil
 	}
 	_, err = h.spawnIfNeeded(ctx, task, config)
@@ -1322,6 +1348,7 @@ func (h *taskEventHandler) ReconcileOnce(ctx context.Context) error {
 		return nil
 	}
 	sortCandidatesByAdmissionPriority(candidates)
+	h.logReconcileWaiting(candidates)
 	// One vault-api index read per pass that reaches the drive loop. Advisory:
 	// a read failure is logged and the pass drives its candidates unchanged.
 	if !h.passDone(passCtx) {
@@ -1341,9 +1368,10 @@ func (h *taskEventHandler) ReconcileOnce(ctx context.Context) error {
 	// absence of errors.
 	metrics.ReconcilePassesTotal.WithLabelValues("ok").Inc()
 	glog.Infof(
-		"event=reconcile evaluated=%d re_driven=%d deferred=%d skipped=%d capped=%d candidates=%d owned=%d task_vault=%q",
+		"event=reconcile evaluated=%d re_driven=%d queued=%d deferred=%d skipped=%d capped=%d candidates=%d owned=%d task_vault=%q",
 		c.evaluated,
 		c.redriven,
+		c.queued,
 		c.deferred,
 		c.skipped,
 		c.capped,
@@ -1425,7 +1453,7 @@ func (h *taskEventHandler) passDone(passCtx context.Context) bool {
 // gather helper, the drive loop and the abort path share it without ReconcileOnce
 // growing past the funlen bound.
 type reconcileCounters struct {
-	evaluated, redriven, deferred, skipped, capped int
+	evaluated, redriven, queued, deferred, skipped, capped int
 }
 
 // add folds one outcome into the tally. reconcileOutcomeCollected is never passed
@@ -1436,6 +1464,9 @@ func (c *reconcileCounters) add(outcome reconcileOutcome) {
 	case reconcileOutcomeRedriven:
 		c.evaluated++
 		c.redriven++
+	case reconcileOutcomeQueued:
+		c.evaluated++
+		c.queued++
 	case reconcileOutcomeDeferred:
 		c.evaluated++
 		c.deferred++
@@ -1509,6 +1540,7 @@ type reconcileOutcome int
 
 const (
 	reconcileOutcomeSkipped reconcileOutcome = iota
+	reconcileOutcomeQueued
 	reconcileOutcomeRedriven
 	reconcileOutcomeDeferred
 	reconcileOutcomeCapped
@@ -1605,6 +1637,18 @@ func (h *taskEventHandler) driveCandidate(
 	ctx context.Context,
 	candidate reconcileCandidate,
 ) reconcileOutcome {
+	glog.Infof("event=reconcile_drive task=%s", candidate.task.TaskIdentifier)
+	if h.startWorkers > 0 {
+		// Hand the candidate to the start queue: the starter runs the claim with
+		// its own deadline (RECONCILE_CANDIDATE_TIMEOUT), so neither the pass
+		// deadline nor a slow claim stops the pass evaluating the rest of its
+		// candidates. The queue coalesces by task id and carries the candidate's
+		// deferredClaim epoch pin, so an evicted task cannot start under it. The
+		// redrive is counted by the starter once the spawn actually happened.
+		h.startQueue.enqueue(candidate.task, candidate.config, &candidate.claim, true)
+		glog.Infof("event=reconcile_queued task=%s", candidate.task.TaskIdentifier)
+		return reconcileOutcomeQueued
+	}
 	outcome, err := h.spawnIfNeededClaimed(
 		ctx,
 		candidate.task,
