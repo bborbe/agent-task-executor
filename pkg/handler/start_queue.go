@@ -10,6 +10,7 @@ import (
 	"time"
 
 	lib "github.com/bborbe/agent"
+	libtime "github.com/bborbe/time"
 	"github.com/golang/glog"
 
 	pkg "github.com/bborbe/agent-task-executor/pkg"
@@ -30,6 +31,7 @@ type startQueue struct {
 	order    []lib.TaskIdentifier
 	inFlight map[lib.TaskIdentifier]struct{}
 	wake     chan struct{}
+	now      libtime.CurrentDateTimeGetter
 }
 
 type startEntry struct {
@@ -38,11 +40,12 @@ type startEntry struct {
 	queuedAt time.Time
 }
 
-func newStartQueue() *startQueue {
+func newStartQueue(now libtime.CurrentDateTimeGetter) *startQueue {
 	return &startQueue{
 		pending:  make(map[lib.TaskIdentifier]startEntry),
 		inFlight: make(map[lib.TaskIdentifier]struct{}),
 		wake:     make(chan struct{}, 1),
+		now:      now,
 	}
 }
 
@@ -55,7 +58,7 @@ func (q *startQueue) enqueue(task lib.Task, config *pkg.AgentConfiguration) {
 	if _, ok := q.pending[id]; !ok {
 		q.order = append(q.order, id)
 	}
-	q.pending[id] = startEntry{task: task, config: config, queuedAt: time.Now()}
+	q.pending[id] = startEntry{task: task, config: config, queuedAt: q.now.Now().Time()}
 	q.updateMetricsLocked()
 	q.mu.Unlock()
 	q.signal()
@@ -130,7 +133,7 @@ func (q *startQueue) updateMetricsLocked() {
 		metrics.StartQueueOldestAgeSeconds.Set(0)
 		return
 	}
-	metrics.StartQueueOldestAgeSeconds.Set(time.Since(oldest).Seconds())
+	metrics.StartQueueOldestAgeSeconds.Set(q.now.Now().Time().Sub(oldest).Seconds())
 }
 
 // DefaultStartWorkers is the bounded starter pool size: enough to keep the

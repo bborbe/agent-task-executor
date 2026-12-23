@@ -13,6 +13,7 @@ import (
 	"time"
 
 	lib "github.com/bborbe/agent"
+	libtime "github.com/bborbe/time"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	pkg "github.com/bborbe/agent-task-executor/pkg"
@@ -27,7 +28,7 @@ func startTask(id, content string) lib.Task {
 }
 
 func TestStartQueueCoalescesToNewestSnapshotPerTask(t *testing.T) {
-	q := newStartQueue()
+	q := newStartQueue(libtime.NewCurrentDateTime())
 	cfg := &pkg.AgentConfiguration{Assignee: "a"}
 
 	q.enqueue(startTask("t1", "old"), cfg)
@@ -46,7 +47,7 @@ func TestStartQueueCoalescesToNewestSnapshotPerTask(t *testing.T) {
 }
 
 func TestStartQueueInFlightBlocksSecondStarterAndRequeuesNewest(t *testing.T) {
-	q := newStartQueue()
+	q := newStartQueue(libtime.NewCurrentDateTime())
 	cfg := &pkg.AgentConfiguration{Assignee: "a"}
 
 	q.enqueue(startTask("t1", "first"), cfg)
@@ -80,7 +81,7 @@ func TestStartQueueInFlightBlocksSecondStarterAndRequeuesNewest(t *testing.T) {
 }
 
 func TestStartQueueNextReturnsFalseWhenContextCancelled(t *testing.T) {
-	q := newStartQueue()
+	q := newStartQueue(libtime.NewCurrentDateTime())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, ok := q.next(ctx); ok {
@@ -89,7 +90,7 @@ func TestStartQueueNextReturnsFalseWhenContextCancelled(t *testing.T) {
 }
 
 func TestStartQueueMetricsReportLengthAndOldestAge(t *testing.T) {
-	q := newStartQueue()
+	q := newStartQueue(libtime.NewCurrentDateTime())
 	q.enqueue(startTask("t1", "x"), nil)
 	if got := testutil.ToFloat64(metrics.StartQueueLength); got != 1 {
 		t.Fatalf("executor_start_queue_length = %v, want 1", got)

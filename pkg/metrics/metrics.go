@@ -62,7 +62,7 @@ var ReconcileRedrivenTotal = promauto.NewCounter(
 
 // StartQueueLength is the number of tasks the event handler has accepted for
 // start and not yet picked up by a starter. A growing value while the consumer
-// keeps reading is the signature of slow claims (see # Progress 2026-12-23).
+// keeps reading is the signature of slow claims.
 var StartQueueLength = promauto.NewGauge(
 	prometheus.GaugeOpts{
 		Name: "executor_start_queue_length",

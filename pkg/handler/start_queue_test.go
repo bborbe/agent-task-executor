@@ -197,7 +197,7 @@ var _ = Describe("start queue", func() {
 	})
 
 	It("skips an old planning event without last_result_status when the view shows the task completed", func() {
-		// The 03582aa8 shape: the old event is at planning with no
+		// The old event is at planning with no
 		// last_result_status; the task is completed/done in the view; the vault
 		// index is unreadable (no index client here, fail-open). The starter's
 		// re-check must skip the start before the spawn path runs.

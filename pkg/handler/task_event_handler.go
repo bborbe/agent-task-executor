@@ -240,7 +240,7 @@ func NewTaskEventHandler(
 		refusedGates:            make(map[lib.TaskIdentifier]string),
 		queuedAtStamps:          make(map[lib.TaskIdentifier]string),
 		spawnLocks:              make(map[string]*sync.Mutex),
-		startQueue:              newStartQueue(),
+		startQueue:              newStartQueue(currentDateTime),
 		view:                    view,
 		vaultMatcher:            NewVaultMatcher(taskVault, nil),
 		configAcceptedPairs:     make(map[configAcceptedPair]struct{}),
