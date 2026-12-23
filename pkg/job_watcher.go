@@ -14,6 +14,7 @@ import (
 	lib "github.com/bborbe/agent"
 	"github.com/bborbe/errors"
 	libk8s "github.com/bborbe/k8s"
+	"github.com/bborbe/run"
 	libtime "github.com/bborbe/time"
 	"github.com/golang/glog"
 	batchv1 "k8s.io/api/batch/v1"
@@ -292,9 +293,17 @@ func (w *jobWatcher) Run(ctx context.Context) error {
 	if err := w.reconcileNamespaceSet(ctx); err != nil {
 		return err
 	}
+	funcs := make([]run.Func, 0, w.endWorkers+1)
 	for i := 0; i < w.endWorkers; i++ {
-		go w.runJobEndWorker(ctx)
+		funcs = append(funcs, w.runJobEndWorker)
 	}
+	funcs = append(funcs, w.runNamespaceWatchLoop)
+	return run.All(ctx, funcs...)
+}
+
+// runNamespaceWatchLoop re-resolves the watched namespace set on each tick
+// until ctx is done.
+func (w *jobWatcher) runNamespaceWatchLoop(ctx context.Context) error {
 	ticker := time.NewTicker(jobWatcherNamespaceReresolveInterval)
 	defer ticker.Stop()
 	for {
@@ -608,11 +617,11 @@ func (w *jobWatcher) GetJob(ctx context.Context, namespace libk8s.Namespace, nam
 }
 
 // runJobEndWorker handles queued Jobs until ctx is done.
-func (w *jobWatcher) runJobEndWorker(ctx context.Context) {
+func (w *jobWatcher) runJobEndWorker(ctx context.Context) error {
 	for {
 		key, job, ok := w.endQueue.next(ctx)
 		if !ok {
-			return
+			return nil
 		}
 		metrics.JobEndQueueLength.Set(float64(w.endQueue.length()))
 		started := w.currentDateTimeGetter.Now().Time()
@@ -621,33 +630,45 @@ func (w *jobWatcher) runJobEndWorker(ctx context.Context) {
 			metrics.JobEndHandledDelaySeconds.Observe(started.Sub(completed).Seconds())
 		}
 		deadline := jobEndRetryDeadline(job, started)
-		exhausted := w.endQueue.complete(key, job, err, deadline)
+		outcome := w.endQueue.complete(key, job, err, deadline)
 		metrics.JobEndQueueLength.Set(float64(w.endQueue.length()))
-		switch {
-		case err == nil:
-			metrics.JobEndHandledTotal.WithLabelValues(jobEndResult(job)).Inc()
-		case exhausted:
-			glog.Errorf(
-				"job-end handling for %s/%s failed and the retry window (%s) is spent, dropped: %v",
-				key.Namespace, key.Name, jobEndRetryWindow, err,
-			)
-			metrics.JobEndHandledTotal.WithLabelValues(metrics.JobEndResultDropped).Inc()
-		default:
+		switch outcome {
+		case jobEndCompleted:
+			if result := jobEndResult(job); result != "" {
+				metrics.JobEndHandledTotal.WithLabelValues(result).Inc()
+			}
+		case jobEndRetrying:
 			glog.Warningf(
 				"job-end handling for %s/%s failed, retrying: %v",
 				key.Namespace, key.Name, err,
 			)
 			metrics.JobEndHandledTotal.WithLabelValues(metrics.JobEndResultRetry).Inc()
+		case jobEndDropped:
+			glog.Errorf(
+				"job-end handling for %s/%s failed and the retry window (%s) is spent, dropped: %v",
+				key.Namespace, key.Name, jobEndRetryWindow, err,
+			)
+			metrics.JobEndHandledTotal.WithLabelValues(metrics.JobEndResultDropped).Inc()
+		case jobEndForgotten:
+			glog.V(2).Infof(
+				"job-end handling for %s/%s finished after the Job was deleted",
+				key.Namespace, key.Name,
+			)
 		}
 	}
 }
 
-// jobEndResult returns the metric outcome of a handled terminal Job.
+// jobEndResult returns the metric outcome of a handled terminal Job, or "" for a
+// Job that is not terminal (nothing was handled).
 func jobEndResult(job *batchv1.Job) string {
-	if IsJobFailed(job) {
+	switch jobEndTerminalState(job) {
+	case "failed":
 		return metrics.JobEndResultFailed
+	case "succeeded":
+		return metrics.JobEndResultSucceeded
+	default:
+		return ""
 	}
-	return metrics.JobEndResultSucceeded
 }
 
 // jobEndCompletedAt returns when the Job ended: its CompletionTime, else the
@@ -703,7 +724,16 @@ func (w *jobWatcher) markJobEndHandled(job *batchv1.Job) {
 func (w *jobWatcher) forgetJobEnd(obj interface{}) {
 	job, ok := obj.(*batchv1.Job)
 	if !ok {
-		return
+		// A tombstone is the delete delivery for a Job the cache had already
+		// evicted; it must clear the handled entry and forget the key too.
+		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+		if !ok {
+			return
+		}
+		job, ok = tombstone.Obj.(*batchv1.Job)
+		if !ok {
+			return
+		}
 	}
 	key := jobEndHandledKey(job.Namespace, job.Name)
 	w.handledMu.Lock()
