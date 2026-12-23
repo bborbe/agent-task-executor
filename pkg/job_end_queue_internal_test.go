@@ -199,7 +199,7 @@ func TestJobEndRetriesAFailedSuccessRecordUntilTheStoreRecovers(t *testing.T) {
 
 	clock := &endTestClock{now: time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)}
 	releaser := &endFlakyReleaser{failing: true}
-	watcher := NewJobWatcher(
+	watcher, ok := NewJobWatcher(
 		fake.NewClientset(),
 		"test-ns",
 		NewEventHandlerConfig(),
@@ -208,6 +208,9 @@ func TestJobEndRetriesAFailedSuccessRecordUntilTheStoreRecovers(t *testing.T) {
 		releaser,
 		clock,
 	).(*jobWatcher)
+	if !ok {
+		t.Fatal("NewJobWatcher did not return a *jobWatcher")
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -252,7 +255,7 @@ func TestJobEndRetriesAFailedSuccessRecordUntilTheStoreRecovers(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	time.Sleep(20 * time.Millisecond)
-	if attempts, recorded = releaser.counts(); recorded != 1 {
+	if _, recorded = releaser.counts(); recorded != 1 {
 		t.Fatalf("record written %d times after the store recovered, want 1", recorded)
 	}
 }
