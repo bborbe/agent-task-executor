@@ -292,13 +292,13 @@ type taskEventHandler struct {
 	// claim and Job create. See start_queue.go. startWorkers is the number of
 	// starters; 0 keeps the inline start (the legacy path, used by tests that
 	// expect a synchronous spawn).
-	startQueue     *startQueue
-	startWorkers   int
+	startQueue   *startQueue
+	startWorkers int
 	// candidateTimeout bounds one candidate drive in the starter. Zero means the
 	// default (60 s). Deliberately independent of the reconcile pass deadline.
 	candidateTimeout time.Duration
-	view           TaskView
-	vaultMatcher   VaultMatcher
+	view             TaskView
+	vaultMatcher     VaultMatcher
 	// viewNotReady is the readiness gate's bookkeeping — the events it dropped and
 	// when it first refused. It lives in view_not_ready_pending.go beside the
 	// helpers that read it, and it exists because the readiness gate is the one
