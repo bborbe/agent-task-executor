@@ -321,9 +321,11 @@ claimed → held → renewed / recovered / lost / fenced / released
 - `renew_failed` on a `409`: a `409` on the holder's own renew is not proof of a
   takeover — a git-rest conflict while the claim still names this holder answers
   `409` too. Both the primary and the secondary renew re-read the claim before
-  fencing; when the read still names this cluster the Job is kept and the
-  interval counts as one failed renew (`renew_failed`). Only a read-back that
-  shows another holder or an absent ref loses the claim.
+  fencing. When the read shows this holder with the unchanged token the Job is
+  kept and the interval counts as one failed renew (`renew_failed`); when it
+  shows this holder with a new token the listed token and lease are adopted
+  (`recovered`). Only a read-back that shows another holder or an absent ref
+  loses the claim.
 - `lost`: a renew read-back showed another holder, or the ref was absent. The
   task's Job is deleted and the claim is dropped without contacting git-rest.
 - `fenced`: the holder could not keep the lease alive and stopped its own Job at
@@ -440,8 +442,12 @@ the fence:
   retention). `RecordFailure` deletes the task's strictly older success records,
   and `Lookup`/`Snapshot` treat any success no newer than the latest live
   failure as gone even if a delete raced. A later success supersedes the
-  failure, and a fence that finds a success recorded after the run started
-  skips the failure write so a real result is never replaced.
+  failure. Before writing, the recorder looks up the success record for the
+  phase the Job was spawned for (from `trigger_scope`); a success recorded at or
+  after the run started skips the failure write so a real result is never
+  replaced, and a failed lookup returns without writing anything (retried on a
+  later tick), because a failed read is not evidence that the run produced no
+  result.
 - **Task-page failure.** `PublishRunFailure` writes a `## Failure` section with
   the job name and reason (`claim_fenced` or `claim_lost`), clears `current_job`
   and sets `last_result_status: failed`. It deliberately writes no
@@ -449,10 +455,13 @@ the fence:
   a fence or lost claim is an infrastructure stop, not a crash — it must allow a
   later re-run and must not count toward the crash class or the trigger cap.
 
-The pod's in-memory success record is cleared as soon as the failure is
-attempted, so even while the shared write is still retrying the pod no longer
-treats the older success as current. The failures are not counted in
-`executor_claim_total`; the fence or lost path's own result label is the count.
+The pod's in-memory success record is cleared on the path that records a
+failure, after the success check, so a real success is never dropped from
+memory. On the lookup-error path a provably older in-memory success (a different
+phase, or completed before the Job started) is cleared so the pod does not
+republish it while the shared store is unreadable, while this run's own success
+is kept. The failures are not counted in `executor_claim_total`; the fence or
+lost path's own result label is the count.
 
 ## Parking
 

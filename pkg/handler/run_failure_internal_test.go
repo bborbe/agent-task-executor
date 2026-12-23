@@ -27,6 +27,7 @@ type runFailureStore struct {
 	failure        map[string]libtime.DateTime
 	recordFailureN int
 	recordFailureE error
+	lookupE        error
 }
 
 func newRunFailureStore() *runFailureStore {
@@ -79,6 +80,9 @@ func (s *runFailureStore) Lookup(
 ) (libtime.DateTime, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.lookupE != nil {
+		return libtime.DateTime{}, false, s.lookupE
+	}
 	at, ok := s.success[taskID+"/"+phase]
 	if !ok {
 		return libtime.DateTime{}, false, nil
@@ -229,6 +233,153 @@ func TestRecordRunFailureSkipsARunThatAlreadySucceeded(t *testing.T) {
 	}
 	if len(publisher.runFailures) != 0 {
 		t.Fatalf("run failure publishes = %d; want 0", len(publisher.runFailures))
+	}
+}
+
+// TestRecordRunFailureSkipsSuccessAtSpawnPhaseAfterTaskAdvanced pins the spawn
+// phase lookup: a run that succeeded and moved the task to the next phase must
+// not be replaced by a failure record. trigger_scope ("phase:ref") still names
+// the spawn phase after the task advanced.
+func TestRecordRunFailureSkipsSuccessAtSpawnPhaseAfterTaskAdvanced(t *testing.T) {
+	h, publisher, store, task, now := fencedRunFixture(t)
+	task.Frontmatter["phase"] = "ai_review"
+	task.Frontmatter["trigger_scope"] = "execution:"
+	task.Frontmatter["job_started_at"] = now.Add(-time.Hour).UTC().Format(time.RFC3339)
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{
+		task.TaskIdentifier: task,
+	}}
+	// The success was recorded at the phase the Job was spawned for.
+	store.mu.Lock()
+	store.success = map[string]libtime.DateTime{
+		"task-fenced/execution": libtime.DateTime(now.Add(-10 * time.Minute)),
+	}
+	store.mu.Unlock()
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", now.Add(-10*time.Minute))
+
+	if err := h.RecordRunFailure(
+		context.Background(),
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err != nil {
+		t.Fatalf("RecordRunFailure returned %v; want nil", err)
+	}
+	store.mu.Lock()
+	calls := store.recordFailureN
+	store.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("RecordFailure calls = %d; want 0 for a run that succeeded at its spawn phase", calls)
+	}
+	if len(publisher.runFailures) != 0 {
+		t.Fatalf("run failure publishes = %d; want 0", len(publisher.runFailures))
+	}
+}
+
+// TestRecordRunFailureLookupErrorKeepsRealSuccessAfterRecovery pins the failure
+// direction: a failed success lookup is not evidence that the run produced no
+// result, so nothing is written and the error is returned for a later retry. On
+// retry after the store recovers, a real success still skips the failure.
+func TestRecordRunFailureLookupErrorKeepsRealSuccessAfterRecovery(t *testing.T) {
+	h, publisher, store, task, now := fencedRunFixture(t)
+	task.Frontmatter["trigger_scope"] = "execution:"
+	task.Frontmatter["job_started_at"] = now.Add(-time.Hour).UTC().Format(time.RFC3339)
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{
+		task.TaskIdentifier: task,
+	}}
+	store.mu.Lock()
+	store.success["task-fenced/execution"] = libtime.DateTime(now.Add(-10 * time.Minute))
+	store.lookupE = stderrors.New("git-rest unavailable")
+	store.mu.Unlock()
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", now.Add(-10*time.Minute))
+
+	if err := h.RecordRunFailure(
+		context.Background(),
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err == nil {
+		t.Fatal("RecordRunFailure = nil; want error on a failed success lookup")
+	}
+	store.mu.Lock()
+	calls, failed := store.recordFailureN, store.failure["task-fenced"]
+	store.mu.Unlock()
+	if calls != 0 || !failed.Time().IsZero() {
+		t.Fatalf("failure writes = %d; want 0 when the success lookup failed", calls)
+	}
+	if len(publisher.runFailures) != 0 {
+		t.Fatalf("run failure publishes = %d; want 0", len(publisher.runFailures))
+	}
+	if _, ok := h.taskStore.LastSucceeded(task.TaskIdentifier); !ok {
+		t.Fatal("this run's own in-memory success was cleared on a failed lookup")
+	}
+
+	store.mu.Lock()
+	store.lookupE = nil
+	store.mu.Unlock()
+	if err := h.RecordRunFailure(
+		context.Background(),
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err != nil {
+		t.Fatalf("retry returned %v; want nil", err)
+	}
+	store.mu.Lock()
+	calls = store.recordFailureN
+	store.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("RecordFailure calls after recovery = %d; want 0 for a real success", calls)
+	}
+	if len(publisher.runFailures) != 0 {
+		t.Fatalf("run failure publishes after recovery = %d; want 0", len(publisher.runFailures))
+	}
+}
+
+// TestRecordRunFailureLookupErrorSupersedesOlderSuccessAfterRecovery pins the
+// other half: an older success is still superseded once the lookup recovers,
+// and the stale in-memory success is cleared while the lookup fails so the pod
+// cannot republish it.
+func TestRecordRunFailureLookupErrorSupersedesOlderSuccessAfterRecovery(t *testing.T) {
+	h, publisher, store, task, _ := fencedRunFixture(t)
+	store.mu.Lock()
+	store.lookupE = stderrors.New("git-rest unavailable")
+	store.mu.Unlock()
+
+	if err := h.RecordRunFailure(
+		context.Background(),
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err == nil {
+		t.Fatal("RecordRunFailure = nil; want error on a failed success lookup")
+	}
+	store.mu.Lock()
+	calls := store.recordFailureN
+	store.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("failure writes = %d; want 0 when the success lookup failed", calls)
+	}
+	if len(publisher.runFailures) != 0 {
+		t.Fatalf("run failure publishes = %d; want 0", len(publisher.runFailures))
+	}
+	if _, ok := h.taskStore.LastSucceeded(task.TaskIdentifier); ok {
+		t.Fatal("stale in-memory success kept while the shared lookup failed")
+	}
+
+	store.mu.Lock()
+	store.lookupE = nil
+	store.mu.Unlock()
+	if err := h.RecordRunFailure(
+		context.Background(),
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err != nil {
+		t.Fatalf("retry returned %v; want nil", err)
+	}
+	store.mu.Lock()
+	calls, failed := store.recordFailureN, store.failure["task-fenced"]
+	store.mu.Unlock()
+	if calls != 1 || failed.Time().IsZero() {
+		t.Fatalf("failure writes after recovery = %d; want 1", calls)
+	}
+	if len(publisher.runFailures) != 1 {
+		t.Fatalf("run failure publishes after recovery = %d; want 1", len(publisher.runFailures))
 	}
 }
 
