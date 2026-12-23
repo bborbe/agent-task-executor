@@ -475,7 +475,14 @@ const openGateBody = "Tags: [[Task]]\n\n" +
 // pins the fix for the republish loop: when vault-api's complete gate refuses
 // the park's `status: completed` write (an open Success Criteria box or no
 // # Results / # Pull Requests section), the executor records the terminal
-// refusal once and releases the spawn instead of republishing the park forever.
+// refusal once and publishes the complete-gate escalation park (status: hold)
+// instead of republishing the succeeded park forever or releasing the spawn.
+//
+// Releasing the spawn was the first attempt and the review rejected it: an
+// already-succeeded task would be re-spawned on the next reconcile pass, which
+// replaces the republish loop with an unbounded agent re-run loop for uncapped
+// tasks. status: hold leaves the in_progress population (the only trigger
+// status) so the reconcile stops driving the task while a human decides.
 //
 // The refusal is a property of the task body the gate reads, and the publish is
 // asynchronous — the executor never sees the refusal — so the executor evaluates
@@ -494,12 +501,16 @@ func TestParkSucceededWithoutPhaseMoveRefusesATerminalParkWhenTheCompleteGateIsO
 		metrics.TaskEventsTotal.WithLabelValues("park_refused_complete_gate"),
 	)
 
-	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
-		t.Fatal("parkSucceededWithoutPhaseMove = true; want false (spawn released) " +
+	// The pass must hold the spawn (true) — not release it — and escalate.
+	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("parkSucceededWithoutPhaseMove = false; want true (spawn held) " +
 			"when the complete gate refuses the park")
 	}
 	if got := len(publisher.parkedSucceeded); got != 0 {
 		t.Fatalf("succeeded-park count = %d; want 0 — the complete gate refuses the write", got)
+	}
+	if got := len(publisher.parkedCompleteGate); got != 1 {
+		t.Fatalf("complete-gate park count = %d; want 1 (escalated to status hold)", got)
 	}
 	if got := testutil.ToFloat64(
 		metrics.TaskEventsTotal.WithLabelValues("park_refused_complete_gate"),
@@ -507,13 +518,20 @@ func TestParkSucceededWithoutPhaseMoveRefusesATerminalParkWhenTheCompleteGateIsO
 		t.Fatalf("park_refused_complete_gate = %v; want %v", got, before+1)
 	}
 
-	// A second reconcile for the same park must neither publish the park again
-	// nor record the terminal refusal a second time.
-	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
-		t.Fatal("second pass = true; want false (spawn stays released)")
+	// A second reconcile pass for the same park must neither republish the
+	// succeeded park, nor release the spawn, nor record the refusal again: the
+	// escalation park restarted the write-back window, which suppresses the pass.
+	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("second pass = false; want true (spawn stays held, not released)")
 	}
 	if got := len(publisher.parkedSucceeded); got != 0 {
 		t.Fatalf("succeeded-park count = %d after second pass; want 0", got)
+	}
+	if got := len(publisher.parkedCompleteGate); got != 1 {
+		t.Fatalf(
+			"complete-gate park count = %d after second pass; want 1 (no re-publish inside the window)",
+			got,
+		)
 	}
 	if got := testutil.ToFloat64(
 		metrics.TaskEventsTotal.WithLabelValues("park_refused_complete_gate"),
@@ -555,12 +573,15 @@ func TestParkSucceededWithoutPhaseMoveRefusesAParkWithNoEvidenceSection(t *testi
 	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
 	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", now.Add(-longAgo))
 
-	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
-		t.Fatal("parkSucceededWithoutPhaseMove = true; want false (spawn released) " +
+	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("parkSucceededWithoutPhaseMove = false; want true (spawn held) " +
 			"when the evidence section is missing")
 	}
 	if got := len(publisher.parkedSucceeded); got != 0 {
 		t.Fatalf("succeeded-park count = %d; want 0 — no evidence section refuses the write", got)
+	}
+	if got := len(publisher.parkedCompleteGate); got != 1 {
+		t.Fatalf("complete-gate park count = %d; want 1 (escalated to status hold)", got)
 	}
 }
 

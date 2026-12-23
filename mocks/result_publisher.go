@@ -66,6 +66,18 @@ type FakeResultPublisher struct {
 	publishIncrementTriggerCountReturnsOnCall map[int]struct {
 		result1 error
 	}
+	PublishParkCompleteGateStub        func(context.Context, lib.Task) error
+	publishParkCompleteGateMutex       sync.RWMutex
+	publishParkCompleteGateArgsForCall []struct {
+		arg1 context.Context
+		arg2 lib.Task
+	}
+	publishParkCompleteGateReturns struct {
+		result1 error
+	}
+	publishParkCompleteGateReturnsOnCall map[int]struct {
+		result1 error
+	}
 	PublishParkLostClaimStub        func(context.Context, lib.Task, string, string, string) error
 	publishParkLostClaimMutex       sync.RWMutex
 	publishParkLostClaimArgsForCall []struct {
@@ -468,6 +480,68 @@ func (fake *FakeResultPublisher) PublishIncrementTriggerCountReturnsOnCall(i int
 		})
 	}
 	fake.publishIncrementTriggerCountReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeResultPublisher) PublishParkCompleteGate(arg1 context.Context, arg2 lib.Task) error {
+	fake.publishParkCompleteGateMutex.Lock()
+	ret, specificReturn := fake.publishParkCompleteGateReturnsOnCall[len(fake.publishParkCompleteGateArgsForCall)]
+	fake.publishParkCompleteGateArgsForCall = append(fake.publishParkCompleteGateArgsForCall, struct {
+		arg1 context.Context
+		arg2 lib.Task
+	}{arg1, arg2})
+	stub := fake.PublishParkCompleteGateStub
+	fakeReturns := fake.publishParkCompleteGateReturns
+	fake.recordInvocation("PublishParkCompleteGate", []interface{}{arg1, arg2})
+	fake.publishParkCompleteGateMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeResultPublisher) PublishParkCompleteGateCallCount() int {
+	fake.publishParkCompleteGateMutex.RLock()
+	defer fake.publishParkCompleteGateMutex.RUnlock()
+	return len(fake.publishParkCompleteGateArgsForCall)
+}
+
+func (fake *FakeResultPublisher) PublishParkCompleteGateCalls(stub func(context.Context, lib.Task) error) {
+	fake.publishParkCompleteGateMutex.Lock()
+	defer fake.publishParkCompleteGateMutex.Unlock()
+	fake.PublishParkCompleteGateStub = stub
+}
+
+func (fake *FakeResultPublisher) PublishParkCompleteGateArgsForCall(i int) (context.Context, lib.Task) {
+	fake.publishParkCompleteGateMutex.RLock()
+	defer fake.publishParkCompleteGateMutex.RUnlock()
+	argsForCall := fake.publishParkCompleteGateArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2
+}
+
+func (fake *FakeResultPublisher) PublishParkCompleteGateReturns(result1 error) {
+	fake.publishParkCompleteGateMutex.Lock()
+	defer fake.publishParkCompleteGateMutex.Unlock()
+	fake.PublishParkCompleteGateStub = nil
+	fake.publishParkCompleteGateReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeResultPublisher) PublishParkCompleteGateReturnsOnCall(i int, result1 error) {
+	fake.publishParkCompleteGateMutex.Lock()
+	defer fake.publishParkCompleteGateMutex.Unlock()
+	fake.PublishParkCompleteGateStub = nil
+	if fake.publishParkCompleteGateReturnsOnCall == nil {
+		fake.publishParkCompleteGateReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.publishParkCompleteGateReturnsOnCall[i] = struct {
 		result1 error
 	}{result1}
 }

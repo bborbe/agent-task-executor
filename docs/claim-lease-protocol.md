@@ -354,7 +354,7 @@ again so the pair is never half-held.
 
 A park records why a task stopped being driven, in the same
 `UpdateFrontmatterCommand` as the keys it changes, so the record never shows the
-new state without its reason. There are three park paths, and each writes its
+new state without its reason. There are four park paths, and each writes its
 own reason token:
 
 | Path | Reason token | Written keys | Evidence |
@@ -362,6 +362,7 @@ own reason token:
 | Lost claim | `parked_lost_claim` | `phase: human_review` | The claim key and the previous holder. |
 | Succeeded Job without a phase move | `parked_succeeded` | `status: completed`, `phase: done` | The reason line only. |
 | Re-drive budget spent on a non-`done` result | `parked_redrive_cap` | `status: hold`, `phase: planning` | `last_result_status`, the phase the run never left, and `trigger_count`. |
+| Complete gate refuses the succeeded park | `parked_complete_gate` | `status: hold`, `phase: planning` | `last_result_status`, the phase the run never left, `trigger_count`, and `gate=complete_gate_failed`. |
 
 The first two paths differ in outcome, not just in wording: a lost claim needs a
 human to look at it, while a succeeded Job is finished work. The third is an
@@ -387,13 +388,21 @@ The executor evaluates the same rule on the task body before publishing
 (`completeGateRefuses`, mirroring vault-api's `completeGateOpen`) and treats an
 open gate as a terminal refusal: it records `event=park_refused_complete_gate`
 once per success (`agent_executor_task_events_total{result="park_refused_complete_gate"}`),
-does not publish the park again, and **releases the spawn** (returns false) so
-the task is not held forever. A park whose body the gate accepts is still
-re-published on the never-landed path, and the `parked_redrive_cap` park is not
-checked because it writes `status: hold`, which the gate accepts. An empty task
-body is treated as unknown rather than open — the task view drops the body of a
-terminal or foreign-vault task — so the existing publish-and-retry behaviour is
-kept.
+does not publish the succeeded park again, and publishes the complete-gate
+escalation park instead — `status: hold`, `phase: planning`, and a `## Parked`
+section with reason `parked_complete_gate` and the `gate=complete_gate_failed`
+evidence. `status: hold` is outside the trigger population (the executor drives
+`in_progress` only) and the complete gate accepts it, so the reconcile stops
+driving the task while a human can finish the criteria or the evidence and
+resume it. The executor does **not** release the spawn: an already-succeeded
+task would be re-spawned on the next reconcile pass, replacing the republish
+loop with an unbounded agent re-run loop for uncapped tasks.
+
+A park whose body the gate accepts is still re-published on the never-landed
+path, and the `parked_redrive_cap` park is not checked because it already
+writes `status: hold`. An empty task body is treated as unknown rather than
+open — the task view drops the body of a terminal or foreign-vault task — so
+the existing publish-and-retry behaviour is kept.
 
 The lost-claim park fires when this executor takes over an expired claim, the
 task's Config forbids a rerun (`rerunOnLostClaim: false`), and the displaced

@@ -299,13 +299,14 @@ func (h *taskEventHandler) publishPark(
 		republished = true
 	}
 	// A park whose `status: completed` write the complete gate refuses can never
-	// land. Record the terminal refusal once and release the spawn instead of
-	// republishing the park every grace period forever. The redrive-cap park
-	// writes status: hold, which the complete gate accepts, so only the
-	// succeeded park is checked.
+	// land. Publishing it again would loop forever, and releasing the spawn would
+	// re-run a task whose Job already succeeded — an unbounded agent re-run loop
+	// for uncapped tasks. Escalate instead: the terminal complete-gate park
+	// writes status: hold, which the complete gate accepts and which leaves the
+	// trigger population. The redrive-cap park already writes status: hold, so
+	// only the succeeded park is checked.
 	if !parkedAtCap && completeGateRefuses(current.Content) {
-		h.recordParkRefused(task, succeeded, elapsed)
-		return false
+		return h.parkCompleteGateRefused(ctx, task, current, succeeded, elapsed, now)
 	}
 	var publishErr error
 	if parkedAtCap {
@@ -350,10 +351,41 @@ func (h *taskEventHandler) publishPark(
 	return true
 }
 
+// parkCompleteGateRefused escalates a task whose succeeded-Job park vault-api's
+// complete gate refuses. It publishes the terminal complete-gate park (status:
+// hold, phase: planning, `## Parked` reason parked_complete_gate), records the
+// refusal once per success and holds the spawn for this pass. The task leaves
+// the trigger population once the write lands, so the reconcile stops driving
+// it; until then the park write-back window suppresses a second publish.
+func (h *taskEventHandler) parkCompleteGateRefused(
+	ctx context.Context,
+	task lib.Task,
+	current lib.Task,
+	succeeded pkg.SucceededJob,
+	elapsed time.Duration,
+	now time.Time,
+) bool {
+	if publishErr := h.resultPublisher.PublishParkCompleteGate(ctx, current); publishErr != nil {
+		// Suppress this pass rather than fall through to the spawn: spawning is
+		// the loop the park exists to end, so an escalation that could not be
+		// written must not re-run the work. The next pass retries.
+		glog.Errorf(
+			"publish complete-gate park for task %s (phase %s): %v",
+			task.TaskIdentifier,
+			succeeded.Phase,
+			publishErr,
+		)
+		return true
+	}
+	h.recordParkRefused(task, succeeded, elapsed)
+	h.markParkPublished(ctx, task.TaskIdentifier, succeeded.Phase, succeeded.CompletedAt, now)
+	return true
+}
+
 // recordParkRefused records that vault-api's complete gate refuses the park's
 // `status: completed` write for this success, once per success, and counts it.
 // The refusal is terminal for the park: the write cannot land while the gate is
-// open, so the caller releases the spawn rather than republishing.
+// open, so the task is escalated instead of republished.
 func (h *taskEventHandler) recordParkRefused(
 	task lib.Task,
 	succeeded pkg.SucceededJob,

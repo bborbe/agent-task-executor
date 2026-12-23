@@ -74,6 +74,13 @@ const (
 	// outcomes — one is finished work, the other is an escalation — and a shared
 	// token made a failed run's section byte-identical to a finished one's.
 	ParkReasonRedriveCap = "parked_redrive_cap"
+	// ParkReasonCompleteGate is the reason a task is parked after vault-api's
+	// complete gate refused its succeeded-Job park's `status: completed` write
+	// (an open Success Criteria box or no # Results / # Pull Requests evidence
+	// section). It is a distinct token from ParkReasonSucceeded: the succeeded
+	// park cannot land while the gate is open, so the task escalates to
+	// `status: hold` instead of republishing the park or re-spawning the run.
+	ParkReasonCompleteGate = "parked_complete_gate"
 	// parkReasonSupersededAtSpawn is not a park outcome and must never be
 	// produced by a park path. It is the reason line a spawn writes into an
 	// existing "## Parked" section so a re-armed record stops advertising the
@@ -245,6 +252,17 @@ type ResultPublisher interface {
 	// non-done last_result_status, so the section is distinguishable from the
 	// succeeded park's bare token.
 	PublishParkRedriveCap(ctx context.Context, task lib.Task) error
+	// PublishParkCompleteGate escalates a task whose succeeded-Job park
+	// vault-api's complete gate refuses. The park's `status: completed` write can
+	// never land while the gate is open (an open # Success Criteria box or no
+	// # Results / # Pull Requests evidence section), so the executor must neither
+	// republish it forever nor release the spawn for an unbounded re-run: it
+	// writes status hold and phase planning plus a "## Parked" body section
+	// naming the refusal. status hold leaves the in_progress population (the
+	// only trigger status) so the reconcile stops driving the task, while the
+	// record stays open for a human to finish the criteria or the evidence and
+	// resume it.
+	PublishParkCompleteGate(ctx context.Context, task lib.Task) error
 	// PublishAbort closes a record the consecutive-re-drive cap has decided to
 	// stop driving. It writes status aborted plus the close-out pair vault-cli
 	// requires (aborted_reason and gate_successor) and clears current_job. It
@@ -1382,6 +1400,59 @@ func redriveCapReason(task lib.Task) string {
 	return fmt.Sprintf(
 		"%s last_result_status=%s phase=%s trigger_count=%d",
 		ParkReasonRedriveCap,
+		resultStatus,
+		phase,
+		task.Frontmatter.TriggerCount(),
+	)
+}
+
+// PublishParkCompleteGate escalates a task whose succeeded-Job park vault-api's
+// complete gate refuses. It writes status hold and phase planning plus a
+// "## Parked" body section naming the refusal.
+//
+// It must not release the spawn: returning "spawn allowed" would re-run a task
+// whose Job already succeeded, replacing the republish loop with an unbounded
+// agent re-run loop for uncapped tasks. It must not keep republishing the
+// succeeded park either: its `status: completed` write can never land while the
+// gate is open. status hold is the executor's escalation channel — it leaves the
+// in_progress population so the reconcile stops driving the task, while the
+// record stays open for a human to finish the criteria or the evidence section
+// and resume it. The phase moves to planning in the same write because
+// vault-cli's lint flags hold alongside an active phase.
+func (p *resultPublisher) PublishParkCompleteGate(
+	ctx context.Context,
+	task lib.Task,
+) error {
+	cmd := taskcmd.UpdateFrontmatterCommand{
+		TaskIdentifier: task.TaskIdentifier,
+		TargetVault:    targetVaultFromTask(task),
+		Updates: lib.TaskFrontmatter{
+			"status": string(domain.TaskStatusHold),
+			"phase":  string(domain.TaskPhasePlanning),
+		},
+		Body: &taskcmd.BodySection{
+			Heading: "## Parked",
+			Section: parkSection(completeGateReason(task), "", ""),
+		},
+	}
+	return p.publishRaw(ctx, taskcmd.UpdateFrontmatterCommandOperation, cmd)
+}
+
+// completeGateReason renders the "## Parked" reason line for a complete-gate
+// refusal: the reason token plus the evidence that separates this escalation
+// from the succeeded park and the re-drive-cap park.
+func completeGateReason(task lib.Task) string {
+	resultStatus, ok := task.Frontmatter.String("last_result_status")
+	if !ok || resultStatus == "" {
+		resultStatus = "absent"
+	}
+	phase, ok := task.Frontmatter.String("phase")
+	if !ok || phase == "" {
+		phase = "absent"
+	}
+	return fmt.Sprintf(
+		"%s last_result_status=%s phase=%s trigger_count=%d gate=complete_gate_failed",
+		ParkReasonCompleteGate,
 		resultStatus,
 		phase,
 		task.Frontmatter.TriggerCount(),
