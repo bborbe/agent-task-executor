@@ -354,7 +354,7 @@ again so the pair is never half-held.
 
 A park records why a task stopped being driven, in the same
 `UpdateFrontmatterCommand` as the keys it changes, so the record never shows the
-new state without its reason. There are three park paths, and each writes its
+new state without its reason. There are four park paths, and each writes its
 own reason token:
 
 | Path | Reason token | Written keys | Evidence |
@@ -362,6 +362,7 @@ own reason token:
 | Lost claim | `parked_lost_claim` | `phase: human_review` | The claim key and the previous holder. |
 | Succeeded Job without a phase move | `parked_succeeded` | `status: completed`, `phase: done` | The reason line only. |
 | Re-drive budget spent on a non-`done` result | `parked_redrive_cap` | `status: hold`, `phase: planning` | `last_result_status`, the phase the run never left, and `trigger_count`. |
+| Complete gate refuses the succeeded park | `parked_complete_gate` | `phase: human_review` | `last_result_status`, the phase the run never left, `trigger_count`, and `gate=complete_gate_failed`. |
 
 The first two paths differ in outcome, not just in wording: a lost claim needs a
 human to look at it, while a succeeded Job is finished work. The third is an
@@ -373,6 +374,49 @@ the same write because vault-cli's lint flags `hold` beside an active phase
 (`execution`, `in_progress`, `ai_review`, `human_review`); resuming at planning
 re-scopes `trigger_count`, so a re-armed run starts with a fresh re-drive budget
 rather than the spent one.
+
+### A park the complete gate refuses
+
+A succeeded-Job park can be refused by vault-api's complete gate: the park
+writes `status: completed`, and the gate refuses that write while the task has
+an open `# Success Criteria` box or no `# Results` / `# Pull Requests` evidence
+section (`complete_gate_failed`). The refusal happens on the controller's side
+of the asynchronous command, so the executor never sees it; it only observes
+that the task still reads the succeeded phase past the write-back window.
+
+The executor evaluates the same rule on the task body before publishing
+(`completeGateRefuses`, mirroring vault-api's `completeGateOpen`) and handles an
+open gate in two steps:
+
+1. **Release once.** The first refusal for a success records
+   `event=park_refused_complete_gate` and releases the spawn once
+   (`event=park_released_complete_gate`,
+   `agent_executor_task_events_total{result="park_released_complete_gate"}`) so
+   the agent can re-drive and finish the record itself. The release is recorded
+   in the shared park store keyed by the success completion
+   (`claims/park-released/<taskid>/<phase>/<completed unix>`) so it survives an
+   executor restart and a peer cluster. The same success stays released while
+   its spawn is deferred (for example by the agent's run window).
+2. **Park terminally.** A later success — a re-drive that again succeeded
+   without moving the phase while the gate still refuses — publishes the
+   complete-gate park: `phase: human_review` and a `## Parked` section with
+   reason `parked_complete_gate` and the `gate=complete_gate_failed` evidence
+   (`event=parked_complete_gate`). `human_review` is a terminal phase, so the
+   reconcile never re-spawns the task, and the complete gate only refuses
+   `status: completed`, so it accepts this write.
+
+Releasing on every refusal would re-spawn an already-succeeded task on every
+reconcile pass — an unbounded agent re-run loop for uncapped tasks — and
+republishing the succeeded park would loop forever. A failed release-marker read
+falls back to the per-pod floor; with no floor entry the state is unknown and the
+pass is held without publishing anything (neither a release nor a terminal park)
+until the next pass reads the store again. The same-success comparison is in
+whole seconds because the shared marker stores the completion as unix seconds.
+A park whose body the gate accepts is still re-published on the never-landed
+path, and the `parked_redrive_cap` park is not checked because it already writes
+`status: hold`. An empty task body is treated as unknown rather than open — the
+task view drops the body of a terminal or foreign-vault task — so the existing
+publish-and-retry behaviour is kept.
 
 The lost-claim park fires when this executor takes over an expired claim, the
 task's Config forbids a rerun (`rerunOnLostClaim: false`), and the displaced

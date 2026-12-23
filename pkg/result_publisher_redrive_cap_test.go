@@ -124,3 +124,54 @@ var _ = Describe("PublishParkRedriveCap", func() {
 		},
 	)
 })
+
+var _ = Describe("PublishParkCompleteGate", func() {
+	It(
+		"escalates to status hold and names the complete-gate refusal, never closing the record",
+		func() {
+			// The complete gate refuses the park's status: completed write while an
+			// open Success Criteria box or a missing # Results section exists, so the
+			// park can never land. The escalation writes phase human_review — a
+			// terminal phase, so the reconcile never re-spawns the task — and leaves
+			// status untouched: the complete gate only refuses `status: completed`, so
+			// it accepts this write.
+			f := newRedriveCapFixture()
+			task := lib.Task{
+				TaskIdentifier: lib.TaskIdentifier("test-task-complete-gate"),
+				Frontmatter: lib.TaskFrontmatter{
+					"status":             "in_progress",
+					"phase":              "execution",
+					"assignee":           "claude",
+					"current_job":        "job-1",
+					"target_vault":       "work",
+					"last_result_status": "done",
+					"trigger_count":      3,
+				},
+			}
+			Expect(f.pub.PublishParkCompleteGate(f.ctx, task)).To(Succeed())
+
+			Expect(f.producer.messages).To(HaveLen(1))
+			_, cmd := decodeUpdateFrontmatterCommand(f.producer.messages[0])
+
+			Expect(cmd.Updates).To(HaveLen(1))
+			Expect(cmd.Updates["phase"]).To(Equal("human_review"))
+			Expect(cmd.Updates).NotTo(HaveKey("status"))
+			Expect(cmd.Updates).NotTo(HaveKey("assignee"))
+			Expect(cmd.Updates).NotTo(HaveKey("current_job"))
+
+			Expect(cmd.Body).NotTo(BeNil())
+			Expect(cmd.Body.Heading).To(Equal("## Parked"))
+			Expect(cmd.Body.Section).To(ContainSubstring("parked_complete_gate"))
+			Expect(cmd.Body.Section).To(ContainSubstring("last_result_status=done"))
+			Expect(cmd.Body.Section).To(ContainSubstring("phase=execution"))
+			Expect(cmd.Body.Section).To(ContainSubstring("trigger_count=3"))
+			Expect(cmd.Body.Section).To(ContainSubstring("gate=complete_gate_failed"))
+			// The succeeded park's bare token would read as finished work, which
+			// the complete gate refused to record.
+			Expect(
+				cmd.Body.Section,
+			).NotTo(Equal("## Parked\n\n- **Reason:** parked_succeeded\n"))
+			Expect(cmd.Validate(f.ctx)).To(Succeed())
+		},
+	)
+})

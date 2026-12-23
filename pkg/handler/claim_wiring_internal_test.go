@@ -311,6 +311,9 @@ type parkRecordingPublisher struct {
 	// parkedRedriveCap records the cap-exhausted parks, which stay open: the
 	// work did not finish, so they must never be recorded as succeeded.
 	parkedRedriveCap []lib.Task
+	// parkedCompleteGate records the complete-gate escalation parks, which
+	// write status hold for a park the complete gate refuses.
+	parkedCompleteGate []lib.Task
 	// failParkSucceeded makes every succeeded-Job park fail, so a spec can pin
 	// the log-and-continue branch.
 	failParkSucceeded bool
@@ -356,6 +359,19 @@ func (s *parkRecordingPublisher) PublishParkRedriveCap(
 		return stderrors.New("publish failed")
 	}
 	s.parkedRedriveCap = append(s.parkedRedriveCap, task)
+	return nil
+}
+
+// PublishParkCompleteGate records the complete-gate escalation park, which
+// writes status hold and must not be conflated with the succeeded park.
+func (s *parkRecordingPublisher) PublishParkCompleteGate(
+	_ context.Context,
+	task lib.Task,
+) error {
+	if s.failParkSucceeded {
+		return stderrors.New("publish failed")
+	}
+	s.parkedCompleteGate = append(s.parkedCompleteGate, task)
 	return nil
 }
 

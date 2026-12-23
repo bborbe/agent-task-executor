@@ -579,6 +579,13 @@ func (f *fakeResultPublisher) PublishParkRedriveCap(
 	return nil
 }
 
+func (f *fakeResultPublisher) PublishParkCompleteGate(
+	ctx context.Context,
+	task lib.Task,
+) error {
+	return nil
+}
+
 func (f *fakeResultPublisher) PublishQueueEntry(
 	ctx context.Context,
 	task lib.Task,
