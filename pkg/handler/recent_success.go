@@ -114,13 +114,16 @@ func (h *taskEventHandler) recentlySucceeded(ctx context.Context, task lib.Task)
 }
 
 // LastSuccess implements pkg.SuccessLookup: the task's latest successful Job at
-// phase, from memory and the shared success store.
-func (h *taskEventHandler) LastSuccess(
-	ctx context.Context,
-	task lib.Task,
-	phase string,
-) (pkg.SucceededJob, bool) {
-	return h.lastSuccess(ctx, task, phase)
+// the phase its Job was spawned for (spawnPhase), from memory and the shared
+// success store.
+func (h *taskEventHandler) LastSuccess(ctx context.Context, task lib.Task) (pkg.SucceededJob, bool) {
+	return h.lastSuccess(ctx, task, spawnPhase(task))
+}
+
+// SpawnPhase implements pkg.SuccessLookup: the phase the task's current Job was
+// spawned for, read from trigger_scope by spawnPhase.
+func (h *taskEventHandler) SpawnPhase(task lib.Task) string {
+	return spawnPhase(task)
 }
 
 // lastSuccess returns the task's latest successful Job at phase.

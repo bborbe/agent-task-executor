@@ -357,7 +357,7 @@ func TestAcquireSpawnClaimTakeoverExpired(t *testing.T) {
 	ctx := context.Background()
 	client := takeoverClient(takeoverClaimRef(
 		"expired-sha",
-		stdtime.Now().UTC().Add(-31*stdtime.Second),
+		stdtime.Now().UTC().Add(-stdtime.Duration(claim.TakeoverGrace)-stdtime.Second),
 	))
 	h := newGateHandler(pkg.ClaimModeOn, client)
 	before := snapshotGateClaims()
@@ -441,7 +441,7 @@ func TestAcquireSpawnClaimTakeoverRaceLost(t *testing.T) {
 		list: func(context.Context, string) ([]claim.ClaimRef, error) {
 			return []claim.ClaimRef{takeoverClaimRef(
 				"expired-sha",
-				stdtime.Now().UTC().Add(-31*stdtime.Second),
+				stdtime.Now().UTC().Add(-stdtime.Duration(claim.TakeoverGrace)-stdtime.Second),
 			)}, nil
 		},
 	}
@@ -476,7 +476,7 @@ func TestAcquireSpawnClaimTakeoverError(t *testing.T) {
 			list: func(context.Context, string) ([]claim.ClaimRef, error) {
 				return []claim.ClaimRef{takeoverClaimRef(
 					"expired-sha",
-					stdtime.Now().UTC().Add(-31*stdtime.Second),
+					stdtime.Now().UTC().Add(-stdtime.Duration(claim.TakeoverGrace)-stdtime.Second),
 				)}, nil
 			},
 		}
@@ -504,7 +504,7 @@ func TestAcquireSpawnClaimTakeoverExpiredInShadow(t *testing.T) {
 	ctx := context.Background()
 	client := takeoverClient(takeoverClaimRef(
 		"expired-sha",
-		stdtime.Now().UTC().Add(-31*stdtime.Second),
+		stdtime.Now().UTC().Add(-stdtime.Duration(claim.TakeoverGrace)-stdtime.Second),
 	))
 	h := newGateHandler(pkg.ClaimModeShadow, client)
 	before := snapshotGateClaims()

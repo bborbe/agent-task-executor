@@ -487,7 +487,7 @@ var _ = Describe("claim gate", func() {
 		key := claimKeyFor(task)
 		harness.client.PutStub = conflictOnCreate()
 		harness.client.ListReturns([]claim.ClaimRef{
-			listedClaimRef(key, "expired-sha", time.Now().UTC().Add(-31*time.Second)),
+			listedClaimRef(key, "expired-sha", time.Now().UTC().Add(-time.Duration(claim.TakeoverGrace)-time.Second)),
 		}, nil)
 		before := snapshotClaims()
 
@@ -522,7 +522,7 @@ var _ = Describe("claim gate", func() {
 		key := claimKeyFor(task)
 		harness.client.PutStub = conflictOnCreate()
 		harness.client.ListReturns([]claim.ClaimRef{
-			listedClaimRef(key, "expired-sha", time.Now().UTC().Add(-31*time.Second)),
+			listedClaimRef(key, "expired-sha", time.Now().UTC().Add(-time.Duration(claim.TakeoverGrace)-time.Second)),
 		}, nil)
 		before := snapshotClaims()
 
@@ -569,7 +569,7 @@ var _ = Describe("claim gate", func() {
 			listedClaimRefSpawnedAt(
 				key,
 				"expired-sha",
-				time.Now().UTC().Add(-31*time.Second),
+				time.Now().UTC().Add(-time.Duration(claim.TakeoverGrace)-time.Second),
 				"2026-11-20T10:00:00Z",
 			),
 		}, nil)

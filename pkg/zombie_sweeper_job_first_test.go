@@ -28,11 +28,16 @@ import (
 )
 
 type fakeSuccessLookup struct {
-	ok bool
+	ok         bool
+	spawnPhase string
 }
 
-func (f *fakeSuccessLookup) LastSuccess(context.Context, lib.Task, string) (pkg.SucceededJob, bool) {
+func (f *fakeSuccessLookup) LastSuccess(context.Context, lib.Task) (pkg.SucceededJob, bool) {
 	return pkg.SucceededJob{}, f.ok
+}
+
+func (f *fakeSuccessLookup) SpawnPhase(lib.Task) string {
+	return f.spawnPhase
 }
 
 func ptrInt32(v int32) *int32 { return &v }
@@ -209,6 +214,7 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 	})
 
 	It("does not call a gone Job lost when the task advanced past the spawned phase with a result", func() {
+		successLookup.spawnPhase = "planning"
 		task.Frontmatter["trigger_scope"] = "planning:abc123"
 		task.Frontmatter["phase"] = "done"
 		task.Frontmatter["last_result_status"] = "done"
@@ -226,6 +232,7 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 	It("still calls a gone Job lost when last_result_status is left over from an earlier run", func() {
 		// Same phase as the spawn (trigger_scope): the status belongs to an
 		// earlier run, not to this Job.
+		successLookup.spawnPhase = "planning"
 		task.Frontmatter["trigger_scope"] = "planning:abc123"
 		task.Frontmatter["phase"] = "planning"
 		task.Frontmatter["last_result_status"] = "done"

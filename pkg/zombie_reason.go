@@ -33,6 +33,16 @@ const (
 	// deadline is only what finally gave up on it. The formatted form is
 	// "pod_never_started (<waiting reason>)".
 	ZombieReasonPodNeverStarted ZombieReason = "pod_never_started"
+	// ZombieReasonClaimFenced is published when the lease manager stopped a
+	// running Job because the claim could not be renewed and its fence fired.
+	// It is an infrastructure stop, not a crash: it never arms max_triggers,
+	// never increments trigger_count and never counts toward the re-drive cap.
+	ZombieReasonClaimFenced ZombieReason = "claim_fenced"
+	// ZombieReasonClaimLost is published when the lease manager stopped a
+	// running Job because its claim was taken over or vanished. Like
+	// claim_fenced it is an infrastructure stop and does not count toward the
+	// trigger cap.
+	ZombieReasonClaimLost ZombieReason = "claim_lost"
 )
 
 // zombieReasonValues is the closed vocabulary as a slice, so ParseZombieReason
@@ -49,6 +59,8 @@ var zombieReasonValues = []ZombieReason{
 	ZombieReasonTypeMismatch,
 	ZombieReasonPodOOMKilled,
 	ZombieReasonPodNeverStarted,
+	ZombieReasonClaimFenced,
+	ZombieReasonClaimLost,
 }
 
 // jobFailedConditionAliases maps the Kubernetes JobFailed condition reasons the

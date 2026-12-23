@@ -25,6 +25,13 @@ const (
 	// executor cluster name: the lease manager's recovery and fence compare on
 	// the cluster field.
 	SuccessRecordCluster = "success-record"
+	// RunFailurePrefix is the frozen key prefix of every run-failure record.
+	// Changing it strands every existing record.
+	RunFailurePrefix = "claims/run-failure/"
+	// RunFailureCluster is the sentinel cluster field on every run-failure ref.
+	// git-rest refuses an empty cluster, and this value must never equal a real
+	// executor cluster name.
+	RunFailureCluster = "run-failure-record"
 )
 
 // SuccessStore persists the latest successful Job of a task per phase in the
@@ -66,6 +73,15 @@ type SuccessStore interface {
 	// success. The key carries the completion second, so the second write is a
 	// conflict that means "already recorded".
 	Record(ctx context.Context, taskID string, phase string, completedAt libtime.DateTime) error
+	// RecordFailure records that a run for taskID ended without a result at
+	// failedAt, superseding every older success record of the task: the older
+	// successes are deleted and a read treats them as gone even if a delete
+	// raced, so an older success cannot be republished as this run's result. A
+	// later success supersedes the failure.
+	//
+	// Recording the same failure second twice is not an error, so a retried
+	// write is idempotent.
+	RecordFailure(ctx context.Context, taskID string, failedAt libtime.DateTime) error
 	// Lookup returns the completion time recorded for taskID at phase. A record
 	// at another phase is not returned: the caller's guard is scoped by phase,
 	// and a success at a phase the task has left says nothing about this one.
@@ -115,6 +131,23 @@ func parseSuccessRef(ref string) (taskID string, phase string, at libtime.DateTi
 		return "", "", libtime.DateTime{}, false
 	}
 	return parts[2], parts[3], libtime.DateTime(time.Unix(unix, 0).UTC()), true
+}
+
+// parseRunFailureRef parses a full run-failure ref
+// ("refs/claims/run-failure/<taskid>/<unix>"). ok is false for any key that is
+// not exactly four segments under the frozen prefix, or whose last segment is
+// not a positive integer.
+func parseRunFailureRef(ref string) (taskID string, at libtime.DateTime, ok bool) {
+	key := strings.TrimPrefix(ref, "refs/")
+	parts := strings.Split(key, "/")
+	if len(parts) != 4 || parts[0] != "claims" || parts[1] != "run-failure" {
+		return "", libtime.DateTime{}, false
+	}
+	unix, err := strconv.ParseInt(parts[3], 10, 64)
+	if err != nil || unix < 1 {
+		return "", libtime.DateTime{}, false
+	}
+	return parts[2], libtime.DateTime(time.Unix(unix, 0).UTC()), true
 }
 
 // successRefExpired reports whether ref's lease has passed at now, i.e. whether
@@ -182,7 +215,49 @@ func (s *successStore) Record(
 	return nil
 }
 
-// Lookup returns the latest live record of taskID at phase.
+// RecordFailure records that a run for taskID ended without a result at
+// failedAt and supersedes every older success record of the task.
+//
+// The failure is written to the shared store rather than only to the task page
+// because the store is what every reconcile pass and every peer reads: a fence
+// happens when the claim store is failing, so the write is retried by the
+// caller until it lands, and the read side ignores any success older than the
+// failure even if a delete raced.
+func (s *successStore) RecordFailure(
+	ctx context.Context,
+	taskID string,
+	failedAt libtime.DateTime,
+) error {
+	if err := validateClaimComponent(ctx, "task id", taskID); err != nil {
+		return err
+	}
+	key := RunFailurePrefix + taskID + "/" + strconv.FormatInt(failedAt.Time().Unix(), 10)
+	_, err := s.refClient.Put(
+		ctx,
+		key,
+		"",
+		RunFailureCluster,
+		taskID,
+		failedAt.Add(s.retention),
+	)
+	if err != nil {
+		if !stderrors.Is(err, ErrLeaseConflict) {
+			return errors.Wrapf(ctx, err, "record run failure for task %s", taskID)
+		}
+		glog.V(3).Infof(
+			"event=run_failure_record_exists task=%s failed=%s",
+			taskID,
+			failedAt.Time().UTC().Format(time.RFC3339),
+		)
+	}
+	s.pruneOlderSuccesses(ctx, taskID, failedAt, "")
+	s.pruneOlderRunFailures(ctx, taskID, failedAt)
+	return nil
+}
+
+// Lookup returns the latest live record of taskID at phase. A success no newer
+// than the task's latest live run-failure record is not returned: that failure
+// belongs to a later run, so the older success is not this task's outcome.
 func (s *successStore) Lookup(
 	ctx context.Context,
 	taskID string,
@@ -215,6 +290,45 @@ func (s *successStore) Lookup(
 			found = true
 		}
 	}
+	if !found {
+		return libtime.DateTime{}, false, nil
+	}
+	failureAt, hasFailure, err := s.latestFailure(ctx, taskID)
+	if err != nil {
+		return libtime.DateTime{}, false, err
+	}
+	if hasFailure && !latest.Time().After(failureAt.Time()) {
+		return libtime.DateTime{}, false, nil
+	}
+	return latest, true, nil
+}
+
+// latestFailure returns the latest live run-failure instant recorded for
+// taskID, and whether one exists.
+func (s *successStore) latestFailure(
+	ctx context.Context,
+	taskID string,
+) (libtime.DateTime, bool, error) {
+	refs, err := redriveListForTask(ctx, s.refClient, RunFailurePrefix, taskID)
+	if err != nil {
+		return libtime.DateTime{}, false, err
+	}
+	now := s.currentDateTime.Now()
+	var latest libtime.DateTime
+	found := false
+	for _, ref := range refs {
+		refTaskID, at, ok := parseRunFailureRef(ref.Ref)
+		if !ok || refTaskID != taskID {
+			continue
+		}
+		if successRefExpired(ctx, now, ref) {
+			continue
+		}
+		if !found || at.Time().After(latest.Time()) {
+			latest = at
+			found = true
+		}
+	}
 	return latest, found, nil
 }
 
@@ -234,9 +348,13 @@ func (s *successStore) Snapshot(
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "list all success records")
 	}
+	failures, err := s.latestFailures(ctx)
+	if err != nil {
+		return nil, errors.Wrapf(ctx, err, "list all run-failure records")
+	}
 	records := make(map[string]map[string]libtime.DateTime, len(refs))
 	// No ctx.Done() check in this loop, for the same reason Count and the streak
-	// Snapshot have none: refs is already in memory from the one list above, and
+	// Snapshot have none: refs is already in memory from the lists above, and
 	// folding it is pure CPU over a bounded slice.
 	now := s.currentDateTime.Now()
 	for _, ref := range refs {
@@ -245,6 +363,10 @@ func (s *successStore) Snapshot(
 			continue
 		}
 		if successRefExpired(ctx, now, ref) {
+			continue
+		}
+		if failureAt, failed := failures[taskID]; failed &&
+			!at.Time().After(failureAt.Time()) {
 			continue
 		}
 		phases, found := records[taskID]
@@ -257,6 +379,32 @@ func (s *successStore) Snapshot(
 		}
 	}
 	return records, nil
+}
+
+// latestFailures returns every live run-failure record's latest instant, from
+// one list call over the failure prefix.
+func (s *successStore) latestFailures(
+	ctx context.Context,
+) (map[string]libtime.DateTime, error) {
+	refs, err := s.refClient.List(ctx, RunFailurePrefix)
+	if err != nil {
+		return nil, err
+	}
+	now := s.currentDateTime.Now()
+	failures := make(map[string]libtime.DateTime, len(refs))
+	for _, ref := range refs {
+		taskID, at, ok := parseRunFailureRef(ref.Ref)
+		if !ok {
+			continue
+		}
+		if successRefExpired(ctx, now, ref) {
+			continue
+		}
+		if prev, exists := failures[taskID]; !exists || at.Time().After(prev.Time()) {
+			failures[taskID] = at
+		}
+	}
+	return failures, nil
 }
 
 // keepOnly removes the records of taskID that `keep` supersedes, so the task
@@ -285,6 +433,18 @@ func (s *successStore) keepOnly(ctx context.Context, taskID string, keep string)
 	if !keepOK {
 		return
 	}
+	s.pruneOlderSuccesses(ctx, taskID, keepAt, keep)
+	s.pruneOlderRunFailures(ctx, taskID, keepAt)
+}
+
+// pruneOlderSuccesses deletes the task's success refs strictly older than
+// keepAt, except keepRef (the ref just written).
+func (s *successStore) pruneOlderSuccesses(
+	ctx context.Context,
+	taskID string,
+	keepAt libtime.DateTime,
+	keepRef string,
+) {
 	refs, err := redriveListForTask(ctx, s.refClient, SuccessRecordPrefix, taskID)
 	if err != nil {
 		glog.Warningf(
@@ -297,12 +457,38 @@ func (s *successStore) keepOnly(ctx context.Context, taskID string, keep string)
 		if !ok || refTaskID != taskID {
 			continue
 		}
-		if strings.TrimPrefix(ref.Ref, "refs/") == keep {
+		if keepRef != "" && strings.TrimPrefix(ref.Ref, "refs/") == keepRef {
 			continue
 		}
 		if !refAt.Time().Before(keepAt.Time()) {
 			continue
 		}
 		redriveDeleteRef(ctx, s.refClient, "success_record_prune_failed", taskID, ref)
+	}
+}
+
+// pruneOlderRunFailures deletes the task's run-failure refs strictly older than
+// keepAt, so a task holds at most one failure record.
+func (s *successStore) pruneOlderRunFailures(
+	ctx context.Context,
+	taskID string,
+	keepAt libtime.DateTime,
+) {
+	refs, err := redriveListForTask(ctx, s.refClient, RunFailurePrefix, taskID)
+	if err != nil {
+		glog.Warningf(
+			"event=run_failure_prune_failed task=%s error=%v", taskID, err,
+		)
+		return
+	}
+	for _, ref := range refs {
+		refTaskID, refAt, ok := parseRunFailureRef(ref.Ref)
+		if !ok || refTaskID != taskID {
+			continue
+		}
+		if !refAt.Time().Before(keepAt.Time()) {
+			continue
+		}
+		redriveDeleteRef(ctx, s.refClient, "run_failure_prune_failed", taskID, ref)
 	}
 }

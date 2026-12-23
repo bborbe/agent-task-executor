@@ -31,6 +31,8 @@ var _ = Describe("ZombieReason", func() {
 			Entry("type_mismatch", pkg.ZombieReasonTypeMismatch),
 			Entry("pod_oom_killed", pkg.ZombieReasonPodOOMKilled),
 			Entry("pod_never_started", pkg.ZombieReasonPodNeverStarted),
+			Entry("claim_fenced", pkg.ZombieReasonClaimFenced),
+			Entry("claim_lost", pkg.ZombieReasonClaimLost),
 		)
 
 		It("parses the formatted backoffFailureReason form up to the first space", func() {
@@ -83,6 +85,12 @@ var _ = Describe("ZombieReason", func() {
 		})
 		It("returns pod_never_started for ZombieReasonPodNeverStarted", func() {
 			Expect(pkg.ZombieReasonPodNeverStarted.String()).To(Equal("pod_never_started"))
+		})
+		It("returns claim_fenced for ZombieReasonClaimFenced", func() {
+			Expect(pkg.ZombieReasonClaimFenced.String()).To(Equal("claim_fenced"))
+		})
+		It("returns claim_lost for ZombieReasonClaimLost", func() {
+			Expect(pkg.ZombieReasonClaimLost.String()).To(Equal("claim_lost"))
 		})
 	})
 })

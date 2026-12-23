@@ -6,7 +6,6 @@ package pkg
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	lib "github.com/bborbe/agent"
@@ -46,7 +45,10 @@ type ZombieSweeper interface {
 // sweeper consults when a Job is already gone: a gone Job with a success record
 // is a finished run, not a lost watch.
 type SuccessLookup interface {
-	LastSuccess(ctx context.Context, task lib.Task, phase string) (SucceededJob, bool)
+	LastSuccess(ctx context.Context, task lib.Task) (SucceededJob, bool)
+	// SpawnPhase returns the phase the task's current Job was spawned for,
+	// read from trigger_scope (the handler's spawnPhase).
+	SpawnPhase(task lib.Task) string
 }
 
 // ZombieSweeperOption configures a ZombieSweeper.
@@ -325,9 +327,8 @@ func (s *zombieSweeper) jobEndedWithResult(
 		s.clearCurrentJob(ctx, task, taskID, jobName)
 		return true
 	}
-	spawnPhase := s.spawnPhase(task)
 	if s.successLookup != nil {
-		if _, ok := s.successLookup.LastSuccess(ctx, task, spawnPhase); ok {
+		if _, ok := s.successLookup.LastSuccess(ctx, task); ok {
 			s.clearCurrentJob(ctx, task, taskID, jobName)
 			return true
 		}
@@ -347,21 +348,15 @@ func (s *zombieSweeper) jobEndedWithResult(
 	return false
 }
 
-// spawnPhase returns the phase the task's current Job was spawned for, read
-// from trigger_scope ("phase:ref"), else the task's current phase.
-func (s *zombieSweeper) spawnPhase(task lib.Task) string {
-	if scope, ok := task.Frontmatter.String("trigger_scope"); ok && scope != "" {
-		if idx := strings.IndexByte(scope, ':'); idx > 0 {
-			return scope[:idx]
-		}
-	}
-	return taskPhaseString(task)
-}
-
 // phaseAdvanced reports whether the task's phase moved past the phase its Job
 // was spawned for — the sign that the agent delivered a result for this run.
+// The spawn phase comes from the handler's spawnPhase (trigger_scope), so the
+// sweeper keeps no second copy of that rule.
 func (s *zombieSweeper) phaseAdvanced(task lib.Task) bool {
-	return taskPhaseString(task) != s.spawnPhase(task)
+	if s.successLookup == nil {
+		return false
+	}
+	return taskPhaseString(task) != s.successLookup.SpawnPhase(task)
 }
 
 // taskPhaseString returns the task's current phase, or "" when it carries none.
