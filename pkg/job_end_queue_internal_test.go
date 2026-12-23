@@ -257,7 +257,6 @@ func TestJobEndRetriesAFailedSuccessRecordUntilTheStoreRecovers(t *testing.T) {
 	}
 }
 
-
 func TestJobEndQueueDeliversDifferentKeysInParallel(t *testing.T) {
 	q := newJobEndQueue()
 	for i := 0; i < 4; i++ {
