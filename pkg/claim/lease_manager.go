@@ -536,6 +536,12 @@ func (m *leaseManager) heldKeys() []string {
 
 // requestDeadline is now+RequestTimeout, capped at the earliest fenceAt of the
 // held claims so no fence is delayed by a hanging request.
+//
+// A claim whose fence point has already passed is ignored: its fence is either
+// evaluated before any request, or — when its key is busy and the fence was
+// skipped this tick — handled by the operation holding that key. Keeping a past
+// fenceAt in the cap would make every request of this tick already expired,
+// stalling the renewals of all other held claims behind one busy claim.
 func (m *leaseManager) requestDeadline(now libtime.DateTime) libtime.DateTime {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -547,6 +553,9 @@ func (m *leaseManager) requestDeadline(now libtime.DateTime) libtime.DateTime {
 			continue
 		}
 		at := fenceAt(held.leaseUntil)
+		if !now.Before(at) {
+			continue
+		}
 		if !found || at.Before(earliest) {
 			earliest = at
 			found = true

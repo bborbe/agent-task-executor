@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -80,15 +81,31 @@ var _ = Describe("VaultAPIIndexClient", func() {
 				`"total":3,"warnings":2,"index_age_seconds":42}`
 		})
 
-		It("issues one unfiltered GET to the task index", func() {
+		It("issues one GET to the task index selecting exactly the three index fields", func() {
 			_, err := client.Read(ctx)
 			Expect(err).To(Succeed())
 			Expect(requestCount).To(Equal(1))
 			Expect(lastMethod).To(Equal(http.MethodGet))
 			Expect(lastPath).To(Equal("/api/v1/tasks"))
 			// A cluster= filter would omit files with no cluster frontmatter and
-			// manufacture absent divergences, so the request must carry no query.
-			Expect(lastQuery).To(Equal(""))
+			// manufacture absent divergences, so the only query parameter is the
+			// fields projection, naming exactly id, status and phase.
+			Expect(lastQuery).To(Equal("fields=id%2Cstatus%2Cphase"))
+			query, err := url.ParseQuery(lastQuery)
+			Expect(err).To(Succeed())
+			Expect(query).To(HaveLen(1))
+			Expect(query["fields"]).To(Equal([]string{"id,status,phase"}))
+		})
+
+		It("decodes a non-empty id, status and phase for every row", func() {
+			index, err := client.Read(ctx)
+			Expect(err).To(Succeed())
+			Expect(index.Items).To(HaveLen(3))
+			for _, item := range index.Items {
+				Expect(item.ID).NotTo(BeEmpty())
+				Expect(item.Status).NotTo(BeEmpty())
+				Expect(item.Phase).NotTo(BeEmpty())
+			}
 		})
 
 		It("sends the gateway headers", func() {

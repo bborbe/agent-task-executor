@@ -105,11 +105,19 @@ type taskIndexResponseBody struct {
 	IndexAgeSeconds *int            `json:"index_age_seconds"`
 }
 
+// indexFields is the projection the index read asks vault-api for: every row of
+// the list, narrowed to the three fields TaskIndexItem decodes. A projection
+// changes only the row shape, never the row set, so it cannot manufacture the
+// absent divergences a filter would.
+const indexFields = "id,status,phase"
+
 // Read fetches the whole task index in one call.
 //
-// The request is deliberately unfiltered: a cluster= filter omits files with no
-// cluster frontmatter, which manufactures absent divergences for exactly the
-// tasks most likely to be stale.
+// The request carries a fields projection and is otherwise unfiltered: a
+// cluster= filter omits files with no cluster frontmatter, which manufactures
+// absent divergences for exactly the tasks most likely to be stale. The
+// projection keeps every row and only drops the fields the index does not
+// read, so a full vault list stays under maxIndexResponseBytes.
 func (c *vaultAPIIndexClient) Read(ctx context.Context) (*TaskIndex, error) {
 	if c.baseURL == "" {
 		return nil, errors.Errorf(ctx, "vault-api task index: base URL is empty")
@@ -117,7 +125,14 @@ func (c *vaultAPIIndexClient) Read(ctx context.Context) (*TaskIndex, error) {
 	ctx, cancel := context.WithTimeout(ctx, RequestTimeout.Duration())
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/tasks", nil)
+	query := url.Values{}
+	query.Set("fields", indexFields)
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodGet,
+		c.baseURL+"/api/v1/tasks?"+query.Encode(),
+		nil,
+	)
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "create vault-api task index request")
 	}
