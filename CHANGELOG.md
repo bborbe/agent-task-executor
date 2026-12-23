@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: stop the `park_succeeded` republish loop when vault-api's complete gate refuses the park's `status: completed` write. The park is published asynchronously and the executor never saw the `complete_gate_failed` refusal (an open `# Success Criteria` box or no `# Results` / `# Pull Requests` evidence section), so past the write-back window it republished the same park every ~15 min and held the spawn forever (measured 2026-12-23 on nuke dev: `event=park_republished` for `Prototype Multi GoldSilver 1-2-3 Pattern 15min` and `Prototype Multi FXMajors 3DayHigh Fade 5DayHold Daily`). `publishPark` now evaluates the same complete-gate rule on the task body before publishing, records the terminal refusal once per success (`event=park_refused_complete_gate`, `agent_executor_task_events_total{result="park_refused_complete_gate"}`) and releases the spawn instead of republishing.
+
 ## v0.73.4
 
 - fix: write each shared park-landed marker once per pod instead of on every reconcile pass. `TaskStore` remembered only one landed completion per task, so a terminal task with several shared markers overwrote its own memory and wrote all of them again (measured on nuke prod 2026-12-22: 119 failed writes in 30 min from 6 tasks, one task writing 8 markers 6 times each). `pkg/task_store.go` now keeps every landed completion of a task, and `noteParkLanded` checks its 5 s budget before each marker, so one task with many markers can no longer overrun it (nuke prod, 22:00Z to 22:20Z the same day: each pass spent 12 to 20 s on these writes, and 14 of 14 passes aborted with at most one of 57 candidates evaluated). A successful write logs `event=park_landed_marker_written`, and both outcomes carry `marker=<ref>`.

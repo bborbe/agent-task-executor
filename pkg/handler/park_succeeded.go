@@ -298,6 +298,15 @@ func (h *taskEventHandler) publishPark(
 		}
 		republished = true
 	}
+	// A park whose `status: completed` write the complete gate refuses can never
+	// land. Record the terminal refusal once and release the spawn instead of
+	// republishing the park every grace period forever. The redrive-cap park
+	// writes status: hold, which the complete gate accepts, so only the
+	// succeeded park is checked.
+	if !parkedAtCap && completeGateRefuses(current.Content) {
+		h.recordParkRefused(task, succeeded, elapsed)
+		return false
+	}
 	var publishErr error
 	if parkedAtCap {
 		publishErr = h.resultPublisher.PublishParkRedriveCap(ctx, current)
@@ -339,6 +348,28 @@ func (h *taskEventHandler) publishPark(
 	// from an operator re-arming the task to the same phase.
 	h.markParkPublished(ctx, task.TaskIdentifier, succeeded.Phase, succeeded.CompletedAt, now)
 	return true
+}
+
+// recordParkRefused records that vault-api's complete gate refuses the park's
+// `status: completed` write for this success, once per success, and counts it.
+// The refusal is terminal for the park: the write cannot land while the gate is
+// open, so the caller releases the spawn rather than republishing.
+func (h *taskEventHandler) recordParkRefused(
+	task lib.Task,
+	succeeded pkg.SucceededJob,
+	elapsed time.Duration,
+) {
+	if h.taskStore.ParkRefused(task.TaskIdentifier, succeeded.CompletedAt) {
+		return
+	}
+	h.taskStore.MarkParkRefused(task.TaskIdentifier, succeeded.CompletedAt)
+	glog.Infof(
+		"event=park_refused_complete_gate task=%s phase=%s elapsed=%.0fs reason=complete_gate_failed",
+		task.TaskIdentifier,
+		succeeded.Phase,
+		elapsed.Seconds(),
+	)
+	metrics.TaskEventsTotal.WithLabelValues("park_refused_complete_gate").Inc()
 }
 
 // ownedTasksNotingParkLanded filters the pass snapshot to this executor's vault

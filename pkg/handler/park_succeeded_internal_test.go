@@ -10,6 +10,9 @@ import (
 	"time"
 
 	lib "github.com/bborbe/agent"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/bborbe/agent-task-executor/pkg/metrics"
 )
 
 // parkFixture builds a handler whose view holds the task, a recording publisher,
@@ -412,10 +415,15 @@ func TestParkSucceededWithoutPhaseMoveLetsAReArmSpawnOnceTheWindowHasPassed(t *t
 
 // A park published past its write-back window that was never observed landed
 // did not land — even when the task body carries the "## Parked" section. The
-// controller writes the body before the frontmatter patch, so a refused patch
-// (vault-api complete gate: no `# Results` section) leaves the section behind on
-// a task still at the succeeded phase. That is not an operator re-arm: re-publish
-// the park and hold the spawn instead of admitting a re-run every grace period.
+// controller writes the body before the frontmatter patch, so a lost patch
+// leaves the section behind on a task still at the succeeded phase. That is not
+// an operator re-arm: re-publish the park and hold the spawn instead of admitting
+// a re-run every grace period.
+//
+// The body carries a closed complete gate (every Success Criteria box ticked and
+// a # Results section), so the park's status: completed write can land once the
+// write-back is retried. A body the complete gate refuses is the terminal case
+// pinned by TestParkSucceededWithoutPhaseMoveRefusesATerminalParkWhenTheCompleteGateIsOpen.
 //
 // Measured 2026-12-20 on vault-api-openclaw: the park's `status: completed` was
 // refused by the complete gate, the body landed with `## Parked / parked_succeeded`
@@ -427,9 +435,7 @@ func TestParkSucceededWithoutPhaseMoveRepublishesWhenTheParkNeverLanded(t *testi
 	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", completedAt)
 	h.taskStore.MarkParkPublished(task.TaskIdentifier, completedAt, now.Add(-longAgo))
 	// The body carries the parked section the controller's body write left behind.
-	task.Content = lib.TaskContent(
-		"Tags: [[Task]]\n\n## Parked\n\n- **Reason:** parked_succeeded\n",
-	)
+	task.Content = lib.TaskContent(closedGateBody)
 	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
 
 	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
@@ -448,6 +454,113 @@ func TestParkSucceededWithoutPhaseMoveRepublishesWhenTheParkNeverLanded(t *testi
 	}
 	if got := len(publisher.parkedSucceeded); got != 1 {
 		t.Fatalf("park count = %d; want 1 (no second re-publish inside the window)", got)
+	}
+}
+
+// closedGateBody is a task body whose complete gate is closed: every Success
+// Criteria box is ticked and a # Results evidence section is present, so the
+// park's `status: completed` write lands.
+const closedGateBody = "Tags: [[Task]]\n\n" +
+	"# Success Criteria\n\n- [x] the run leaves a result\n\n" +
+	"# Results\n\nok\n"
+
+// openGateBody is a task body whose complete gate is open: an unticked Success
+// Criteria box and no # Results / # Pull Requests evidence section, so vault-api
+// refuses the park's `status: completed` write with complete_gate_failed.
+const openGateBody = "Tags: [[Task]]\n\n" +
+	"# Success Criteria\n\n- [ ] the run leaves a result\n\n" +
+	"# Tasks\n\n- [ ] run\n"
+
+// TestParkSucceededWithoutPhaseMoveRefusesATerminalParkWhenTheCompleteGateIsOpen
+// pins the fix for the republish loop: when vault-api's complete gate refuses
+// the park's `status: completed` write (an open Success Criteria box or no
+// # Results / # Pull Requests section), the executor records the terminal
+// refusal once and releases the spawn instead of republishing the park forever.
+//
+// The refusal is a property of the task body the gate reads, and the publish is
+// asynchronous — the executor never sees the refusal — so the executor evaluates
+// the same gate before publishing. Holding the spawn forever on a park that can
+// never land is the defect measured 2026-12-20 on the dev personal executor:
+// `event=park_republished` every ~15 min for Prototype Multi GoldSilver 1-2-3
+// Pattern 15min and Prototype Multi FXMajors 3DayHigh Fade 5DayHold Daily, whose
+// status: completed write vault-api refused with complete_gate_failed.
+func TestParkSucceededWithoutPhaseMoveRefusesATerminalParkWhenTheCompleteGateIsOpen(t *testing.T) {
+	h, publisher, task, now := parkFixture(t, "execution")
+	task.Content = lib.TaskContent(openGateBody)
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", now.Add(-longAgo))
+
+	before := testutil.ToFloat64(
+		metrics.TaskEventsTotal.WithLabelValues("park_refused_complete_gate"),
+	)
+
+	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("parkSucceededWithoutPhaseMove = true; want false (spawn released) " +
+			"when the complete gate refuses the park")
+	}
+	if got := len(publisher.parkedSucceeded); got != 0 {
+		t.Fatalf("succeeded-park count = %d; want 0 — the complete gate refuses the write", got)
+	}
+	if got := testutil.ToFloat64(
+		metrics.TaskEventsTotal.WithLabelValues("park_refused_complete_gate"),
+	); got != before+1 {
+		t.Fatalf("park_refused_complete_gate = %v; want %v", got, before+1)
+	}
+
+	// A second reconcile for the same park must neither publish the park again
+	// nor record the terminal refusal a second time.
+	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("second pass = true; want false (spawn stays released)")
+	}
+	if got := len(publisher.parkedSucceeded); got != 0 {
+		t.Fatalf("succeeded-park count = %d after second pass; want 0", got)
+	}
+	if got := testutil.ToFloat64(
+		metrics.TaskEventsTotal.WithLabelValues("park_refused_complete_gate"),
+	); got != before+1 {
+		t.Fatalf("park_refused_complete_gate = %v after second pass; want %v (recorded once)",
+			got, before+1)
+	}
+}
+
+// TestParkSucceededWithoutPhaseMoveRepublishesWhenTheCompleteGateIsClosed pins
+// the other side of the gate check: a never-landed park whose body the complete
+// gate ACCEPTS is still re-published and still holds the spawn, so the refusal
+// path cannot swallow a park that could have landed.
+func TestParkSucceededWithoutPhaseMoveRepublishesWhenTheCompleteGateIsClosed(t *testing.T) {
+	h, publisher, task, now := parkFixture(t, "execution")
+	completedAt := now.Add(-longAgo)
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", completedAt)
+	h.taskStore.MarkParkPublished(task.TaskIdentifier, completedAt, now.Add(-longAgo))
+	task.Content = lib.TaskContent(closedGateBody)
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+
+	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("parkSucceededWithoutPhaseMove = false; want true (re-publish + hold)")
+	}
+	if got := len(publisher.parkedSucceeded); got != 1 {
+		t.Fatalf("park count = %d; want 1 (re-published)", got)
+	}
+}
+
+// TestParkSucceededWithoutPhaseMoveRefusesAParkWithNoEvidenceSection pins the
+// other half of vault-api's complete gate: a task whose Success Criteria are
+// all ticked but which carries no # Results / # Pull Requests evidence section
+// is refused the same way, and its park is terminal too.
+func TestParkSucceededWithoutPhaseMoveRefusesAParkWithNoEvidenceSection(t *testing.T) {
+	h, publisher, task, now := parkFixture(t, "execution")
+	task.Content = lib.TaskContent(
+		"Tags: [[Task]]\n\n# Success Criteria\n\n- [x] the run leaves a result\n\n# Tasks\n\n- [x] run\n",
+	)
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", now.Add(-longAgo))
+
+	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("parkSucceededWithoutPhaseMove = true; want false (spawn released) " +
+			"when the evidence section is missing")
+	}
+	if got := len(publisher.parkedSucceeded); got != 0 {
+		t.Fatalf("succeeded-park count = %d; want 0 — no evidence section refuses the write", got)
 	}
 }
 

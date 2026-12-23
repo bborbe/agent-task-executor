@@ -374,6 +374,27 @@ the same write because vault-cli's lint flags `hold` beside an active phase
 re-scopes `trigger_count`, so a re-armed run starts with a fresh re-drive budget
 rather than the spent one.
 
+### A park the complete gate refuses
+
+A succeeded-Job park can be refused by vault-api's complete gate: the park
+writes `status: completed`, and the gate refuses that write while the task has
+an open `# Success Criteria` box or no `# Results` / `# Pull Requests` evidence
+section (`complete_gate_failed`). The refusal happens on the controller's side
+of the asynchronous command, so the executor never sees it; it only observes
+that the task still reads the succeeded phase past the write-back window.
+
+The executor evaluates the same rule on the task body before publishing
+(`completeGateRefuses`, mirroring vault-api's `completeGateOpen`) and treats an
+open gate as a terminal refusal: it records `event=park_refused_complete_gate`
+once per success (`agent_executor_task_events_total{result="park_refused_complete_gate"}`),
+does not publish the park again, and **releases the spawn** (returns false) so
+the task is not held forever. A park whose body the gate accepts is still
+re-published on the never-landed path, and the `parked_redrive_cap` park is not
+checked because it writes `status: hold`, which the gate accepts. An empty task
+body is treated as unknown rather than open — the task view drops the body of a
+terminal or foreign-vault task — so the existing publish-and-retry behaviour is
+kept.
+
 The lost-claim park fires when this executor takes over an expired claim, the
 task's Config forbids a rerun (`rerunOnLostClaim: false`), and the displaced
 claim proves a run — either its own `spawned_at` marker (below) or, for a claim

@@ -39,6 +39,11 @@ type TaskStore struct {
 	// park markers, so this is a set: remembering only the latest made each
 	// reconcile pass write the others again.
 	parkLanded map[lib.TaskIdentifier]map[int64]struct{}
+	// parkRefused records the completion whose park vault-api's complete gate
+	// refused: the park's status: completed write can never land while the gate
+	// is open, so the terminal refusal is recorded once per success and the park
+	// is not republished.
+	parkRefused map[lib.TaskIdentifier]time.Time
 }
 
 // parkRecord is one published park: the success it acted on and when the
@@ -59,10 +64,11 @@ type SucceededJob struct {
 // NewTaskStore creates an empty TaskStore.
 func NewTaskStore() *TaskStore {
 	return &TaskStore{
-		tasks:      make(map[lib.TaskIdentifier]lib.Task),
-		succeeded:  make(map[lib.TaskIdentifier]SucceededJob),
-		parked:     make(map[lib.TaskIdentifier]parkRecord),
-		parkLanded: make(map[lib.TaskIdentifier]map[int64]struct{}),
+		tasks:       make(map[lib.TaskIdentifier]lib.Task),
+		succeeded:   make(map[lib.TaskIdentifier]SucceededJob),
+		parked:      make(map[lib.TaskIdentifier]parkRecord),
+		parkLanded:  make(map[lib.TaskIdentifier]map[int64]struct{}),
+		parkRefused: make(map[lib.TaskIdentifier]time.Time),
 	}
 }
 
@@ -101,6 +107,25 @@ func (s *TaskStore) MarkParkPublished(
 	defer s.mu.Unlock()
 	s.parked[id] = parkRecord{CompletedAt: completedAt, PublishedAt: publishedAt}
 	delete(s.parkLanded, id)
+	delete(s.parkRefused, id)
+}
+
+// MarkParkRefused records that the complete gate refused the park for the
+// success that completed at completedAt, so the terminal refusal is recorded
+// once per success and the park is not republished.
+func (s *TaskStore) MarkParkRefused(id lib.TaskIdentifier, completedAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.parkRefused[id] = completedAt
+}
+
+// ParkRefused reports whether the complete gate refusal was already recorded
+// for the success that completed at completedAt.
+func (s *TaskStore) ParkRefused(id lib.TaskIdentifier, completedAt time.Time) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	at, ok := s.parkRefused[id]
+	return ok && at.Equal(completedAt)
 }
 
 // MarkParkLanded records that the park published for the success that completed
