@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **the task index read asks vault-api for only the fields it decodes, so a full-vault list fits the 32 MiB response bound.** `Read` in `pkg/claim/vault_api_index_client.go` requested `GET /api/v1/tasks` with no query, so every reconcile pass on `agent-task-executor-openclaw` nuke prod downloaded the whole list (about 43 MiB) and then rejected it with `vault-api task index response exceeded 33554432 bytes` (24 of 24 reads in the 2026-12-23 17:02–17:31 window), leaving `view_divergence` and the terminal-status gate dead. The request now carries `?fields=id,status,phase` — a projection that keeps every row and narrows each row to the three fields `TaskIndexItem` decodes. `docs/vault-api-task-index.md` records the projection and the observed vault-api v0.94.4.
+
 ## v0.73.7
 
 - fix: **`requestDeadline` ignores a held claim whose fence point has already passed.** With per-key locking a fence-due claim whose key is busy is skipped for that tick (`event=claim_fence_skipped`), but its past `fenceAt` still capped `requestContext`, so every request in that tick was already expired and renewals of all other held claims failed behind one busy claim. The cap now only considers fence points still ahead of now.
