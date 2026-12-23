@@ -10,6 +10,8 @@ import (
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
+
+	"github.com/bborbe/agent-task-executor/pkg/claim"
 )
 
 // DefaultJobEndWorkers is the default number of workers that handle finished
@@ -23,7 +25,11 @@ var (
 	jobEndRetryMaxDelay  = 30 * time.Second
 )
 
-const jobEndMaxAttempts = 5
+// jobEndRetryWindow is how long a failed job-end pass is retried: as long as
+// the success hold on the claim protects the task (claim.SuccessGracePeriod,
+// 900 s). Past it the claim hold has expired and the task is no longer
+// protected, so the key is dropped with an error log and the dropped metric.
+const jobEndRetryWindow = claim.SuccessGracePeriod
 
 // JobEndKey identifies one Job in the job-end work queue.
 type JobEndKey struct {
@@ -160,10 +166,10 @@ func (q *jobEndQueue) takeReadyLocked(now time.Time) (JobEndKey, *batchv1.Job, t
 
 // complete records the outcome of one handling pass for key. A nil error drops
 // the key's retry budget and re-queues a newer event that arrived while the key
-// was in flight; a non-nil error re-queues the key after a growing delay, up to
-// jobEndMaxAttempts passes. It returns true when the retry limit was reached and
-// the key was dropped.
-func (q *jobEndQueue) complete(key JobEndKey, job *batchv1.Job, err error) bool {
+// was in flight; a non-nil error re-queues the key after a growing delay (2 s
+// doubling to 30 s) until deadline (completion + jobEndRetryWindow), after which
+// it is dropped. It returns true when the key was dropped at the deadline.
+func (q *jobEndQueue) complete(key JobEndKey, job *batchv1.Job, err error, deadline time.Time) bool {
 	q.mu.Lock()
 	delete(q.inflight, key)
 	if err == nil {
@@ -179,14 +185,15 @@ func (q *jobEndQueue) complete(key JobEndKey, job *batchv1.Job, err error) bool 
 		q.signal()
 		return false
 	}
-	n := q.attempts[key] + 1
-	if n >= jobEndMaxAttempts {
+	now := q.now()
+	if !now.Before(deadline) {
 		delete(q.attempts, key)
 		delete(q.again, key)
 		q.mu.Unlock()
 		q.signal()
 		return true
 	}
+	n := q.attempts[key] + 1
 	q.attempts[key] = n
 	if again, ok := q.again[key]; ok {
 		delete(q.again, key)
@@ -196,10 +203,24 @@ func (q *jobEndQueue) complete(key JobEndKey, job *batchv1.Job, err error) bool 
 		q.order = append(q.order, key)
 	}
 	q.waiting[key] = job
-	q.due[key] = q.now().Add(jobEndRetryDelay(n))
+	due := now.Add(jobEndRetryDelay(n))
+	if due.After(deadline) {
+		due = deadline
+	}
+	q.due[key] = due
 	q.mu.Unlock()
 	q.signal()
 	return false
+}
+
+// jobEndRetryDeadline is the instant a failed pass stops being retried for job:
+// the Job's completion (or failure) time plus jobEndRetryWindow, or now plus the
+// window when the Job carries no completion time.
+func jobEndRetryDeadline(job *batchv1.Job, now time.Time) time.Time {
+	if completed := jobEndCompletedAt(job); !completed.IsZero() {
+		return completed.Add(jobEndRetryWindow)
+	}
+	return now.Add(jobEndRetryWindow)
 }
 
 // jobEndRetryDelay returns the delay before attempt n+1 after n failed attempts.

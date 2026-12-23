@@ -86,6 +86,7 @@ func NewJobWatcher(
 		opt(w)
 	}
 	w.endQueue = newJobEndQueue()
+	w.endQueue.now = func() time.Time { return currentDateTimeGetter.Now().Time() }
 	w.handled = map[string]string{}
 	w.watched = map[libk8s.Namespace]bool{namespace: true}
 	w.synced = map[libk8s.Namespace]bool{namespace: true}
@@ -608,15 +609,16 @@ func (w *jobWatcher) runJobEndWorker(ctx context.Context) {
 		if completed := jobEndCompletedAt(job); !completed.IsZero() && started.After(completed) {
 			metrics.JobEndHandledDelaySeconds.Observe(started.Sub(completed).Seconds())
 		}
-		exhausted := w.endQueue.complete(key, job, err)
+		deadline := jobEndRetryDeadline(job, started)
+		exhausted := w.endQueue.complete(key, job, err, deadline)
 		metrics.JobEndQueueLength.Set(float64(w.endQueue.length()))
 		switch {
 		case err == nil:
 			metrics.JobEndHandledTotal.WithLabelValues(jobEndResult(job)).Inc()
 		case exhausted:
 			glog.Errorf(
-				"job-end handling for %s/%s failed after %d attempts, dropped: %v",
-				key.Namespace, key.Name, jobEndMaxAttempts, err,
+				"job-end handling for %s/%s failed and the retry window (%s) is spent, dropped: %v",
+				key.Namespace, key.Name, jobEndRetryWindow, err,
 			)
 			metrics.JobEndHandledTotal.WithLabelValues(metrics.JobEndResultDropped).Inc()
 		default:
