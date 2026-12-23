@@ -93,8 +93,9 @@ type healthcheckRunner struct {
 // create-task and the update-frontmatter that follows it — and the two need it
 // for different reasons. The fallback is what every Config that does not set
 // spec.targetVault keeps. The override exists because every executor probes
-// every Config: stamping only the executor's own vault writes one logical probe
-// once per executor, each copy in a different vault and a different phase.
+// every Config that accepts healthcheck: stamping only the executor's own vault
+// writes one logical probe once per executor, each copy in a different vault
+// and a different phase.
 //
 // On the create, the controller substitutes routing.LegacyDefaultVault
 // ("openclaw") when TargetVault is empty and skips the write as cross-vault, so
@@ -148,6 +149,21 @@ func probePhase(trigger *agentv1.Trigger) (domain.TaskPhase, bool) {
 	return "", false
 }
 
+// probeAcceptsHealthcheck reports whether the Config's effective task-type set
+// admits a healthcheck probe record. The probe always writes task_type
+// "healthcheck"; a Config whose effective set excludes it would have the record
+// refused by the executor's type filter and a type-mismatch failure published
+// onto it, so the probe is not written for that Config at all. An empty
+// effective set means the Config declares no task types and the executor's type
+// filter passes every task, so the probe is written exactly as before.
+func probeAcceptsHealthcheck(config agentv1.Config) bool {
+	effectiveTypes := pkg.EffectiveTaskTypes(config.Spec.TaskType, config.Spec.TaskTypes)
+	if len(effectiveTypes) == 0 {
+		return true
+	}
+	return pkg.TaskTypeInSet(lib.TaskTypeHealthcheck.String(), effectiveTypes)
+}
+
 // probeTargetVault returns the vault this Config's probe records belong in: the
 // Config's spec.targetVault when set, otherwise fallback. The empty case
 // preserves the pre-existing behaviour, where the probe goes to the probing
@@ -167,6 +183,13 @@ func (r *healthcheckRunner) Run(ctx context.Context) error {
 	}
 	for _, config := range configs {
 		agentName := config.Spec.Assignee
+		if !probeAcceptsHealthcheck(config) {
+			glog.V(2).Infof(
+				"event=probe_skipped assignee=%s reason=task_type_not_accepted",
+				agentName,
+			)
+			continue
+		}
 		phase, ok := probePhase(config.Spec.Trigger)
 		if !ok {
 			glog.V(2).Infof(
