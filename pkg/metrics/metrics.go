@@ -51,6 +51,39 @@ var TaskContentTooLargeTotal = promauto.NewCounter(
 	},
 )
 
+// JobEndQueueLength is the number of finished Jobs waiting for or being handled
+// by the job-end workers. A rising value is the early signal that the job-end
+// handling is falling behind the rate Jobs finish.
+var JobEndQueueLength = promauto.NewGauge(prometheus.GaugeOpts{
+	Name: "executor_job_end_queue_length",
+	Help: "Number of finished Jobs waiting for or being handled by the job-end workers.",
+})
+
+// JobEndHandledDelaySeconds is the time from a Job's completion (or failure) to
+// its handling by a job-end worker. Without this an alert cannot see a handler
+// falling hours behind, because the handler stays busy and the queue keeps
+// draining one event at a time.
+var JobEndHandledDelaySeconds = promauto.NewHistogram(prometheus.HistogramOpts{
+	Name:    "executor_job_end_handled_delay_seconds",
+	Help:    "Seconds from a Job's completion (or failure) to its handling by a job-end worker.",
+	Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 14400},
+})
+
+// The closed set of outcomes a finished-Job handling pass can report.
+const (
+	JobEndResultSucceeded = "succeeded"
+	JobEndResultFailed    = "failed"
+	JobEndResultRetry     = "retry"
+	JobEndResultDropped   = "dropped"
+)
+
+// JobEndHandledTotal counts finished-Job handling passes by outcome. A dropped
+// pass is one that exhausted its retry budget; it is the alertable outcome.
+var JobEndHandledTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "executor_job_end_handled_total",
+	Help: "Total number of finished-Job handling passes, by outcome.",
+}, []string{"result"})
+
 // ReconcileRedrivenTotal counts tasks re-driven by the reconcile loop after a
 // restart dropped their in-memory deferral state (spec 005).
 var ReconcileRedrivenTotal = promauto.NewCounter(
@@ -631,6 +664,16 @@ func init() {
 		RedriveAbortedTotal.WithLabelValues(reason).Add(0)
 	}
 	ClaimKeyFallbackTotal.Add(0)
+	// Pre-initialise the closed job-end outcome set so a rate() alert can see a
+	// dropped pass even before the first drop.
+	for _, result := range []string{
+		JobEndResultSucceeded,
+		JobEndResultFailed,
+		JobEndResultRetry,
+		JobEndResultDropped,
+	} {
+		JobEndHandledTotal.WithLabelValues(result).Add(0)
+	}
 	initClaimSchemeSeries()
 	for _, result := range []string{"parked", "failed"} {
 		ParkedLostClaimTotal.WithLabelValues(result).Add(0)
