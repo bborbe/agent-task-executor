@@ -58,7 +58,9 @@ var _ = Describe("LeaseManager jobless claim release edge cases", func() {
 		tickAt(mgr, clock, leaseTestT0.Add(30*libtime.Minute))
 
 		Expect(requestsMatching(fake.Requests(), http.MethodDelete, joblessKey)).To(BeEmpty())
-		Expect(countSuccessfulPuts(fake.Requests())).To(BeNumerically(">=", 25))
+		// One acquire plus one renew per RenewInterval inside the 30-minute run.
+		expectedPuts := 1 + int((30*libtime.Minute)/claim.RenewInterval)
+		Expect(countSuccessfulPuts(fake.Requests())).To(Equal(expectedPuts))
 		Expect(job.runningCalls[joblessTask]).To(BeNumerically("<=", 31))
 		Expect(claimCount("jobless_released") - before).To(Equal(0.0))
 	})
@@ -135,14 +137,20 @@ var _ = Describe("LeaseManager jobless claim release edge cases", func() {
 	It("does not touch a claim with a pending Job deletion", func() {
 		_, err := mgr.Claim(ctx, joblessKey, joblessTask)
 		Expect(err).NotTo(HaveOccurred())
+		job.SetRunning(map[string]bool{joblessTask: true})
 		job.deleteFn = func(taskID string, call int) error {
 			return stderrors.New("delete failed")
 		}
 		fake.SetFault(faultMethod(http.MethodPut, http.StatusInternalServerError))
 		before := claimCount("jobless_released")
 
-		tickAt(mgr, clock, leaseTestT0.Add(240*libtime.Second))
-		tickAt(mgr, clock, leaseTestT0.Add(840*libtime.Second))
+		fenceOffset := fenceTickOffset(0)
+		tickAt(mgr, clock, leaseTestT0.Add(
+			libtime.Duration(fenceOffset)*libtime.Second,
+		))
+		tickAt(mgr, clock, leaseTestT0.Add(
+			libtime.Duration(fenceOffset+600)*libtime.Second,
+		))
 		Expect(claimCount("jobless_released") - before).To(Equal(0.0))
 	})
 

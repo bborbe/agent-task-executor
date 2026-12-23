@@ -35,10 +35,19 @@ func (m *leaseManager) Run(ctx context.Context) error {
 }
 
 // Tick runs one lease-manager pass. It returns an error only when the context
-// is done; per-claim failures are counted and handled internally.
+// is done; per-claim failures are counted and handled internally. Run-failure
+// recordings happen after the lock is released so a slow recorder never holds
+// up a renew or a fence.
 func (m *leaseManager) Tick(ctx context.Context) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	err := m.tickLocked(ctx)
+	m.mu.Unlock()
+	m.flushRunFailures(ctx)
+	return err
+}
+
+// tickLocked is Tick's body with m.mu held.
+func (m *leaseManager) tickLocked(ctx context.Context) error {
 	m.retryPendingDeletions(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -70,7 +79,9 @@ func (m *leaseManager) retryPendingDeletions(ctx context.Context) {
 			countClaim("error")
 			continue
 		}
-		if held.pendingDeletionPath == "fence" {
+		switch held.pendingDeletionPath {
+		case "fence":
+			m.noteRunFailure(held.taskID, RunFailureReasonFenced)
 			m.bestEffortRelease(ctx, held)
 			glog.Infof(
 				"event=claim_released key=%s task=%s result=fenced token=%s",
@@ -78,6 +89,8 @@ func (m *leaseManager) retryPendingDeletions(ctx context.Context) {
 				held.taskID,
 				held.leaseToken,
 			)
+		case "lost":
+			m.noteRunFailure(held.taskID, RunFailureReasonClaimLost)
 		}
 		delete(m.held, key)
 	}
@@ -113,6 +126,7 @@ func (m *leaseManager) fenceClaim(ctx context.Context, key string, held *heldCla
 		held.pendingDeletionPath = "fence"
 		return
 	}
+	m.noteRunFailure(held.taskID, RunFailureReasonFenced)
 	m.bestEffortRelease(ctx, held)
 	delete(m.held, key)
 	countClaimRemoval(held.key, held.taskID, "fenced", held.leaseToken)
@@ -352,7 +366,7 @@ func (m *leaseManager) renewDueClaims(ctx context.Context) {
 		if !held.renewNextTick && !renewDue(now, held.lastRenewAt) {
 			continue
 		}
-		m.renewClaim(ctx, key, held, now)
+		m.renewClaim(ctx, held, now)
 		m.evaluateFence(ctx, m.currentDateTime.Now())
 	}
 }
@@ -363,7 +377,6 @@ func (m *leaseManager) renewDueClaims(ctx context.Context) {
 // fence never reads a lease the primary does not have.
 func (m *leaseManager) renewClaim(
 	ctx context.Context,
-	key string,
 	held *heldClaim,
 	now libtime.DateTime,
 ) {
@@ -382,21 +395,24 @@ func (m *leaseManager) renewClaim(
 		leaseSeconds(),
 	)
 	cancel()
-	switch {
-	case err == nil:
+	if err == nil {
 		held.leaseToken = renewed.LeaseToken
 		held.leaseUntil = renewed.LeaseUntil
-	case errors.Is(err, ErrLeaseLost):
+	} else {
+		// A 409 (ErrLeaseLost) is not proof of a takeover on its own: a stale
+		// token after a lost-response renew, or a git-rest conflict while the
+		// claim still names this holder, both answer 409. The read-back decides
+		// — adopt the listed lease when the claim is still ours, fence only
+		// when it names another executor or is gone.
+		var listed *Claim
 		var ok bool
-		result, ok = m.renewReadBack(ctx, held)
+		result, listed, ok = m.renewReadBack(ctx, held, held.target, held.leaseToken)
 		if !ok {
 			return
 		}
-	default:
-		var ok bool
-		result, ok = m.renewReadBack(ctx, held)
-		if !ok {
-			return
+		if listed != nil && listed.LeaseToken != held.leaseToken {
+			held.leaseToken = listed.LeaseToken
+			held.leaseUntil = listed.LeaseUntil
 		}
 	}
 
@@ -421,7 +437,24 @@ func (m *leaseManager) renewClaim(
 		held.secondToken = secondRenewed.LeaseToken
 		countClaim(result)
 	case errors.Is(err, ErrLeaseLost):
-		m.claimLost(ctx, key, held)
+		// The same stale-holder 409 the primary path handles: re-read the
+		// secondary before fencing the pair, so a conflict that still names
+		// this holder keeps the Job and only a real takeover drops it.
+		secondResult, listed, ok := m.renewReadBack(
+			ctx, held, held.secondTarget, held.secondToken,
+		)
+		if !ok {
+			return
+		}
+		if listed != nil && listed.LeaseToken != held.secondToken {
+			held.secondToken = listed.LeaseToken
+		}
+		if secondResult == "renew_failed" {
+			held.renewNextTick = true
+			countClaim("renew_failed")
+			return
+		}
+		countClaim(result)
 	default:
 		held.renewNextTick = true
 		// countClaim mirrors renew_failed into executor_spawn_claim_total as the
@@ -440,38 +473,41 @@ func (m *leaseManager) claimLost(ctx context.Context, key string, held *heldClai
 		held.pendingDeletionPath = "lost"
 		return
 	}
+	m.noteRunFailure(held.taskID, RunFailureReasonClaimLost)
 	delete(m.held, key)
 }
 
-// renewReadBack decides a failed primary renew from a fresh read, after
-// re-running the fence. It returns the result label the caller must count and
-// whether the claim is still held. On a recovered renew it adopts the token and
-// lease the read returned; it never counts.
+// renewReadBack decides a failed renew of target from a fresh read, after
+// re-running the fence. It returns the result label the caller must count, the
+// listed claim when the read succeeded and names this holder (so the caller can
+// adopt its token and, for the primary, its lease), and whether the claim is
+// still held. On a read that shows another holder or no claim, it drops the
+// claim and deletes the Job.
 func (m *leaseManager) renewReadBack(
 	ctx context.Context,
 	held *heldClaim,
-) (string, bool) {
+	target ClaimTarget,
+	token string,
+) (string, *Claim, bool) {
 	m.evaluateFence(ctx, m.currentDateTime.Now())
 	if _, ok := m.held[held.key]; !ok {
-		return "", false
+		return "", nil, false
 	}
 	reqCtx, cancel := m.requestContext(ctx)
-	listed, err := m.readBack(reqCtx, held.target)
+	listed, err := m.readBack(reqCtx, target)
 	cancel()
 	switch {
 	case err != nil:
-		return "renew_failed", true
-	case m.heldByUs(listed) && listed.LeaseToken == held.leaseToken:
+		return "renew_failed", nil, true
+	case m.heldByUs(listed) && listed.LeaseToken == token:
 		// The token is unchanged, so the renew did not land: this is one failed
 		// interval, not a recovery. Adopting the listed lease here would report a
 		// renewal that never happened.
-		return "renew_failed", true
+		return "renew_failed", listed, true
 	case m.heldByUs(listed):
-		held.leaseToken = listed.LeaseToken
-		held.leaseUntil = listed.LeaseUntil
-		return "recovered", true
+		return "recovered", listed, true
 	default:
 		m.claimLost(ctx, held.key, held)
-		return "", false
+		return "", nil, false
 	}
 }

@@ -116,6 +116,7 @@ var _ = Describe("Dual claim release paths", func() {
 			job *fakeJobControl,
 		) {
 			mgr, primary, secondary := claimDualPair(ctx, fake, clock, job)
+			job.SetRunning(map[string]bool{dualTaskID: true})
 			fake.SetFault(func(req fakeRequest) *fakeFault {
 				if req.Method == http.MethodPut {
 					return &fakeFault{Status: http.StatusInternalServerError}
@@ -123,7 +124,9 @@ var _ = Describe("Dual claim release paths", func() {
 				return nil
 			})
 			fake.ResetRequests()
-			clock.SetNow(leaseTestT0.Add(240 * libtime.Second))
+			clock.SetNow(leaseTestT0.Add(
+				libtime.Duration(fenceTickOffset(0)) * libtime.Second,
+			))
 			before := snapshotClaims()
 			Expect(mgr.Tick(ctx)).To(Succeed())
 			assertPairDeletes(fake, primary, secondary)
@@ -233,6 +236,7 @@ var _ = Describe("Dual claim release paths", func() {
 		clock := newTestClock(leaseTestT0)
 		job := newFakeJobControl(clock)
 		mgr, primary, secondary := claimDualPair(ctx, fake, clock, job)
+		job.SetRunning(map[string]bool{dualTaskID: true})
 
 		fake.ResetRequests()
 		before := snapshotClaims()
@@ -258,9 +262,11 @@ var _ = Describe("Dual claim release paths", func() {
 			}
 			return nil
 		})
-		// The successful renew moved the pair's fence point to T0+290, so walk
-		// the clock past it; T0+240 is the fence point of the original lease.
-		tickAt(mgr, clock, leaseTestT0.Add(300*libtime.Second))
+		// The successful renew moved the pair's fence point to the renew tick
+		// plus LeaseDuration - FenceMargin - FenceLead; walk the clock past it.
+		renewOffset := int(claim.RenewInterval / libtime.Second)
+		fenceOffset := fenceTickOffset(renewOffset)
+		tickAt(mgr, clock, leaseTestT0.Add(libtime.Duration(fenceOffset)*libtime.Second))
 		Expect(mgr.HeldClaims()).To(BeEmpty())
 		Expect(requestsMatching(fake.Requests(), http.MethodDelete, "claims/")).
 			To(HaveLen(2))
@@ -337,13 +343,62 @@ var _ = Describe("Dual claim release paths", func() {
 		Expect(mgr.Release(ctx, dualRepoKey)).To(HaveOccurred())
 
 		fake.ResetRequests()
-		clock.SetNow(leaseTestT0.Add(240 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(
+			libtime.Duration(fenceTickOffset(0)) * libtime.Second,
+		))
 		before := snapshotClaims()
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		Expect(mgr.HeldClaims()).To(BeEmpty())
 		Expect(requestsMatching(fake.Requests(), http.MethodDelete, dualRepoKey)).To(HaveLen(1))
 		Expect(requestsMatching(fake.Requests(), http.MethodDelete, dualPRKey)).To(HaveLen(1))
 		expectClaimDelta(before, snapshotClaims(), map[string]float64{"fenced": 1})
+	})
+
+	It("keeps the Job when the secondary renew answers 409 and still names this holder", func() {
+		ctx := context.Background()
+		fake := newFakeGitRest()
+		defer fake.Close()
+		clock := newTestClock(leaseTestT0)
+		job := newFakeJobControl(clock)
+		mgr, _, _ := claimDualPair(ctx, fake, clock, job)
+
+		fake.SetFault(func(req fakeRequest) *fakeFault {
+			if req.Method == http.MethodPut && strings.Contains(req.Path, "claims/pr/") {
+				return &fakeFault{Status: http.StatusConflict}
+			}
+			return nil
+		})
+		advance(clock, claim.RenewInterval)
+		before := snapshotClaims()
+		Expect(mgr.Tick(ctx)).To(Succeed())
+
+		Expect(job.DeleteCallCount(dualTaskID)).To(Equal(0))
+		Expect(mgr.HeldClaims()).To(HaveLen(2))
+		expectClaimDelta(before, snapshotClaims(), map[string]float64{"renew_failed": 1})
+	})
+
+	It("fences the pair when the secondary renew read-back shows another holder", func() {
+		ctx := context.Background()
+		fake := newFakeGitRest()
+		defer fake.Close()
+		clock := newTestClock(leaseTestT0)
+		job := newFakeJobControl(clock)
+		mgr, _, _ := claimDualPair(ctx, fake, clock, job)
+		fake.Seed(
+			"refs/"+dualPRKey,
+			"SP-other",
+			"other",
+			"t-other",
+			rfc3339(leaseTestT0.Add(claim.LeaseDuration)),
+		)
+
+		advance(clock, claim.RenewInterval)
+		before := snapshotClaims()
+		Expect(mgr.Tick(ctx)).To(Succeed())
+
+		Expect(job.DeleteCallCount(dualTaskID)).To(Equal(1))
+		Expect(mgr.HeldClaims()).To(BeEmpty())
+		expectClaimDelta(before, snapshotClaims(), map[string]float64{"claim_lost": 1})
 	})
 
 	It("keeps the pair held and retries only the secondary ref", func() {

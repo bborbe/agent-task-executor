@@ -139,10 +139,14 @@ var _ = Describe("LeaseManager release", func() {
 		fake.SetFault(faultMethod(http.MethodDelete, http.StatusInternalServerError))
 		before := snapshotClaims()
 		Expect(mgr.Release(ctx, releaseKey)).NotTo(Succeed())
-		// Initial release plus one retry per tick from T0+10 through T0+230.
-		tickAt(mgr, clock, leaseTestT0.Add(230*libtime.Second))
+		// Initial release plus one retry per tick from T0+10 through the tick
+		// before the fence (fenceOffset-10).
+		fenceOffset := fenceTickOffset(0)
+		tickAt(mgr, clock, leaseTestT0.Add(
+			libtime.Duration(fenceOffset-10)*libtime.Second,
+		))
 		fake.ResetRequests()
-		clock.SetNow(leaseTestT0.Add(240 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(libtime.Duration(fenceOffset) * libtime.Second))
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		Expect(job.DeleteCallCount(releaseTask)).To(Equal(0))
 		deletes := requestsMatching(fake.Requests(), http.MethodDelete, releaseKey)
@@ -150,12 +154,14 @@ var _ = Describe("LeaseManager release", func() {
 		Expect(deletes[0].RawQuery).To(ContainSubstring("expected_sha=" + held.LeaseToken))
 		Expect(mgr.HeldClaims()).To(BeEmpty())
 		expectClaimDelta(before, snapshotClaims(), map[string]float64{
-			"error":  24,
+			"error":  float64(1 + (fenceOffset-10)/int(claim.TickInterval/libtime.Second)),
 			"fenced": 1,
 		})
 
 		fake.ResetRequests()
-		clock.SetNow(leaseTestT0.Add(250 * libtime.Second))
+		clock.SetNow(leaseTestT0.Add(
+			libtime.Duration(fenceOffset+10) * libtime.Second,
+		))
 		Expect(mgr.Tick(ctx)).To(Succeed())
 		Expect(fake.Requests()).To(BeEmpty())
 	})

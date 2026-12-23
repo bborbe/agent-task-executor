@@ -20,18 +20,35 @@ import (
 
 const (
 	// LeaseDuration is how long a claim stays valid without a renew.
-	LeaseDuration = 300 * libtime.Second
+	//
+	// 1200 s with FenceMargin 60 s and FenceLead 10 s leaves a holder 1130 s
+	// (18 min 50 s) after its last successful renewal before the fence fires,
+	// so a healthy Job survives a multi-minute git-rest outage — the measured
+	// 2026-12-23 incident fenced a healthy prototype run after ~4 min — and
+	// still stops well before any taker may take the claim over.
+	LeaseDuration = 1200 * libtime.Second
 	// TickInterval is how often the lease loop ticks.
 	TickInterval = 10 * libtime.Second
-	// RenewInterval is how often a held claim is renewed.
-	RenewInterval = 60 * libtime.Second
+	// RenewInterval is how often a held claim is renewed. 120 s under the
+	// 1200 s lease keeps the worst case — an outage starting just before a due
+	// renewal — at 1130 s − 120 s = 1010 s (16 min 50 s) of failed renewals
+	// before the fence fires, above the 15-minute target, while cutting the
+	// steady-state renewal write load to 30 per hour per held claim (from 60).
+	RenewInterval = 120 * libtime.Second
 	// FenceMargin is how long before the lease end the holder stops its Job.
 	FenceMargin = 60 * libtime.Second
 	// FenceLead is how much earlier than fenceAt a tick fences, so a 10 s tick
 	// lands at or before fenceAt.
 	FenceLead = 10 * libtime.Second
 	// TakeoverGrace is how long after the lease end a takeover is allowed.
-	TakeoverGrace = 30 * libtime.Second
+	//
+	// It is applied to the holder-written lease_until, never to this binary's
+	// LeaseDuration, so a mixed-version fleet (a cluster still on the old
+	// constants) takes a claim over only after the holder's own lease plus the
+	// taker's grace. 120 s leaves 190 s between a new holder's fence point
+	// (lease_until - 70 s) and the earliest takeover, and 100 s even for a
+	// taker still on the old 30 s grace.
+	TakeoverGrace = 120 * libtime.Second
 	// JoblessGrace is how long a held claim's Job must be continuously absent
 	// before the lease loop releases the claim.
 	JoblessGrace = 300 * libtime.Second
@@ -39,6 +56,36 @@ const (
 	// held claim's Job is still running.
 	JoblessCheckInterval = 60 * libtime.Second
 )
+
+// The reasons a run stopped without a result is recorded with. They are part of
+// the closed ZombieReason vocabulary in pkg/zombie_reason.go, so the failure
+// section and the re-drive reason store both name the cause.
+const (
+	// RunFailureReasonFenced is the reason a run stopped because its claim was
+	// fenced after the lease could not be renewed.
+	RunFailureReasonFenced = "claim_fenced"
+	// RunFailureReasonClaimLost is the reason a run stopped because its claim
+	// was taken over by another holder or vanished.
+	RunFailureReasonClaimLost = "claim_lost"
+)
+
+// RunFailureRecorder is told that a run for taskID was stopped without a
+// result: the lease manager deleted its Job because the claim was fenced or
+// lost. The recorder records the run as failed for that run — superseding any
+// older success record — so the older success cannot be republished as this
+// run's result. It returns an error when the record did not land; the lease
+// manager retries it on every later tick until it succeeds, because the store
+// that failed is often the same one whose outage caused the fence.
+type RunFailureRecorder interface {
+	RecordRunFailure(ctx context.Context, taskID string, reason string) error
+}
+
+// pendingRunFailure is one run-failure notification waiting for the lease
+// manager's lock to be released.
+type pendingRunFailure struct {
+	taskID string
+	reason string
+}
 
 // ErrLeaseNotExpired is returned by Takeover when the listed claim is still
 // inside its lease or its lease_until cannot be parsed as RFC3339.
@@ -149,13 +196,16 @@ type LeaseManager interface {
 // degraded mode that silently holds nothing.
 //
 // waiter is used only by Run; tests pass libtime.NewWaiterDuration() or the
-// counterfeiter fake.
+// counterfeiter fake. An optional recorder receives a run-failure notification
+// when a fence or lost claim deletes a Job; the manager retries a failed
+// recording on every later tick until it lands.
 func NewLeaseManager(
 	cluster string,
 	claimClient ClaimClient,
 	jobControl JobControl,
 	currentDateTime libtime.CurrentDateTimeGetter,
 	waiter libtime.WaiterDuration,
+	recorders ...RunFailureRecorder,
 ) (LeaseManager, error) {
 	if cluster == "" {
 		return nil, stderrors.New("lease manager cluster must not be empty")
@@ -163,13 +213,18 @@ func NewLeaseManager(
 	if claimClient == nil {
 		return nil, stderrors.New("lease manager claim client must not be nil")
 	}
+	var recorder RunFailureRecorder
+	if len(recorders) > 0 {
+		recorder = recorders[0]
+	}
 	return &leaseManager{
-		cluster:         cluster,
-		claimClient:     claimClient,
-		jobControl:      jobControl,
-		currentDateTime: currentDateTime,
-		waiter:          waiter,
-		held:            map[string]*heldClaim{},
+		cluster:            cluster,
+		claimClient:        claimClient,
+		jobControl:         jobControl,
+		currentDateTime:    currentDateTime,
+		waiter:             waiter,
+		runFailureRecorder: recorder,
+		held:               map[string]*heldClaim{},
 	}, nil
 }
 
@@ -212,13 +267,91 @@ type heldClaim struct {
 }
 
 type leaseManager struct {
-	mu              sync.Mutex
-	cluster         string
-	claimClient     ClaimClient
-	jobControl      JobControl
-	currentDateTime libtime.CurrentDateTimeGetter
-	waiter          libtime.WaiterDuration
-	held            map[string]*heldClaim
+	mu                 sync.Mutex
+	cluster            string
+	claimClient        ClaimClient
+	jobControl         JobControl
+	currentDateTime    libtime.CurrentDateTimeGetter
+	waiter             libtime.WaiterDuration
+	runFailureRecorder RunFailureRecorder
+	held               map[string]*heldClaim
+	// pendingRunFailures holds run-failure notifications that have not landed
+	// yet. They are collected under m.mu and handed to the recorder after the
+	// lock is released; a failed attempt stays queued and is retried on every
+	// later tick, because the store that failed is usually the one whose
+	// outage caused the fence.
+	pendingRunFailures []pendingRunFailure
+}
+
+// noteRunFailure queues a run-failure notification. The caller holds m.mu.
+// A task already queued is not queued again, so a retry is not duplicated.
+func (m *leaseManager) noteRunFailure(taskID string, reason string) {
+	if m.runFailureRecorder == nil || taskID == "" {
+		return
+	}
+	for _, pending := range m.pendingRunFailures {
+		if pending.taskID == taskID && pending.reason == reason {
+			return
+		}
+	}
+	m.pendingRunFailures = append(
+		m.pendingRunFailures,
+		pendingRunFailure{taskID: taskID, reason: reason},
+	)
+}
+
+// takePendingRunFailures returns and clears the queued notifications. The
+// caller holds m.mu.
+func (m *leaseManager) takePendingRunFailures() []pendingRunFailure {
+	if len(m.pendingRunFailures) == 0 {
+		return nil
+	}
+	failures := m.pendingRunFailures
+	m.pendingRunFailures = nil
+	return failures
+}
+
+// flushRunFailures hands the queued notifications to the recorder and keeps
+// the ones that failed for the next tick. Each attempt is bounded by
+// ReadBackTimeout and runs without the lease lock, so a slow recorder cannot
+// hold up a renew or a fence. The caller must not hold m.mu.
+func (m *leaseManager) flushRunFailures(ctx context.Context) {
+	if m.runFailureRecorder == nil {
+		return
+	}
+	m.mu.Lock()
+	failures := m.takePendingRunFailures()
+	m.mu.Unlock()
+	if len(failures) == 0 {
+		return
+	}
+	remaining := make([]pendingRunFailure, 0, len(failures))
+	for _, failure := range failures {
+		recCtx, cancel := recoveryContext(ctx)
+		err := m.runFailureRecorder.RecordRunFailure(recCtx, failure.taskID, failure.reason)
+		cancel()
+		if err != nil {
+			glog.Warningf(
+				"event=run_failure_record_failed task=%s reason=%s error=%v",
+				failure.taskID,
+				failure.reason,
+				err,
+			)
+			remaining = append(remaining, failure)
+			continue
+		}
+		glog.Infof(
+			"event=run_failure_recorded task=%s reason=%s",
+			failure.taskID,
+			failure.reason,
+		)
+	}
+	if len(remaining) == 0 {
+		return
+	}
+	m.mu.Lock()
+	m.pendingRunFailures = append(remaining, m.pendingRunFailures...)
+	m.mu.Unlock()
 }
 
 // countClaim increments executor_claim_total{result}.
@@ -1167,7 +1300,14 @@ func (m *leaseManager) HeldClaims() []HeldClaim {
 // answers 409 to a live claim regardless of who asks.
 func (m *leaseManager) Recover(ctx context.Context) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	err := m.recoverLocked(ctx)
+	m.mu.Unlock()
+	m.flushRunFailures(ctx)
+	return err
+}
+
+// recoverLocked is Recover's body with m.mu held.
+func (m *leaseManager) recoverLocked(ctx context.Context) error {
 	claims, err := m.claimClient.List(ctx, m.cluster)
 	if err != nil {
 		countClaim("error")
@@ -1299,6 +1439,7 @@ func (m *leaseManager) recoverFenceGroup(
 			m.held[key] = held
 			return
 		}
+		m.noteRunFailure(primary.TaskID, RunFailureReasonFenced)
 	}
 	m.bestEffortRelease(ctx, &heldClaim{
 		key:          key,

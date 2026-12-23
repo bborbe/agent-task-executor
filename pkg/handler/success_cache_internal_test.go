@@ -33,6 +33,12 @@ func (s *countingSuccessStore) Record(context.Context, string, string, libtime.D
 	return nil
 }
 
+func (s *countingSuccessStore) RecordFailure(
+	context.Context, string, libtime.DateTime,
+) error {
+	return nil
+}
+
 func (s *countingSuccessStore) Lookup(
 	context.Context, string, string,
 ) (libtime.DateTime, bool, error) {
