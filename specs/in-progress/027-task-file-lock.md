@@ -1,6 +1,7 @@
 ---
-status: draft
-created: "2026-12-23"
+status: approved
+approved: "2026-12-23T23:06:48Z"
+branch: dark-factory/task-file-lock
 ---
 
 ## Summary
