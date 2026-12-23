@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.73.6
 
 - fix: **the lease manager no longer holds one manager-wide mutex across claim HTTP calls.** Every claim operation — `ClaimPair`, `MarkSpawned`, `Release`, `TakeoverPair` and the 10 s `Tick` — used to take a single `m.mu` and hold it across every `ClaimClient` and `JobControl` call, so one slow claim-ref push (git-rest push retry 21.4 s; vault-api answering 500 at its 10 s cap) queued every unrelated claim behind it, and a reconcile pass spent its 45 s budget waiting (measured on `agent-task-executor-openclaw` nuke prod 2026-12-23: 0 completed in 93 reconcile passes, 33 of 84 claims failed). `pkg/claim` now serialises per claim key (`keyLocks`): `m.mu` guards only the `held` map and its claim fields between calls, each claim operation holds its own key's lock for its duration (a claim pair locks both keys in sorted order), and `Tick` works each held key under that key's lock with a non-blocking try-lock — a key busy with a claim or release is skipped for that pass instead of stalling renewal and fencing of every other claim. The `claim.LeaseManager` interface is unchanged.
 
