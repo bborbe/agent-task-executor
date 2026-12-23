@@ -609,6 +609,19 @@ func initReconcileRefusedGateSeries() {
 	}
 }
 
+// initJobEndOutcomeSeries pre-initialises the closed job-end outcome set so a
+// rate() alert can see a dropped pass even before the first drop.
+func initJobEndOutcomeSeries() {
+	for _, result := range []string{
+		JobEndResultSucceeded,
+		JobEndResultFailed,
+		JobEndResultRetry,
+		JobEndResultDropped,
+	} {
+		JobEndHandledTotal.WithLabelValues(result).Add(0)
+	}
+}
+
 func init() {
 	// Only the fixed sentinel is seeded. The namespace vocabulary is unbounded, so
 	// seeding it is not possible — but a CounterVec with no series registers no
@@ -684,16 +697,7 @@ func init() {
 		RedriveAbortedTotal.WithLabelValues(reason).Add(0)
 	}
 	ClaimKeyFallbackTotal.Add(0)
-	// Pre-initialise the closed job-end outcome set so a rate() alert can see a
-	// dropped pass even before the first drop.
-	for _, result := range []string{
-		JobEndResultSucceeded,
-		JobEndResultFailed,
-		JobEndResultRetry,
-		JobEndResultDropped,
-	} {
-		JobEndHandledTotal.WithLabelValues(result).Add(0)
-	}
+	initJobEndOutcomeSeries()
 	initClaimSchemeSeries()
 	for _, result := range []string{"parked", "failed"} {
 		ParkedLostClaimTotal.WithLabelValues(result).Add(0)
