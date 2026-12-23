@@ -36,14 +36,18 @@ func (m *leaseManager) Run(ctx context.Context) error {
 
 // Tick runs one lease-manager pass. It returns an error only when the context
 // is done; per-claim failures are counted and handled internally.
+//
+// Every phase walks the held keys and works on each key under that key's own
+// lock, never under a manager-wide lock: a slow claim HTTP call on one claim
+// does not hold up renewal or fencing of any other claim. A key another
+// operation (ClaimPair, Release, MarkSpawned) is currently working on is
+// skipped for this pass rather than waited for.
 func (m *leaseManager) Tick(ctx context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.retryPendingDeletions(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	m.evaluateFence(ctx, m.currentDateTime.Now())
+	m.evaluateFence(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -58,64 +62,112 @@ func (m *leaseManager) Tick(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// withKey runs fn for one held claim under that claim's key lock. A key another
+// operation holds right now is skipped for this pass: that operation is already
+// working on the claim, and waiting here would stall every other held claim
+// behind it. fn must not acquire another key's lock.
+func (m *leaseManager) withKey(key string, fn func(held *heldClaim)) {
+	unlock, ok := m.keyLocks.tryLock(key)
+	if !ok {
+		return
+	}
+	defer unlock()
+	held, ok := m.getHeld(key)
+	if !ok {
+		return
+	}
+	fn(held)
+}
+
 // retryPendingDeletions retries the Job deletion of claims that were already
 // pending at tick start. A claim that becomes pending later waits one tick.
 func (m *leaseManager) retryPendingDeletions(ctx context.Context) {
 	for _, key := range m.heldKeys() {
-		held, ok := m.held[key]
-		if !ok || !held.pendingJobDeletion {
-			continue
-		}
-		if err := m.jobControl.DeleteJob(ctx, held.taskID); err != nil {
-			countClaim("error")
-			continue
-		}
-		if held.pendingDeletionPath == "fence" {
-			m.bestEffortRelease(ctx, held)
-			glog.Infof(
-				"event=claim_released key=%s task=%s result=fenced token=%s",
-				held.key,
-				held.taskID,
-				held.leaseToken,
-			)
-		}
-		delete(m.held, key)
+		m.withKey(key, func(held *heldClaim) {
+			m.mu.Lock()
+			pending := held.pendingJobDeletion
+			taskID, token := held.taskID, held.leaseToken
+			path := held.pendingDeletionPath
+			m.mu.Unlock()
+			if !pending {
+				return
+			}
+			if err := m.jobControl.DeleteJob(ctx, taskID); err != nil {
+				countClaim("error")
+				return
+			}
+			if path == "fence" {
+				m.bestEffortRelease(ctx, held)
+				glog.Infof(
+					"event=claim_released key=%s task=%s result=fenced token=%s",
+					key,
+					taskID,
+					token,
+				)
+			}
+			m.mu.Lock()
+			delete(m.held, key)
+			m.mu.Unlock()
+		})
 	}
 }
 
-// evaluateFence fences every held claim whose fence point has arrived. It is
-// called before any renew request and again after every request.
-func (m *leaseManager) evaluateFence(ctx context.Context, now libtime.DateTime) {
+// evaluateFence fences every held claim whose fence point has arrived.
+func (m *leaseManager) evaluateFence(ctx context.Context) {
 	for _, key := range m.heldKeys() {
-		held, ok := m.held[key]
-		if !ok || held.pendingJobDeletion {
-			continue
-		}
-		if !fenceDue(now, held.leaseUntil) {
-			continue
-		}
-		m.fenceClaim(ctx, key, held)
+		m.withKey(key, func(held *heldClaim) {
+			m.evaluateFenceHeld(ctx, key, held, m.currentDateTime.Now())
+		})
 	}
 }
 
-// fenceClaim stops the Job and drops the claim without renewing it.
-func (m *leaseManager) fenceClaim(ctx context.Context, key string, held *heldClaim) {
-	if held.releasePending {
-		m.bestEffortRelease(ctx, held)
-		delete(m.held, key)
-		countClaimRemoval(held.key, held.taskID, "fenced", held.leaseToken)
+// evaluateFenceHeld fences one held claim when its fence point has arrived. The
+// caller holds the claim's key lock.
+func (m *leaseManager) evaluateFenceHeld(
+	ctx context.Context,
+	key string,
+	held *heldClaim,
+	now libtime.DateTime,
+) {
+	m.mu.Lock()
+	pending := held.pendingJobDeletion
+	leaseUntil := held.leaseUntil
+	m.mu.Unlock()
+	if pending || !fenceDue(now, leaseUntil) {
 		return
 	}
-	if err := m.jobControl.DeleteJob(ctx, held.taskID); err != nil {
+	m.fenceClaim(ctx, key, held)
+}
+
+// fenceClaim stops the Job and drops the claim without renewing it. The caller
+// holds the claim's key lock.
+func (m *leaseManager) fenceClaim(ctx context.Context, key string, held *heldClaim) {
+	m.mu.Lock()
+	releasePending := held.releasePending
+	taskID, token := held.taskID, held.leaseToken
+	m.mu.Unlock()
+	if releasePending {
+		m.bestEffortRelease(ctx, held)
+		m.mu.Lock()
+		delete(m.held, key)
+		m.mu.Unlock()
+		countClaimRemoval(key, taskID, "fenced", token)
+		return
+	}
+	if err := m.jobControl.DeleteJob(ctx, taskID); err != nil {
 		countClaim("error")
-		countClaimFencePending(key, held.taskID)
+		countClaimFencePending(key, taskID)
+		m.mu.Lock()
 		held.pendingJobDeletion = true
 		held.pendingDeletionPath = "fence"
+		m.mu.Unlock()
 		return
 	}
 	m.bestEffortRelease(ctx, held)
+	m.mu.Lock()
 	delete(m.held, key)
-	countClaimRemoval(held.key, held.taskID, "fenced", held.leaseToken)
+	m.mu.Unlock()
+	countClaimRemoval(key, taskID, "fenced", token)
 }
 
 // retryPendingReleases retries the ref DELETE of claims whose release failed.
@@ -123,36 +175,44 @@ func (m *leaseManager) fenceClaim(ctx context.Context, key string, held *heldCla
 // is already gone, and the pair is dropped only when both are gone.
 func (m *leaseManager) retryPendingReleases(ctx context.Context) {
 	for _, key := range m.heldKeys() {
-		held, ok := m.held[key]
-		if !ok || !held.releasePending {
-			continue
-		}
-		primaryResult, err := m.releaseRefWithDeadline(ctx, held.target, held.leaseToken)
-		if err != nil {
-			countClaim("error")
-			continue
-		}
-		if held.secondKey == "" {
+		m.withKey(key, func(held *heldClaim) {
+			m.mu.Lock()
+			pending := held.releasePending
+			taskID, token := held.taskID, held.leaseToken
+			target := held.target
+			secondKey, secondTarget, secondToken := held.secondKey, held.secondTarget,
+				held.secondToken
+			m.mu.Unlock()
+			if !pending {
+				return
+			}
+			primaryResult, err := m.releaseRefWithDeadline(ctx, target, token)
+			if err != nil {
+				countClaim("error")
+				return
+			}
+			if secondKey == "" {
+				m.mu.Lock()
+				delete(m.held, key)
+				m.mu.Unlock()
+				countClaimRemoval(key, taskID, primaryResult, token)
+				return
+			}
+			secondaryResult, err := m.releaseRefWithDeadline(ctx, secondTarget, secondToken)
+			if err != nil {
+				countClaim("error")
+				return
+			}
+			m.mu.Lock()
 			delete(m.held, key)
-			countClaimRemoval(held.key, held.taskID, primaryResult, held.leaseToken)
-			continue
-		}
-		secondaryResult, err := m.releaseRefWithDeadline(
-			ctx,
-			held.secondTarget,
-			held.secondToken,
-		)
-		if err != nil {
-			countClaim("error")
-			continue
-		}
-		delete(m.held, key)
-		countClaimRemoval(
-			held.key,
-			held.taskID,
-			pairRemovalResult(primaryResult, secondaryResult),
-			held.leaseToken,
-		)
+			m.mu.Unlock()
+			countClaimRemoval(
+				key,
+				taskID,
+				pairRemovalResult(primaryResult, secondaryResult),
+				token,
+			)
+		})
 	}
 }
 
@@ -164,24 +224,25 @@ func (m *leaseManager) retryPendingReleases(ctx context.Context) {
 // what turns a bounded hold into an actual release. A failed release leaves
 // releasePending set and is retried by retryPendingReleases on the next tick.
 func (m *leaseManager) releaseExpiredHolds(ctx context.Context) {
-	now := m.currentDateTime.Now().Time()
 	for _, key := range m.heldKeys() {
-		held, ok := m.held[key]
-		if !ok || held.holdUntil.Time().IsZero() {
-			continue
-		}
-		if now.Before(held.holdUntil.Time()) {
-			continue
-		}
-		// holdUntil is deliberately NOT cleared here. Clearing it first would leave
-		// a claim with no hold and no releasePending when the release fails — a
-		// failed IsJobRunning read is exactly that — and the claim would then be
-		// renewed forever with nothing left to release it. Leaving it expired means
-		// the next tick tries again, which is the same convergence retryPendingReleases
-		// uses.
-		reqCtx, cancel := m.requestContext(ctx)
-		_ = m.releaseLocked(reqCtx, held)
-		cancel()
+		m.withKey(key, func(held *heldClaim) {
+			m.mu.Lock()
+			holdUntil := held.holdUntil
+			m.mu.Unlock()
+			if holdUntil.Time().IsZero() ||
+				m.currentDateTime.Now().Time().Before(holdUntil.Time()) {
+				return
+			}
+			// holdUntil is deliberately NOT cleared here. Clearing it first would leave
+			// a claim with no hold and no releasePending when the release fails — a
+			// failed IsJobRunning read is exactly that — and the claim would then be
+			// renewed forever with nothing left to release it. Leaving it expired means
+			// the next tick tries again, which is the same convergence retryPendingReleases
+			// uses.
+			reqCtx, cancel := m.requestContext(ctx)
+			_ = m.releaseLocked(reqCtx, held)
+			cancel()
+		})
 	}
 }
 
@@ -202,29 +263,35 @@ func (m *leaseManager) releaseJoblessClaims(ctx context.Context) {
 		if m.currentDateTime.Now().Sub(now) >= joblessPassBudget {
 			return
 		}
-		held, ok := m.held[key]
-		if !ok {
-			continue
-		}
-		held.lastJoblessCheckAt = now
-		checkCtx, cancel := m.requestContext(ctx)
-		running, err := m.jobControl.IsJobRunning(checkCtx, held.taskID)
-		cancel()
-		if err != nil {
-			countClaim("error")
-			continue
-		}
-		if running {
-			held.joblessSince = libtime.DateTime(stdtime.Time{})
-			continue
-		}
-		if held.joblessSince.Time().IsZero() {
-			held.joblessSince = now
-		}
-		if now.Sub(held.joblessSince) < JoblessGrace {
-			continue
-		}
-		m.releaseJoblessClaim(ctx, key, held)
+		m.withKey(key, func(held *heldClaim) {
+			m.mu.Lock()
+			held.lastJoblessCheckAt = now
+			taskID := held.taskID
+			m.mu.Unlock()
+			checkCtx, cancel := m.requestContext(ctx)
+			running, err := m.jobControl.IsJobRunning(checkCtx, taskID)
+			cancel()
+			if err != nil {
+				countClaim("error")
+				return
+			}
+			if running {
+				m.mu.Lock()
+				held.joblessSince = libtime.DateTime(stdtime.Time{})
+				m.mu.Unlock()
+				return
+			}
+			m.mu.Lock()
+			if held.joblessSince.Time().IsZero() {
+				held.joblessSince = now
+			}
+			since := held.joblessSince
+			m.mu.Unlock()
+			if now.Sub(since) < JoblessGrace {
+				return
+			}
+			m.releaseJoblessClaim(ctx, key, held)
+		})
 	}
 }
 
@@ -232,8 +299,10 @@ func (m *leaseManager) releaseJoblessClaims(ctx context.Context) {
 // whose check is due at now. Never-checked claims come first, then the oldest
 // lastJoblessCheckAt; ties keep heldKeys order, which is sorted by key.
 func (m *leaseManager) joblessDueKeys(now libtime.DateTime) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	keys := make([]string, 0, len(m.held))
-	for _, key := range m.heldKeys() {
+	for _, key := range sortedHeldKeys(m.held) {
 		held := m.held[key]
 		if !joblessEligible(held) {
 			continue
@@ -249,6 +318,16 @@ func (m *leaseManager) joblessDueKeys(now libtime.DateTime) []string {
 			m.held[keys[j]].lastJoblessCheckAt.Time(),
 		)
 	})
+	return keys
+}
+
+// sortedHeldKeys returns the map's keys sorted. The caller holds m.mu.
+func sortedHeldKeys(held map[string]*heldClaim) []string {
+	keys := make([]string, 0, len(held))
+	for key := range held {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
 	return keys
 }
 
@@ -270,12 +349,16 @@ func (m *leaseManager) releaseJoblessClaim(
 	key string,
 	held *heldClaim,
 ) {
+	m.mu.Lock()
+	taskID := held.taskID
+	since := held.joblessSince
+	m.mu.Unlock()
 	countClaim("jobless_released")
 	glog.Warningf(
 		"event=claim_jobless_released key=%s task=%s jobless_since=%s",
 		key,
-		held.taskID,
-		held.joblessSince.Time().UTC().Format(stdtime.RFC3339),
+		taskID,
+		since.Time().UTC().Format(stdtime.RFC3339),
 	)
 	m.releaseAfterRunningCheck(ctx, key, held)
 }
@@ -284,108 +367,142 @@ func (m *leaseManager) releaseJoblessClaim(
 // unknown Job state. The fence already ran, so a near-expiry claim is gone.
 func (m *leaseManager) recheckRunning(ctx context.Context) {
 	for _, key := range m.heldKeys() {
-		held, ok := m.held[key]
-		if !ok || !held.needsRunningCheck {
-			continue
-		}
-		running, err := m.jobControl.IsJobRunning(ctx, held.taskID)
-		if err != nil {
-			countClaim("error")
-			continue
-		}
-		if running {
-			held.needsRunningCheck = false
-			countClaim("adopted")
-			continue
-		}
-		m.releaseAfterRunningCheck(ctx, key, held)
+		m.withKey(key, func(held *heldClaim) {
+			m.mu.Lock()
+			needs := held.needsRunningCheck
+			taskID := held.taskID
+			m.mu.Unlock()
+			if !needs {
+				return
+			}
+			running, err := m.jobControl.IsJobRunning(ctx, taskID)
+			if err != nil {
+				countClaim("error")
+				return
+			}
+			if running {
+				m.mu.Lock()
+				held.needsRunningCheck = false
+				m.mu.Unlock()
+				countClaim("adopted")
+				return
+			}
+			m.releaseAfterRunningCheck(ctx, key, held)
+		})
 	}
 }
 
 // releaseAfterRunningCheck releases a claim whose Job is gone. Both refs of a
 // pair are deleted; a non-409 failure on either keeps the whole pair pending
-// release.
+// release. The caller holds the claim's key lock.
 func (m *leaseManager) releaseAfterRunningCheck(
 	ctx context.Context,
 	key string,
 	held *heldClaim,
 ) {
-	primaryResult, err := m.releaseRefWithDeadline(ctx, held.target, held.leaseToken)
+	m.mu.Lock()
+	taskID, token := held.taskID, held.leaseToken
+	target := held.target
+	secondKey, secondTarget, secondToken := held.secondKey, held.secondTarget, held.secondToken
+	m.mu.Unlock()
+	primaryResult, err := m.releaseRefWithDeadline(ctx, target, token)
 	if err != nil {
 		countClaim("error")
+		m.mu.Lock()
 		held.releasePending = true
+		m.mu.Unlock()
 		return
 	}
-	if held.secondKey == "" {
+	if secondKey == "" {
+		m.mu.Lock()
 		delete(m.held, key)
-		countClaimRemoval(held.key, held.taskID, primaryResult, held.leaseToken)
+		m.mu.Unlock()
+		countClaimRemoval(key, taskID, primaryResult, token)
 		return
 	}
-	secondaryResult, err := m.releaseRefWithDeadline(
-		ctx,
-		held.secondTarget,
-		held.secondToken,
-	)
+	secondaryResult, err := m.releaseRefWithDeadline(ctx, secondTarget, secondToken)
 	if err != nil {
 		countClaim("error")
+		m.mu.Lock()
 		held.releasePending = true
+		m.mu.Unlock()
 		return
 	}
+	m.mu.Lock()
 	delete(m.held, key)
+	m.mu.Unlock()
 	countClaimRemoval(
-		held.key,
-		held.taskID,
+		key,
+		taskID,
 		pairRemovalResult(primaryResult, secondaryResult),
-		held.leaseToken,
+		token,
 	)
 }
 
-// renewDueClaims renews every due claim, one after another. The clock is
-// re-read before each claim and the fence is re-evaluated after each request.
+// renewDueClaims renews every due claim, one key at a time. The clock is
+// re-read before each claim, and each claim's fence is evaluated before it is
+// renewed.
 func (m *leaseManager) renewDueClaims(ctx context.Context) {
 	for _, key := range m.heldKeys() {
-		held, ok := m.held[key]
-		if !ok || held.pendingJobDeletion || held.releasePending {
-			continue
-		}
-		now := m.currentDateTime.Now()
-		if !held.renewNextTick && !renewDue(now, held.lastRenewAt) {
-			continue
-		}
-		m.renewClaim(ctx, key, held, now)
-		m.evaluateFence(ctx, m.currentDateTime.Now())
+		m.withKey(key, func(held *heldClaim) {
+			now := m.currentDateTime.Now()
+			m.mu.Lock()
+			pending := held.pendingJobDeletion || held.releasePending
+			renewNext := held.renewNextTick
+			lastRenewAt := held.lastRenewAt
+			m.mu.Unlock()
+			if pending {
+				return
+			}
+			if !renewNext && !renewDue(now, lastRenewAt) {
+				return
+			}
+			m.evaluateFenceHeld(ctx, key, held, now)
+			if _, still := m.getHeld(key); !still {
+				return
+			}
+			m.renewClaim(ctx, key, held, now)
+		})
 	}
 }
 
 // renewClaim renews both refs of a held claim with one deadline and counts one
 // outcome for the claim. A failed primary renew leaves the pair's effective
 // expiry at its previous value even when the secondary write succeeds, so the
-// fence never reads a lease the primary does not have.
+// fence never reads a lease the primary does not have. The caller holds the
+// claim's key lock.
 func (m *leaseManager) renewClaim(
 	ctx context.Context,
 	key string,
 	held *heldClaim,
 	now libtime.DateTime,
 ) {
+	m.mu.Lock()
 	held.lastRenewAt = now
 	held.renewNextTick = false
+	taskID, token := held.taskID, held.leaseToken
+	target := held.target
+	spawnedAt := held.spawnedAt
+	m.mu.Unlock()
 	result := "renewed"
 
 	reqCtx, cancel := m.requestContext(ctx)
 	renewed, err := m.claimClient.Renew(
 		reqCtx,
-		held.target,
+		target,
 		m.cluster,
-		held.leaseToken,
-		claimantTaskID(held.target, held.taskID),
-		held.spawnedAt,
+		token,
+		claimantTaskID(target, taskID),
+		spawnedAt,
 		leaseSeconds(),
 	)
 	cancel()
 	switch {
 	case err == nil:
+		m.mu.Lock()
 		held.leaseToken = renewed.LeaseToken
 		held.leaseUntil = renewed.LeaseUntil
+		m.mu.Unlock()
 	case errors.Is(err, ErrLeaseLost):
 		var ok bool
 		result, ok = m.renewReadBack(ctx, held)
@@ -400,7 +517,11 @@ func (m *leaseManager) renewClaim(
 		}
 	}
 
-	if held.secondKey == "" {
+	m.mu.Lock()
+	secondKey, secondTarget, secondToken := held.secondKey, held.secondTarget, held.secondToken
+	spawnedAt = held.spawnedAt
+	m.mu.Unlock()
+	if secondKey == "" {
 		countClaim(result)
 		return
 	}
@@ -408,22 +529,26 @@ func (m *leaseManager) renewClaim(
 	reqCtx, cancel = m.requestContext(ctx)
 	secondRenewed, err := m.claimClient.Renew(
 		reqCtx,
-		held.secondTarget,
+		secondTarget,
 		m.cluster,
-		held.secondToken,
-		claimantTaskID(held.secondTarget, held.taskID),
-		held.spawnedAt,
+		secondToken,
+		claimantTaskID(secondTarget, taskID),
+		spawnedAt,
 		leaseSeconds(),
 	)
 	cancel()
 	switch {
 	case err == nil:
+		m.mu.Lock()
 		held.secondToken = secondRenewed.LeaseToken
+		m.mu.Unlock()
 		countClaim(result)
 	case errors.Is(err, ErrLeaseLost):
 		m.claimLost(ctx, key, held)
 	default:
+		m.mu.Lock()
 		held.renewNextTick = true
+		m.mu.Unlock()
 		// countClaim mirrors renew_failed into executor_spawn_claim_total as the
 		// lapsed/renew class, so this path needs no increment of its own.
 		countClaim("renew_failed")
@@ -431,47 +556,62 @@ func (m *leaseManager) renewClaim(
 }
 
 // claimLost deletes the Job and drops the claim without contacting the API: a
-// lost lease is already gone, so releasing it would only be refused.
+// lost lease is already gone, so releasing it would only be refused. The caller
+// holds the claim's key lock.
 func (m *leaseManager) claimLost(ctx context.Context, key string, held *heldClaim) {
-	countClaimRemoval(key, held.taskID, "claim_lost", held.leaseToken)
-	if err := m.jobControl.DeleteJob(ctx, held.taskID); err != nil {
+	m.mu.Lock()
+	taskID, token := held.taskID, held.leaseToken
+	m.mu.Unlock()
+	countClaimRemoval(key, taskID, "claim_lost", token)
+	if err := m.jobControl.DeleteJob(ctx, taskID); err != nil {
 		countClaim("error")
+		m.mu.Lock()
 		held.pendingJobDeletion = true
 		held.pendingDeletionPath = "lost"
+		m.mu.Unlock()
 		return
 	}
+	m.mu.Lock()
 	delete(m.held, key)
+	m.mu.Unlock()
 }
 
 // renewReadBack decides a failed primary renew from a fresh read, after
 // re-running the fence. It returns the result label the caller must count and
 // whether the claim is still held. On a recovered renew it adopts the token and
-// lease the read returned; it never counts.
+// lease the read returned; it never counts. The caller holds the claim's key
+// lock.
 func (m *leaseManager) renewReadBack(
 	ctx context.Context,
 	held *heldClaim,
 ) (string, bool) {
-	m.evaluateFence(ctx, m.currentDateTime.Now())
-	if _, ok := m.held[held.key]; !ok {
+	key := held.key
+	m.evaluateFenceHeld(ctx, key, held, m.currentDateTime.Now())
+	if _, ok := m.getHeld(key); !ok {
 		return "", false
 	}
+	m.mu.Lock()
+	target, token := held.target, held.leaseToken
+	m.mu.Unlock()
 	reqCtx, cancel := m.requestContext(ctx)
-	listed, err := m.readBack(reqCtx, held.target)
+	listed, err := m.readBack(reqCtx, target)
 	cancel()
 	switch {
 	case err != nil:
 		return "renew_failed", true
-	case m.heldByUs(listed) && listed.LeaseToken == held.leaseToken:
+	case m.heldByUs(listed) && listed.LeaseToken == token:
 		// The token is unchanged, so the renew did not land: this is one failed
 		// interval, not a recovery. Adopting the listed lease here would report a
 		// renewal that never happened.
 		return "renew_failed", true
 	case m.heldByUs(listed):
+		m.mu.Lock()
 		held.leaseToken = listed.LeaseToken
 		held.leaseUntil = listed.LeaseUntil
+		m.mu.Unlock()
 		return "recovered", true
 	default:
-		m.claimLost(ctx, held.key, held)
+		m.claimLost(ctx, key, held)
 		return "", false
 	}
 }
