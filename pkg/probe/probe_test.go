@@ -183,6 +183,67 @@ var _ = Describe("HealthcheckRunner", func() {
 		)
 	})
 
+	Context("a Config that does not accept healthcheck is not probed", func() {
+		DescribeTable("probe eligibility follows the effective task-type set",
+			func(spec agentv1.ConfigSpec, wantPublishes int) {
+				configProvider.GetReturns([]agentv1.Config{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "agent-a"},
+						Spec:       spec,
+					},
+				}, nil)
+
+				Expect(runner.Run(ctx)).To(Succeed())
+				Expect(publisher.PublishCallCount()).To(Equal(wantPublishes))
+			},
+			Entry("own taskType only (a2a-worker Config) is skipped",
+				agentv1.ConfigSpec{
+					Assignee: "a2a-worker-8b4067ea18fcf149",
+					TaskType: "a2a-worker-8b4067ea18fcf149",
+				}, 0),
+			Entry("taskTypes without healthcheck is skipped",
+				agentv1.ConfigSpec{Assignee: "agent-a", TaskTypes: []string{"llm"}}, 0),
+			Entry(
+				"taskTypes with healthcheck is probed",
+				agentv1.ConfigSpec{
+					Assignee:  "agent-a",
+					TaskTypes: []string{"llm", "healthcheck"},
+				},
+				2,
+			),
+			Entry("taskType healthcheck is probed",
+				agentv1.ConfigSpec{Assignee: "agent-a", TaskType: "healthcheck"}, 2),
+			Entry("empty effective set is probed (executor applies no type filter)",
+				agentv1.ConfigSpec{Assignee: "agent-a"}, 2),
+		)
+
+		It("probes only the Configs that accept healthcheck in a mixed list", func() {
+			configProvider.GetReturns([]agentv1.Config{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "a2a-worker-a"},
+					Spec: agentv1.ConfigSpec{
+						Assignee: "a2a-worker-a",
+						TaskType: "a2a-worker-a",
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "claude-headless"},
+					Spec: agentv1.ConfigSpec{
+						Assignee:  "claude-headless",
+						TaskTypes: []string{"llm", "healthcheck"},
+					},
+				},
+			}, nil)
+
+			Expect(runner.Run(ctx)).To(Succeed())
+			Expect(publisher.PublishCallCount()).To(Equal(2))
+			_, _, createPayload := publisher.PublishArgsForCall(0)
+			createCmd, ok := createPayload.(taskcmd.CreateCommand)
+			Expect(ok).To(BeTrue())
+			Expect(createCmd.Frontmatter).To(HaveKeyWithValue("assignee", "claude-headless"))
+		})
+	})
+
 	Context("create-task publish fails", func() {
 		BeforeEach(func() {
 			configProvider.GetReturns([]agentv1.Config{

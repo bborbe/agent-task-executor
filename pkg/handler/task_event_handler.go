@@ -630,6 +630,16 @@ func (h *taskEventHandler) parseAndFilter(
 		return lib.Task{}, nil, true, nil
 	}
 
+	// Stage filter before Config resolution, for the same reason as the
+	// foreign-cluster skip above: a task for another stage is not this
+	// executor's to resolve, so its assignee must not be counted as a
+	// skipped_unknown_assignee. A dev-stage record whose assignee has no Config
+	// on prod otherwise raised AgentUnknownAssignee on nukeprod.
+	stage := task.Frontmatter.Stage()
+	if result, skip := h.stageSkipResult(task, stage); skip {
+		return h.skipAndEvict(task, result)
+	}
+
 	// A terminal task is never driven, even when a Config lists its status in
 	// trigger.statuses — the status-side twin of the terminal-phase gate below.
 	// It sits ABOVE resolveConfig, which counts a skipped_unknown_assignee: a
@@ -689,11 +699,6 @@ func (h *taskEventHandler) parseAndFilter(
 	if phase == nil || !effectiveTriggerPhases(config).Contains(*phase) {
 		glog.V(3).Infof("skip task %s with phase %v", task.TaskIdentifier, phase)
 		return h.skipAndEvict(task, "skipped_phase")
-	}
-
-	stage := task.Frontmatter.Stage()
-	if result, skip := h.stageSkipResult(task, stage); skip {
-		return h.skipAndEvict(task, result)
 	}
 
 	if task.Frontmatter.Assignee() == "" {
@@ -1688,6 +1693,16 @@ func (h *taskEventHandler) reconcileTask(
 		h.removeDeferredEntry(task.TaskIdentifier)
 		return h.refuseReconcile(task, metrics.ReconcileRefusedGateForeignCluster)
 	}
+	// Stage filter before Config resolution — the floor's twin of parseAndFilter's
+	// placement: resolveConfigForReconcile counts a skipped_unknown_assignee, and a
+	// task on another stage is not this executor's to resolve.
+	if h.stageFilter && task.Frontmatter.Stage() != string(h.branch) {
+		if h.pinOutsidePool(task, task.Frontmatter.Stage()) {
+			h.logPinOutsidePool(task, task.Frontmatter.Stage())
+			metrics.TaskEventsTotal.WithLabelValues("pin_outside_pool").Inc()
+		}
+		return h.refuseReconcile(task, metrics.ReconcileRefusedGateStageMismatch)
+	}
 	// A terminal status is never a candidate, even when a Config lists it in
 	// trigger.statuses. This keeps a finished task out of the candidate set the
 	// re-drive cap is charged against, and sits ABOVE resolveConfigForReconcile
@@ -1750,13 +1765,6 @@ func (h *taskEventHandler) reconcileTask(
 	// agent an empty task file instead of the task text.
 	if IsTerminal(*phase) {
 		return h.refuseReconcile(task, metrics.ReconcileRefusedGateTerminalPhase)
-	}
-	if h.stageFilter && task.Frontmatter.Stage() != string(h.branch) {
-		if h.pinOutsidePool(task, task.Frontmatter.Stage()) {
-			h.logPinOutsidePool(task, task.Frontmatter.Stage())
-			metrics.TaskEventsTotal.WithLabelValues("pin_outside_pool").Inc()
-		}
-		return h.refuseReconcile(task, metrics.ReconcileRefusedGateStageMismatch)
 	}
 	// A parked task (empty routing value) is eligible when its declared
 	// task_type resolved to a Config on this floor-only path. resolveConfig
@@ -1907,58 +1915,6 @@ func triggerBudgetWrite(
 func taskCluster(task lib.Task) string {
 	v, _ := task.Frontmatter["cluster"].(string)
 	return v
-}
-
-// pinOutsidePool reports whether the task is pinned to this executor while its
-// stage sits outside this executor's pool, so it can never run here.
-//
-// The pin must be non-empty: taskCluster returns "" both for a task with no
-// cluster frontmatter and for an executor built with CLUSTER="", so a bare
-// `taskCluster(task) == h.cluster` would report every untagged stage-mismatched
-// task on an unpinned executor as a dead pin. A task with no pin is a plain
-// stage skip.
-func (h *taskEventHandler) pinOutsidePool(task lib.Task, stage string) bool {
-	c := taskCluster(task)
-	return c != "" && c == h.cluster && stage != string(h.branch)
-}
-
-// stageSkipResult decides what a stage-filter mismatch means. A task whose
-// cluster pin names this executor while its stage sits outside this executor's
-// pool can never run here, so it is reported as a dead pin rather than folded
-// into the plain stage skip; a task with no cluster pin is an ordinary stage
-// skip and must not be reported. Returns skip=false when the task passes the
-// filter.
-func (h *taskEventHandler) stageSkipResult(
-	task lib.Task,
-	stage string,
-) (string, bool) {
-	if !h.stageFilter || stage == string(h.branch) {
-		return "", false
-	}
-	if h.pinOutsidePool(task, stage) {
-		h.logPinOutsidePool(task, stage)
-		return "pin_outside_pool", true
-	}
-	glog.V(3).Infof(
-		"skip task %s with stage %s (executor branch %s)",
-		task.TaskIdentifier, stage, h.branch,
-	)
-	return "skipped_stage", true
-}
-
-// logPinOutsidePool reports a task whose cluster pin names this executor while
-// its stage sits outside this executor's pool. Such a task can never run here,
-// and before this line it did so silently: the pin was neither foreign (so the
-// foreign-cluster skip did not fire) nor runnable, so nothing anywhere in the
-// fleet recorded it. Both the Kafka path and the reconcile floor call this.
-//
-// It is logged at V(2) because that is the level the deployed executors run at
-// (-v=2); the neighbouring plain stage skip is V(3) and would be invisible.
-func (h *taskEventHandler) logPinOutsidePool(task lib.Task, stage string) {
-	glog.V(2).Infof(
-		"event=pin_outside_pool task=%s cluster=%s stage=%s",
-		task.TaskIdentifier, h.cluster, stage,
-	)
 }
 
 // isForeignCluster reports whether the task names a cluster other than the one
