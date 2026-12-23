@@ -113,6 +113,12 @@ func (h *taskEventHandler) recentlySucceeded(ctx context.Context, task lib.Task)
 	return true
 }
 
+// LastSuccess implements pkg.SuccessLookup: the task's latest successful Job at
+// the task's current phase, from memory and the shared success store.
+func (h *taskEventHandler) LastSuccess(ctx context.Context, task lib.Task) (pkg.SucceededJob, bool) {
+	return h.lastSuccess(ctx, task, taskPhase(task))
+}
+
 // lastSuccess returns the task's latest successful Job at phase.
 //
 // Both sources are consulted and the later completion wins. Memory alone is not

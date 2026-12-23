@@ -55,6 +55,10 @@ type JobWatcher interface {
 	// IsJobEndPending reports whether jobName in namespace is waiting for or
 	// being handled by the job-end worker pool.
 	IsJobEndPending(namespace libk8s.Namespace, name string) bool
+	// GetJob reads the Job from the API server. A missing Job returns the
+	// Kubernetes NotFound error unchanged, so the caller can tell "really gone"
+	// from a failed read.
+	GetJob(ctx context.Context, namespace libk8s.Namespace, name string) (*batchv1.Job, error)
 }
 
 // NewJobWatcher creates a JobWatcher. The executor namespace is watched
@@ -594,6 +598,13 @@ func (w *jobWatcher) EnqueueJobEnd(job *batchv1.Job) {
 // handled by the job-end worker pool.
 func (w *jobWatcher) IsJobEndPending(namespace libk8s.Namespace, name string) bool {
 	return w.endQueue.pending(JobEndKey{Namespace: namespace.String(), Name: name})
+}
+
+// GetJob reads the Job from the API server. A missing Job returns the Kubernetes
+// NotFound error unchanged, so the caller can tell "really gone" from a failed
+// read.
+func (w *jobWatcher) GetJob(ctx context.Context, namespace libk8s.Namespace, name string) (*batchv1.Job, error) {
+	return w.kubeClient.BatchV1().Jobs(namespace.String()).Get(ctx, name, metav1.GetOptions{})
 }
 
 // runJobEndWorker handles queued Jobs until ctx is done.
