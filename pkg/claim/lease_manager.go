@@ -76,6 +76,8 @@ const (
 // run's result. It returns an error when the record did not land; the lease
 // manager retries it on every later tick until it succeeds, because the store
 // that failed is often the same one whose outage caused the fence.
+//
+//counterfeiter:generate -o ../../mocks/run_failure_recorder.go --fake-name FakeRunFailureRecorder . RunFailureRecorder
 type RunFailureRecorder interface {
 	RecordRunFailure(ctx context.Context, taskID string, reason string) error
 }
