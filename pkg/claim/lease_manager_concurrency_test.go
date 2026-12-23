@@ -26,6 +26,9 @@ type blockingClaimClient struct {
 	inner claim.ClaimClient
 	mu    sync.Mutex
 	gates map[string]*callGate
+	// deadlines records the last context deadline seen per method|key, so a
+	// test can tell whether a request context was already expired.
+	deadlines map[string]time.Time
 }
 
 type callGate struct {
@@ -35,7 +38,19 @@ type callGate struct {
 }
 
 func newBlockingClaimClient(inner claim.ClaimClient) *blockingClaimClient {
-	return &blockingClaimClient{inner: inner, gates: map[string]*callGate{}}
+	return &blockingClaimClient{
+		inner:     inner,
+		gates:     map[string]*callGate{},
+		deadlines: map[string]time.Time{},
+	}
+}
+
+// deadline returns the last context deadline seen for method on key.
+func (c *blockingClaimClient) deadline(method string, key string) (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	at, ok := c.deadlines[method+"|"+key]
+	return at, ok
 }
 
 // hold makes every call method for key block until release is called. It
@@ -66,6 +81,9 @@ func (c *blockingClaimClient) wait(
 		return nil
 	}
 	c.mu.Lock()
+	if deadline, has := ctx.Deadline(); has {
+		c.deadlines[method+"|"+key] = deadline
+	}
 	gate := c.gates[method+"|"+key]
 	c.mu.Unlock()
 	if gate == nil {
@@ -475,6 +493,58 @@ var _ = Describe("LeaseManager per-key concurrency", func() {
 			// Both refs are gone: a fresh claim on the secondary key succeeds.
 			_, err = mgr.Claim(ctx, secondary, "t-next")
 			Expect(err).NotTo(HaveOccurred())
+		})
+
+	It("renews another claim while a fence-due claim is busy",
+		SpecTimeout(15*time.Second), func(ctx SpecContext) {
+			mgr, client := newManager()
+			_, err := mgr.Claim(ctx, "claims/task/fence-past-a", "t-fence-past-a")
+			Expect(err).NotTo(HaveOccurred())
+			// Renew A once so its lease runs from t0+60.
+			advance(clock, 60*libtime.Second)
+			Expect(mgr.Tick(ctx)).To(Succeed())
+			// Claim B later so its fence point is still in the future when A's has passed.
+			advance(clock, 60*libtime.Second)
+			_, err = mgr.Claim(ctx, "claims/task/fence-past-b", "t-fence-past-b")
+			Expect(err).NotTo(HaveOccurred())
+			// At t0+300: A (lease t0+360, fence t0+300) is fence-due, B
+			// (lease t0+420, fence t0+360) is due for renewal.
+			advance(clock, 180*libtime.Second)
+
+			entered, release := client.hold("release", "claims/task/fence-past-a")
+			releaseDone := make(chan error, 1)
+			go func() {
+				defer GinkgoRecover()
+				releaseDone <- mgr.Release(context.Background(), "claims/task/fence-past-a")
+			}()
+			Eventually(entered).Should(Receive())
+
+			Expect(mgr.Tick(ctx)).To(Succeed())
+
+			var leaseUntil libtime.DateTime
+			for _, h := range mgr.HeldClaims() {
+				if h.Key == "claims/task/fence-past-b" {
+					leaseUntil = h.LeaseUntil
+				}
+			}
+			Expect(leaseUntil).NotTo(BeZero())
+			Expect(leaseUntil.Time().Equal(clock.Now().Time().Add(300*time.Second))).To(
+				BeTrue(),
+				"claim B must be renewed while fence-due claim A is busy; leaseUntil=%s",
+				leaseUntil.Time(),
+			)
+			// B's renew context must not be capped at A's already-past fence point.
+			deadline, ok := client.deadline("renew", "claims/task/fence-past-b")
+			Expect(ok).To(BeTrue())
+			Expect(deadline.After(clock.Now().Time())).To(
+				BeTrue(),
+				"renew deadline %s must be after now %s; A's past fence must not cap it",
+				deadline,
+				clock.Now().Time(),
+			)
+
+			release()
+			Expect(<-releaseDone).To(Succeed())
 		})
 })
 
