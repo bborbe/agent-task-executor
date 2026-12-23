@@ -155,6 +155,13 @@ func (a *application) resolvedVaultAliases() []string {
 
 // validate checks the startup configuration before any client is constructed.
 func (a *application) validate(ctx context.Context) error {
+	if a.StartWorkers < 0 {
+		return errors.Errorf(
+			ctx,
+			"start-workers (START_WORKERS) must be >= 0 (0 keeps the inline start), got %d",
+			a.StartWorkers,
+		)
+	}
 	if a.JobTTLSecondsAfterFinished < 0 {
 		return errors.Errorf(
 			ctx,
@@ -492,14 +499,35 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 	)
 	runFuncs = append(
 		runFuncs,
-		factory.CreateClaimLeaseLoopRunFuncs(ctx, claimMode, taskEventHandler, taskView.Ready)...,
+		a.claimLeaseRunFuncs(ctx, claimMode, taskEventHandler, taskView.Ready)...,
 	)
-	runFuncs = append(
-		runFuncs,
-		factory.CreateStartWorkerRunFuncs(a.StartWorkers, taskEventHandler.RunStartWorker)...,
-	)
+	runFuncs = append(runFuncs, taskEventHandler.RunStartWorkers)
 
 	return service.Run(ctx, runFuncs...)
+}
+
+// claimLeaseRunFuncs returns the claim lease loop run funcs when the claim mode
+// takes a claim. A manager that cannot be built is not fatal: the mode's own
+// dispatch decision (shadow proceeds, on fails closed) stays authoritative, and
+// killing the executor here would stop every task on the cluster over a claim
+// fault the mode already tolerates.
+func (a *application) claimLeaseRunFuncs(
+	ctx context.Context,
+	claimMode pkg.ClaimMode,
+	taskEventHandler handler.ClaimLifecycleEventHandler,
+	ready func() bool,
+) []run.Func {
+	if !claimMode.TakesClaim() {
+		return nil
+	}
+	manager, managerErr := taskEventHandler.ClaimLeaseManager(ctx)
+	switch {
+	case managerErr != nil:
+		glog.Warningf("claim lease loop disabled: %v", managerErr)
+	case manager != nil:
+		return factory.CreateClaimLifecycleRunFuncs(manager, ready)
+	}
+	return nil
 }
 
 // pprofHandler returns the /debug/pprof surface, or nil when no auth secret is

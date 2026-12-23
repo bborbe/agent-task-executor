@@ -7,6 +7,8 @@ package handler_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/IBM/sarama"
@@ -17,9 +19,12 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/bborbe/agent-task-executor/mocks"
 	pkg "github.com/bborbe/agent-task-executor/pkg"
 	"github.com/bborbe/agent-task-executor/pkg/handler"
+	"github.com/bborbe/agent-task-executor/pkg/metrics"
 )
 
 var _ = Describe("start queue", func() {
@@ -146,14 +151,42 @@ var _ = Describe("start queue", func() {
 		Consistently(fakeSpawner.SpawnJobCallCount, 200*time.Millisecond).Should(Equal(1))
 
 		close(unblock)
+		Consistently(fakeSpawner.SpawnJobCallCount, 200*time.Millisecond).Should(Equal(1))
 	})
 
-	It("gives each candidate its own deadline, not the pass deadline", func() {
-		var deadline time.Time
+	It("keeps a repeated snapshot that arrived during a failed start for the next start", func() {
+		unblock := make(chan struct{})
+		var calls atomic.Int32
 		fakeSpawner.SpawnJobCalls(func(
 			ctx context.Context, task lib.Task, config pkg.AgentConfiguration, sessionID string,
 		) (string, error) {
-			deadline, _ = ctx.Deadline()
+			if calls.Add(1) == 1 {
+				<-unblock
+				return "", errors.New("spawn failed")
+			}
+			return "job-1", nil
+		})
+		h := newHandler(handler.WithStartWorkers(1))
+		workerCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() { _ = h.RunStartWorker(workerCtx) }()
+
+		Expect(h.ConsumeMessage(ctx, buildMsg(executionTask("tid-j")))).To(BeNil())
+		Eventually(fakeSpawner.SpawnJobCallCount).Should(Equal(1))
+		// The same snapshot arriving while the first start is in flight is kept
+		// pending, so a failed start retries it instead of losing it.
+		Expect(h.ConsumeMessage(ctx, buildMsg(executionTask("tid-j")))).To(BeNil())
+		close(unblock)
+		Eventually(fakeSpawner.SpawnJobCallCount).Should(Equal(2))
+	})
+
+	It("gives each candidate its own deadline, not the pass deadline", func() {
+		deadlines := make(chan time.Time, 1)
+		fakeSpawner.SpawnJobCalls(func(
+			ctx context.Context, task lib.Task, config pkg.AgentConfiguration, sessionID string,
+		) (string, error) {
+			deadline, _ := ctx.Deadline()
+			deadlines <- deadline
 			return "job-1", nil
 		})
 		h := newHandler(
@@ -166,6 +199,8 @@ var _ = Describe("start queue", func() {
 
 		Expect(h.ConsumeMessage(ctx, buildMsg(executionTask("tid-d")))).To(BeNil())
 		Eventually(fakeSpawner.SpawnJobCallCount).Should(Equal(1))
+		var deadline time.Time
+		Eventually(deadlines).Should(Receive(&deadline))
 		Expect(deadline.IsZero()).To(BeFalse())
 		Expect(time.Until(deadline)).To(BeNumerically(">", 10*time.Second))
 	})
@@ -230,6 +265,68 @@ var _ = Describe("start queue", func() {
 		defer cancel()
 		go func() { _ = h.RunStartWorker(workerCtx) }()
 
+		Consistently(fakeSpawner.SpawnJobCallCount, 300*time.Millisecond).Should(Equal(0))
+	})
+
+	It("does not count a queued reconcile candidate as redriven until it is started", func() {
+		task := lib.Task{
+			TaskIdentifier: "tid-g",
+			Vault:          testTaskVault,
+			Frontmatter: lib.TaskFrontmatter{
+				"status":   "in_progress",
+				"phase":    string(domain.TaskPhasePlanning),
+				"assignee": "claude",
+				"stage":    "prod",
+			},
+		}
+		fakeView.SnapshotReturns([]lib.Task{task})
+		before := testutil.ToFloat64(metrics.ReconcileRedrivenTotal)
+		h := newHandler(handler.WithStartWorkers(1))
+
+		Expect(h.ReconcileOnce(ctx)).To(BeNil())
+		Expect(testutil.ToFloat64(metrics.ReconcileRedrivenTotal)).To(Equal(before))
+
+		workerCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() { _ = h.RunStartWorker(workerCtx) }()
+		Eventually(fakeSpawner.SpawnJobCallCount).Should(Equal(1))
+		Eventually(func() float64 {
+			return testutil.ToFloat64(metrics.ReconcileRedrivenTotal)
+		}).Should(Equal(before + 1))
+	})
+
+	It("drops a queued reconcile candidate whose deferred epoch was bumped", func() {
+		task := lib.Task{
+			TaskIdentifier: "tid-h",
+			Vault:          testTaskVault,
+			Frontmatter: lib.TaskFrontmatter{
+				"status":   "in_progress",
+				"phase":    string(domain.TaskPhasePlanning),
+				"assignee": "claude",
+				"stage":    "prod",
+			},
+		}
+		fakeView.SnapshotReturns([]lib.Task{task})
+		h := newHandler(handler.WithStartWorkers(1))
+		Expect(h.ReconcileOnce(ctx)).To(BeNil())
+
+		// A skipped event for the same task evicts its deferred state and bumps
+		// the epoch the queued candidate was pinned to.
+		skipped := lib.Task{
+			TaskIdentifier: task.TaskIdentifier,
+			Vault:          testTaskVault,
+			Frontmatter: lib.TaskFrontmatter{
+				"status":   "todo",
+				"phase":    string(domain.TaskPhasePlanning),
+				"assignee": "claude",
+				"stage":    "prod",
+			},
+		}
+		Expect(h.ConsumeMessage(ctx, buildMsg(skipped))).To(BeNil())
+
+		workerCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() { _ = h.RunStartWorker(workerCtx) }()
 		Consistently(fakeSpawner.SpawnJobCallCount, 300*time.Millisecond).Should(Equal(0))
 	})
 

@@ -6,10 +6,12 @@ package handler
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"time"
 
 	lib "github.com/bborbe/agent"
+	"github.com/bborbe/run"
 	libtime "github.com/bborbe/time"
 	"github.com/golang/glog"
 
@@ -25,41 +27,70 @@ import (
 // Coalescing: the queue is keyed by task identifier, so only the newest event
 // for a task is kept. A task already in flight is marked again; when the
 // starter finishes, the newest snapshot is queued once more.
+//
+// Bound: the queue holds at most one entry per distinct task identifier, and
+// only tasks that passed the spawnable filter (in_progress, a spawnable phase,
+// an assignee) are enqueued. Its size is therefore bounded by the number of
+// distinct open tasks, and a newer event for a task replaces its entry instead
+// of adding one — no task is ever dropped when many events arrive.
 type startQueue struct {
 	mu       sync.Mutex
 	pending  map[lib.TaskIdentifier]startEntry
 	order    []lib.TaskIdentifier
-	inFlight map[lib.TaskIdentifier]struct{}
+	inFlight map[lib.TaskIdentifier]lib.Task
 	wake     chan struct{}
 	now      libtime.CurrentDateTimeGetter
 }
 
 type startEntry struct {
-	task     lib.Task
-	config   *pkg.AgentConfiguration
-	queuedAt time.Time
+	task   lib.Task
+	config *pkg.AgentConfiguration
+	// claim pins the reconcile pass's removal epoch for a candidate it queued;
+	// nil for the Kafka consumer path.
+	claim *deferredClaim
+	// fromReconcile marks an entry queued by the reconcile pass, so the starter
+	// counts the redrive only once the spawn actually happened.
+	fromReconcile bool
+	queuedAt      time.Time
 }
 
 func newStartQueue(now libtime.CurrentDateTimeGetter) *startQueue {
 	return &startQueue{
 		pending:  make(map[lib.TaskIdentifier]startEntry),
-		inFlight: make(map[lib.TaskIdentifier]struct{}),
+		inFlight: make(map[lib.TaskIdentifier]lib.Task),
 		wake:     make(chan struct{}, 1),
 		now:      now,
 	}
 }
 
 // enqueue records a task for start. A newer snapshot for the same task replaces
-// an older pending one; a snapshot arriving while the task is in flight is kept
-// and queued again when the starter finishes.
-func (q *startQueue) enqueue(task lib.Task, config *pkg.AgentConfiguration) {
+// an older pending one (keeping the first queuedAt, so a coalesced task is not
+// reported as younger than it is); a snapshot arriving while the task is in
+// flight is kept and queued again when the starter finishes — dropped again by
+// done when that start succeeded with the same snapshot, so an identical
+// repeat does not start a second time, but kept when the start failed.
+func (q *startQueue) enqueue(
+	task lib.Task,
+	config *pkg.AgentConfiguration,
+	claim *deferredClaim,
+	fromReconcile bool,
+) {
 	q.mu.Lock()
 	id := task.TaskIdentifier
-	if _, ok := q.pending[id]; !ok {
+	queuedAt := q.now.Now().Time()
+	if prev, ok := q.pending[id]; ok {
+		queuedAt = prev.queuedAt
+	} else {
 		q.order = append(q.order, id)
 	}
-	q.pending[id] = startEntry{task: task, config: config, queuedAt: q.now.Now().Time()}
-	q.updateMetricsLocked()
+	q.pending[id] = startEntry{
+		task:          task,
+		config:        config,
+		claim:         claim,
+		fromReconcile: fromReconcile,
+		queuedAt:      queuedAt,
+	}
+	metrics.StartQueueLength.Set(float64(len(q.pending)))
 	q.mu.Unlock()
 	q.signal()
 }
@@ -84,12 +115,11 @@ func (q *startQueue) next(ctx context.Context) (startEntry, bool) {
 			q.order = append(q.order[:i], q.order[i+1:]...)
 			entry := q.pending[id]
 			delete(q.pending, id)
-			q.inFlight[id] = struct{}{}
-			q.updateMetricsLocked()
+			q.inFlight[id] = entry.task
+			metrics.StartQueueLength.Set(float64(len(q.pending)))
 			q.mu.Unlock()
 			return entry, true
 		}
-		q.updateMetricsLocked()
 		q.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -103,10 +133,19 @@ func (q *startQueue) next(ctx context.Context) (startEntry, bool) {
 
 // done marks the task's in-flight start as finished. A newer snapshot queued
 // while it was in flight stays pending and is picked up by the next next().
-func (q *startQueue) done(id lib.TaskIdentifier) {
+func (q *startQueue) done(id lib.TaskIdentifier, started bool) {
 	q.mu.Lock()
+	running := q.inFlight[id]
 	delete(q.inFlight, id)
-	q.updateMetricsLocked()
+	if started {
+		// An identical snapshot that arrived while this start was in flight is
+		// dropped: the task just started, so a second attempt would be a
+		// duplicate. A failed start leaves it pending to be retried.
+		if pending, ok := q.pending[id]; ok && reflect.DeepEqual(pending.task, running) {
+			delete(q.pending, id)
+		}
+	}
+	metrics.StartQueueLength.Set(float64(len(q.pending)))
 	q.mu.Unlock()
 	q.signal()
 }
@@ -118,22 +157,17 @@ func (q *startQueue) signal() {
 	}
 }
 
-// refreshMetrics republishes the queue gauges so the oldest-age gauge keeps
-// moving while the queue is idle.
+// refreshMetrics republishes the oldest-age gauge. It walks the pending map,
+// so it runs on the metrics tick and never on the enqueue/next hot path.
 func (q *startQueue) refreshMetrics() {
 	q.mu.Lock()
-	q.updateMetricsLocked()
-	q.mu.Unlock()
-}
-
-func (q *startQueue) updateMetricsLocked() {
-	metrics.StartQueueLength.Set(float64(len(q.pending)))
 	var oldest time.Time
 	for _, entry := range q.pending {
 		if oldest.IsZero() || entry.queuedAt.Before(oldest) {
 			oldest = entry.queuedAt
 		}
 	}
+	q.mu.Unlock()
 	if oldest.IsZero() {
 		metrics.StartQueueOldestAgeSeconds.Set(0)
 		return
@@ -156,9 +190,27 @@ const startQueueMetricsInterval = 5 * time.Second
 // pass deadline so a pass deadline cannot cancel an in-flight claim read.
 const defaultCandidateTimeout = 60 * time.Second
 
+// RunStartWorkers runs the configured number of starters concurrently and
+// blocks until they return. main.go runs this as one run func.
+func (h *taskEventHandler) RunStartWorkers(ctx context.Context) error {
+	n := h.startWorkers
+	if n < 1 {
+		n = 1
+	}
+	funcs := make([]run.Func, 0, n)
+	for i := 0; i < n; i++ {
+		funcs = append(funcs, h.RunStartWorker)
+	}
+	for err := range run.Run(ctx, funcs...) {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // RunStartWorker is one starter: it takes queued starts and runs the spawn path
-// outside the Kafka consumer. main.go runs a bounded number of these as run
-// funcs.
+// outside the Kafka consumer.
 func (h *taskEventHandler) RunStartWorker(ctx context.Context) error {
 	for {
 		select {
@@ -175,27 +227,36 @@ func (h *taskEventHandler) RunStartWorker(ctx context.Context) error {
 			timeout = defaultCandidateTimeout
 		}
 		driveCtx, cancel := context.WithTimeout(ctx, timeout)
-		h.runQueuedStart(driveCtx, entry)
+		started := h.runQueuedStart(driveCtx, entry)
 		cancel()
-		h.startQueue.done(entry.task.TaskIdentifier)
+		h.startQueue.done(entry.task.TaskIdentifier, started)
 	}
 }
 
-// runQueuedStart runs the spawn path for one queued task. The queued snapshot
-// can be old, so the task's current state is re-read from the view first and a
-// task that is now terminal or no longer spawnable is skipped.
-func (h *taskEventHandler) runQueuedStart(ctx context.Context, entry startEntry) {
+// runQueuedStart runs the spawn path for one queued task and reports whether a
+// Job was actually started. The queued snapshot can be old, so the task's
+// current state is re-read from the view first and a task that is now terminal
+// or no longer spawnable is skipped.
+func (h *taskEventHandler) runQueuedStart(ctx context.Context, entry startEntry) bool {
 	task, ok := h.freshStartTask(entry.task)
 	if !ok {
-		return
+		return false
 	}
-	if _, err := h.spawnIfNeeded(ctx, task, entry.config); err != nil {
+	outcome, err := h.spawnIfNeededClaimed(ctx, task, entry.config, entry.claim)
+	if err != nil {
 		glog.Warningf(
 			"event=queued_start_failed task=%s err=%v: reconcile will retry",
 			task.TaskIdentifier, err,
 		)
 		metrics.TaskEventsTotal.WithLabelValues("error").Inc()
+		return false
 	}
+	started := outcome == spawnOutcomeSpawned
+	if started && entry.fromReconcile {
+		metrics.ReconcileRedrivenTotal.Inc()
+		glog.Infof("event=reconcile_redrive task=%s", task.TaskIdentifier)
+	}
+	return started
 }
 
 // freshStartTask re-reads the task's current state from the view and reports

@@ -64,6 +64,15 @@ type FakeTaskEventHandler struct {
 	runStartWorkerReturnsOnCall map[int]struct {
 		result1 error
 	}
+	RunStartWorkersStub        func(context.Context) error
+	runStartWorkersMutex       sync.RWMutex
+	runStartWorkersArgsForCall []FakeTaskEventHandlerRunStartWorkersArgs
+	runStartWorkersReturns     struct {
+		result1 error
+	}
+	runStartWorkersReturnsOnCall map[int]struct {
+		result1 error
+	}
 	invocations      map[string][][]interface{}
 	callOrder        []string
 	invocationsMutex sync.RWMutex
@@ -97,6 +106,11 @@ type FakeTaskEventHandlerRunReconcileLoopArgs struct {
 
 // FakeTaskEventHandlerRunStartWorkerArgs holds the arguments of one call to RunStartWorker.
 type FakeTaskEventHandlerRunStartWorkerArgs struct {
+	Arg1 context.Context
+}
+
+// FakeTaskEventHandlerRunStartWorkersArgs holds the arguments of one call to RunStartWorkers.
+type FakeTaskEventHandlerRunStartWorkersArgs struct {
 	Arg1 context.Context
 }
 
@@ -498,6 +512,73 @@ func (fake *FakeTaskEventHandler) RunStartWorkerReturnsOnCall(i int, result1 err
 		})
 	}
 	fake.runStartWorkerReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkers(arg1 context.Context) error {
+	fake.runStartWorkersMutex.Lock()
+	ret, specificReturn := fake.runStartWorkersReturnsOnCall[len(fake.runStartWorkersArgsForCall)]
+	fake.runStartWorkersArgsForCall = append(fake.runStartWorkersArgsForCall, FakeTaskEventHandlerRunStartWorkersArgs{arg1})
+	stub := fake.RunStartWorkersStub
+	fakeReturns := fake.runStartWorkersReturns
+	fake.recordInvocation("RunStartWorkers", []interface{}{arg1})
+	fake.runStartWorkersMutex.Unlock()
+	if stub != nil {
+		return stub(arg1)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkersCallCount() int {
+	fake.runStartWorkersMutex.RLock()
+	defer fake.runStartWorkersMutex.RUnlock()
+	return len(fake.runStartWorkersArgsForCall)
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkersCalls(stub func(context.Context) error) {
+	fake.runStartWorkersMutex.Lock()
+	defer fake.runStartWorkersMutex.Unlock()
+	fake.RunStartWorkersStub = stub
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkersArgsForCall(i int) context.Context {
+	fake.runStartWorkersMutex.RLock()
+	defer fake.runStartWorkersMutex.RUnlock()
+	argsForCall := fake.runStartWorkersArgsForCall[i]
+	return argsForCall.Arg1
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkersArgs() []FakeTaskEventHandlerRunStartWorkersArgs {
+	fake.runStartWorkersMutex.RLock()
+	defer fake.runStartWorkersMutex.RUnlock()
+	args := make([]FakeTaskEventHandlerRunStartWorkersArgs, len(fake.runStartWorkersArgsForCall))
+	copy(args, fake.runStartWorkersArgsForCall)
+	return args
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkersReturns(result1 error) {
+	fake.runStartWorkersMutex.Lock()
+	defer fake.runStartWorkersMutex.Unlock()
+	fake.RunStartWorkersStub = nil
+	fake.runStartWorkersReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkersReturnsOnCall(i int, result1 error) {
+	fake.runStartWorkersMutex.Lock()
+	defer fake.runStartWorkersMutex.Unlock()
+	fake.RunStartWorkersStub = nil
+	if fake.runStartWorkersReturnsOnCall == nil {
+		fake.runStartWorkersReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.runStartWorkersReturnsOnCall[i] = struct {
 		result1 error
 	}{result1}
 }

@@ -20,7 +20,6 @@ import (
 	"github.com/bborbe/log"
 	"github.com/bborbe/run"
 	libtime "github.com/bborbe/time"
-	"github.com/golang/glog"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
@@ -485,40 +484,4 @@ func CreateTaskEventHandlerOptions(
 		handler.WithStartWorkers(startWorkers),
 		handler.WithCandidateTimeout(reconcileCandidateTimeout),
 	}
-}
-
-// CreateStartWorkerRunFuncs returns n starter run funcs: ConsumeMessage only
-// enqueues a task, and these workers run the claim + Job create outside the
-// consumer. Bounded so a burst of old events does not turn into a wave of
-// parallel claims.
-func CreateStartWorkerRunFuncs(n int, worker run.Func) []run.Func {
-	runFuncs := make([]run.Func, 0, n)
-	for i := 0; i < n; i++ {
-		runFuncs = append(runFuncs, worker)
-	}
-	return runFuncs
-}
-
-// CreateClaimLeaseLoopRunFuncs returns the claim lease loop run funcs when the
-// claim mode takes a claim. A manager that cannot be built is not fatal: the
-// mode's own dispatch decision (shadow proceeds, on fails closed) stays
-// authoritative, and killing the executor here would stop every task on the
-// cluster over a claim fault the mode already tolerates.
-func CreateClaimLeaseLoopRunFuncs(
-	ctx context.Context,
-	claimMode pkg.ClaimMode,
-	taskEventHandler handler.ClaimLifecycleEventHandler,
-	ready func() bool,
-) []run.Func {
-	if !claimMode.TakesClaim() {
-		return nil
-	}
-	manager, managerErr := taskEventHandler.ClaimLeaseManager(ctx)
-	switch {
-	case managerErr != nil:
-		glog.Warningf("claim lease loop disabled: %v", managerErr)
-	case manager != nil:
-		return CreateClaimLifecycleRunFuncs(manager, ready)
-	}
-	return nil
 }
