@@ -154,8 +154,9 @@ func (c *Client) Read(ctx context.Context, target claim.ClaimTarget) (*claim.Cla
 	}
 	result := claimFromRef(*ref, target)
 	if result.LeaseUnreadable {
-		return nil, errors.Errorf(
+		return nil, errors.Wrapf(
 			ctx,
+			claim.ErrLeaseUnreadable,
 			"parse lease_until %q: read %s",
 			ref.LeaseUntil,
 			target.String(),

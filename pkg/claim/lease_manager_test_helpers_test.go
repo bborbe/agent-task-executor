@@ -243,6 +243,13 @@ func (f *fakeJobControl) SetRunning(running map[string]bool) {
 	}
 }
 
+// SetRunningFn replaces the running answer with a per-call function.
+func (f *fakeJobControl) SetRunningFn(fn func(taskID string, call int) (bool, error)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.runningFn = fn
+}
+
 // requestsMatching returns the recorded requests whose path contains part.
 func requestsMatching(requests []fakeRequest, method, part string) []fakeRequest {
 	result := make([]fakeRequest, 0)
