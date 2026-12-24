@@ -49,6 +49,8 @@ var _ = Describe("jobWatcher Lock release from the Job's annotations", func() {
 				"assignee": "claude",
 			},
 		}
+		clock := libtime.NewCurrentDateTime()
+		clock.SetNow(libtime.DateTime(completedAt))
 		built, ok := NewJobWatcher(
 			fake.NewClientset(),
 			"test-ns",
@@ -56,7 +58,7 @@ var _ = Describe("jobWatcher Lock release from the Job's annotations", func() {
 			taskStore,
 			publisher,
 			releaser,
-			libtime.NewCurrentDateTime(),
+			clock,
 		).(*jobWatcher)
 		Expect(ok).To(BeTrue())
 		watcher = built

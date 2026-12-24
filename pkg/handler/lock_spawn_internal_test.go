@@ -188,6 +188,8 @@ func newInternalLockHandler(
 	jobSpawner spawner.JobSpawner,
 	manager lock.Manager,
 ) *taskEventHandler {
+	clock := libtime.NewCurrentDateTime()
+	clock.SetNow(libtime.DateTime(time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)))
 	built := NewTaskEventHandler(
 		jobSpawner,
 		"dev",
@@ -198,7 +200,7 @@ func newInternalLockHandler(
 		nil,
 		stubResultPublisher{},
 		pkg.NewTaskStore(),
-		libtime.NewCurrentDateTime(),
+		clock,
 		nil,
 		"v",
 		DefaultReconcilePassTimeout,
