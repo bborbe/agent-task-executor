@@ -53,9 +53,10 @@ const CleanCheckTrustAfter = 300 * time.Second
 // PollInterval is the release/hold/cleanup tick.
 const PollInterval = 10 * libtime.Second
 
-// TakeTimeout and CheckTimeout bound the vault-api lock calls.
+// TakeTimeout bounds one vault-api take or release call.
 const TakeTimeout = 70 * time.Second
 
+// CheckTimeout bounds one vault-api lock check call.
 const CheckTimeout = 15 * time.Second
 
 // SuccessGrace is how long a succeeded Job's lock is held after completion

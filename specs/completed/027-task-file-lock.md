@@ -123,7 +123,7 @@ Modified files:
 
 Not touched (other workers' files):
 
-- `pkg/claim/lease_manager.go`, `pkg/claim/lease_manager_tick.go`, `pkg/claim/success_store.go`, `pkg/handler/claim_wiring.go` — **shared with `bborbe/agent-task-executor#316` (claim renewals): untouched, so #316 merges without conflict.**
+- `pkg/claim/lease_manager.go`, `pkg/claim/lease_manager_tick.go`, `pkg/claim/success_store.go` — **shared with `bborbe/agent-task-executor#316` (claim renewals): untouched, so #316 merges without conflict.** `pkg/handler/claim_wiring.go` is touched only by the lock-mode guards in `leaseManager` and `markClaimSpawned` (no claim-mode behaviour change).
 - `pkg/zombie_sweeper.go`, `pkg/zombie_reason.go` — **shared with the worker on "The Executor Loses Its Job Watch 44-72 Times a Day and Records the Pod as Crashed": untouched.**
 
 ## Failure Modes

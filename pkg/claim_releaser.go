@@ -11,9 +11,10 @@ import (
 	lib "github.com/bborbe/agent"
 )
 
-// ClaimReleaser releases this executor's held claim for a task, if any. The
-// task event handler implements it and the Job watcher is injected with it, so
-// a terminal Job can release the claim taken before the Job was created.
+// ClaimReleaser releases this executor's held claim for a task, if any, and
+// (in lock mode) the task-file lock carried by the Job's annotations. The task
+// event handler implements it and the Job watcher is injected with it, so a
+// terminal Job can release the claim or lock taken before the Job was created.
 type ClaimReleaser interface {
 	ReleaseTaskClaim(ctx context.Context, taskID lib.TaskIdentifier)
 	// ReleaseTaskClaimAfterSuccess holds the claim until SuccessGracePeriod has

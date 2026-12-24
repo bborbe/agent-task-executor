@@ -188,9 +188,10 @@ file is the record.
 ## Unresolved-take cleanup
 
 When a take's outcome is unknown (a `503`/timeout whose resolution ended
-without a clear answer), the `lock_id` is handed to the manager's cleanup loop.
-The loop polls the check every 10 s and acts on the first clear answer (a
-`200`):
+without a clear answer), or when the resolution's re-check returns a clean
+check (no lock), the `lock_id` is handed to the manager's cleanup loop. A clean
+check is not trusted before 300 s from the take start; the loop polls the check
+every 10 s and acts on the first clear answer (a `200`):
 
 - Own `lock_id` seen: release it by `lock_id`, then drop it from the cleanup
   and log `event=lock_unresolved_released`.
@@ -256,6 +257,7 @@ applicable:
 |---|---|
 | `event=lock_taken` | The take returned `200` and the lock was recorded. |
 | `event=lock_refused` | A take was refused by a held or conflicting lock. |
+| `event=lock_key_fallback` | A `pr-review` body yielded no usable pull-request URL, so only the task key was used. |
 | `event=lock_take_failed` | A take failed, was refused without a take, or was unresolved. |
 | `event=lock_stale_task` | The take found the task `completed` or `aborted`. |
 | `event=lock_phase_moved` | The take found a phase different from the spawn phase. |

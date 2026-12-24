@@ -202,7 +202,7 @@ func (h *taskEventHandler) releaseTaskClaimLockedWith(
 }
 
 // ClaimLeaseManager returns this executor's lease manager, or nil in claim mode
-// off, where no manager is constructed.
+// off or in lock mode, where no manager is constructed.
 func (h *taskEventHandler) ClaimLeaseManager(
 	ctx context.Context,
 ) (claim.LeaseManager, error) {

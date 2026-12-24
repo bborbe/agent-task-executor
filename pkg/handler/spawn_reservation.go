@@ -290,6 +290,7 @@ func (h *taskEventHandler) spawnWithReservation(
 	config *pkg.AgentConfiguration,
 	claim *deferredClaim,
 	lock *spawner.LockInfo,
+	onJobCreated func(jobName string),
 ) (string, bool, error) {
 	// Generated once per spawn and threaded through the Job env and the
 	// frontmatter notification.
@@ -298,6 +299,12 @@ func (h *taskEventHandler) spawnWithReservation(
 
 	jobName, spawned, err := h.createJobWithLock(ctx, task, config, claim, sessionID, lock)
 	if jobName != "" {
+		// The Job exists now; a lock-mode caller disarms its release before any
+		// later step (reservation bookkeeping, claim marker, spawn notification)
+		// can panic, so a panic cannot delete the lock of a running Job.
+		if onJobCreated != nil {
+			onJobCreated(jobName)
+		}
 		h.markSpawnReservationSpawned(task.TaskIdentifier, jobName)
 	}
 	if err != nil || !spawned {

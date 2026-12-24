@@ -12,6 +12,7 @@ import (
 	"time"
 
 	lib "github.com/bborbe/agent"
+	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/golang/glog"
 
 	pkg "github.com/bborbe/agent-task-executor/pkg"
@@ -69,6 +70,10 @@ func (h *taskEventHandler) spawnLockedOutcome(
 ) (spawnOutcome, error) {
 	jobName, spawned, err := h.spawnWithTaskFileLock(
 		ctx, task, config, claim, lockRes, lockID,
+		func(jobName string) {
+			*keepReservation = true
+			*releaseLock = false
+		},
 	)
 	if jobName != "" {
 		*keepReservation = true
@@ -82,7 +87,9 @@ func (h *taskEventHandler) spawnLockedOutcome(
 
 // spawnWithTaskFileLock runs the post-take checks and, when they admit, the
 // Job create. It runs after the blanket release defer is armed in
-// spawnIfNeededClaimed, so every refusal here releases the lock by id.
+// spawnIfNeededClaimed, so every refusal here releases the lock by id. The
+// onJobCreated callback disarms that release as soon as the Job exists, before
+// any later step can panic.
 func (h *taskEventHandler) spawnWithTaskFileLock(
 	ctx context.Context,
 	task lib.Task,
@@ -90,6 +97,7 @@ func (h *taskEventHandler) spawnWithTaskFileLock(
 	claim *deferredClaim,
 	lockRes *lockTakeResult,
 	lockID string,
+	onJobCreated func(jobName string),
 ) (string, bool, error) {
 	if ctx.Err() != nil {
 		h.recordLockTakeShutdown(task, lockID)
@@ -103,7 +111,7 @@ func (h *taskEventHandler) spawnWithTaskFileLock(
 		h.recordLockTakeShutdown(task, lockID)
 		return "", false, nil
 	}
-	return h.spawnWithReservation(ctx, task, config, claim, lockInfo)
+	return h.spawnWithReservation(ctx, task, config, claim, lockInfo, onJobCreated)
 }
 
 // recordLockTakeShutdown logs and counts a take whose start context was
@@ -347,7 +355,7 @@ func (h *taskEventHandler) finishLockTake(
 	res *lockTakeResult,
 ) *spawner.LockInfo {
 	taskID := string(task.TaskIdentifier)
-	if res.takeStatus == "completed" || res.takeStatus == "aborted" {
+	if IsTerminalStatus(domain.TaskStatus(res.takeStatus)) {
 		glog.Infof(
 			"event=lock_stale_task task=%s lock_id=%s status=%s",
 			taskID, res.lockID, res.takeStatus,

@@ -43,5 +43,5 @@ Spec 027 built the lock package and the spawn gate. Without the job-end release 
 ## Files Touched
 
 - `pkg/claim_releaser.go`, `pkg/job_watcher.go`, `pkg/handler/claim_lifecycle.go`
-- `pkg/handler/lock_race_test.go`, `pkg/handler/claim_lifecycle_lock_test.go`, `pkg/job_watcher_lock_test.go`
+- `pkg/handler/lock_race_internal_test.go`, `pkg/handler/claim_lifecycle_lock_test.go`, `pkg/job_watcher_lock_test.go`
 - `docs/lock.md`, `docs/claim-lease-protocol.md`, `README.md`, `CHANGELOG.md`

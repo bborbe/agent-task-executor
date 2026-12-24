@@ -546,3 +546,72 @@ func newInternalLockHandlerWithClock(
 	}
 	return h
 }
+
+type panicSpawnPublisher struct{ stubResultPublisher }
+
+func (panicSpawnPublisher) PublishSpawnNotification(
+	context.Context, lib.Task, string, string,
+) error {
+	panic("boom after Job create")
+}
+
+func newInternalLockHandlerWithPublisher(
+	jobSpawner spawner.JobSpawner,
+	manager lock.Manager,
+	publisher pkg.ResultPublisher,
+) *taskEventHandler {
+	clock := libtime.NewCurrentDateTime()
+	clock.SetNow(libtime.DateTime(time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)))
+	built := NewTaskEventHandler(
+		jobSpawner,
+		"dev",
+		"prod",
+		"self",
+		true,
+		true,
+		nil,
+		publisher,
+		pkg.NewTaskStore(),
+		clock,
+		nil,
+		"v",
+		DefaultReconcilePassTimeout,
+		DefaultReconcileInterval,
+		pkg.ClaimModeOff,
+		nil,
+		WithLockManager(manager),
+		WithLockConfig("http://vault-api", "vault-api-gateway", true),
+	)
+	h, ok := built.(*taskEventHandler)
+	if !ok {
+		panic("expected *taskEventHandler")
+	}
+	return h
+}
+
+func TestLockPanicAfterJobCreateKeepsLock(t *testing.T) {
+	manager := &internalLockManager{}
+	jobSpawner := &internalLockSpawner{}
+	h := newInternalLockHandlerWithPublisher(jobSpawner, manager, panicSpawnPublisher{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	func() {
+		defer func() {
+			if recovered := recover(); recovered == nil {
+				t.Fatal("expected the post-create panic to propagate")
+			}
+		}()
+		_, _ = h.spawnIfNeededClaimed(
+			ctx, internalLockTask("tid-panic-after-create"), internalLockConfig(), nil,
+		)
+	}()
+
+	if manager.takeCount() != 1 || jobSpawner.spawned() != 1 {
+		t.Fatalf("takes=%d spawns=%d, want 1 and 1", manager.takeCount(), jobSpawner.spawned())
+	}
+	if manager.releaseByIDCount() != 0 {
+		t.Fatalf("release calls = %d, want 0: the lock release is disarmed once the Job exists",
+			manager.releaseByIDCount())
+	}
+}

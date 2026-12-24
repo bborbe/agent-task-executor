@@ -1086,7 +1086,7 @@ func (h *taskEventHandler) spawnIfNeededClaimed(
 	// Re-take the per-assignee spawn lock for the active-Job and admission
 	// re-check and the Job create itself; the claim marker and the spawn
 	// notification run outside it.
-	jobName, spawned, err := h.spawnWithReservation(ctx, task, config, claim, nil)
+	jobName, spawned, err := h.spawnWithReservation(ctx, task, config, claim, nil, nil)
 	if jobName != "" {
 		keepReservation = true
 		keepClaim = true

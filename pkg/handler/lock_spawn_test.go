@@ -490,7 +490,7 @@ func lockMetric(result string) float64 {
 }
 
 func expectBoundedFreshRelease(lh *lockHarness, wantLockID string) {
-	Expect(lh.manager.releaseByIDCount()).To(Equal(1))
+	Eventually(lh.manager.releaseByIDCount).Should(Equal(1))
 	call := lh.manager.releaseByIDCall(0)
 	Expect(call.lockID).To(Equal(wantLockID))
 	Expect(call.ctxErr).To(BeNil(), "release context must survive the cancelled start")

@@ -31,9 +31,9 @@ const parkWriteAttempts = 3
 const parkWriteRetryDelay = 200 * time.Millisecond
 
 // leaseManager returns this process's single lease manager, constructing it on
-// first use. Only the two claim-taking modes construct one, so a zero-value or
-// otherwise unparsed mode fails closed instead of building a manager nothing
-// asked for.
+// first use. Only the two claim-taking modes construct one; lock mode and a
+// zero-value or otherwise unparsed mode fail closed instead of building a
+// manager nothing asked for.
 //
 // A construction failure is cached for the process lifetime. That is deliberate:
 // the inputs are fixed at startup (the injected factory and the cluster name),
