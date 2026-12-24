@@ -374,66 +374,99 @@ func TestLockPanicAfterTakeReleasesOnceOnFreshContext(t *testing.T) {
 // TestLockReleaseOldLockWhileSpawnPending covers the J1-failed, spawn-pending
 // order: the old lock L1 is released while the replacement spawn is pending, so
 // the replacement's take succeeds and gets its own L2, which is left untouched.
+// lockStateTestServer models one live lock per task: a take while a lock is
+// live answers 409 LOCK_HELD, a release of the current lock clears it, and a
+// release of any other id answers 409 LOCK_ID_MISMATCH.
+type lockStateTestServer struct {
+	mu       sync.Mutex
+	current  string
+	releases []string
+	takes    []string
+}
+
+func newLockStateTestServer() *lockStateTestServer {
+	return &lockStateTestServer{current: "lock-L1"}
+}
+
+func (s *lockStateTestServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.Method {
+	case http.MethodPost:
+		s.handleTake(w, r)
+	case http.MethodGet:
+		s.handleGet(w)
+	case http.MethodDelete:
+		s.handleRelease(w, r)
+	}
+}
+
+func (s *lockStateTestServer) handleTake(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		LockID string `json:"lock_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	s.mu.Lock()
+	if s.current != "" {
+		held := s.current
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error":   map[string]any{"code": "LOCK_HELD", "message": "held"},
+			"lock_id": held,
+		})
+		return
+	}
+	s.current = body.LockID
+	s.takes = append(s.takes, body.LockID)
+	s.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"task_id": "task-release-old",
+		"lock_id": body.LockID,
+		"status":  "in_progress",
+		"phase":   "execution",
+	})
+}
+
+func (s *lockStateTestServer) handleGet(w http.ResponseWriter) {
+	s.mu.Lock()
+	id := s.current
+	s.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"task_id": "task-release-old",
+		"lock_id": id,
+		"status":  "in_progress",
+		"phase":   "execution",
+	})
+}
+
+func (s *lockStateTestServer) handleRelease(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("lock_id")
+	s.mu.Lock()
+	if id != s.current {
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{"code": "LOCK_ID_MISMATCH", "message": "mismatch"},
+		})
+		return
+	}
+	s.current = ""
+	s.releases = append(s.releases, id)
+	s.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]any{"task_id": "task-release-old"})
+}
+
+func (s *lockStateTestServer) snapshot() (string, []string, []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.current,
+		append([]string(nil), s.releases...),
+		append([]string(nil), s.takes...)
+}
+
 func TestLockReleaseOldLockWhileSpawnPending(t *testing.T) {
-	var mu sync.Mutex
-	current := "lock-L1"
-	var releases []string
-	var takes []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.Method {
-		case http.MethodPost:
-			var body struct {
-				LockID string `json:"lock_id"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			mu.Lock()
-			if current != "" {
-				held := current
-				mu.Unlock()
-				w.WriteHeader(http.StatusConflict)
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"error":   map[string]any{"code": "LOCK_HELD", "message": "held"},
-					"lock_id": held,
-				})
-				return
-			}
-			current = body.LockID
-			takes = append(takes, body.LockID)
-			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"task_id": "task-release-old",
-				"lock_id": body.LockID,
-				"status":  "in_progress",
-				"phase":   "execution",
-			})
-		case http.MethodGet:
-			mu.Lock()
-			id := current
-			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"task_id": "task-release-old",
-				"lock_id": id,
-				"status":  "in_progress",
-				"phase":   "execution",
-			})
-		case http.MethodDelete:
-			id := r.URL.Query().Get("lock_id")
-			mu.Lock()
-			if id != current {
-				mu.Unlock()
-				w.WriteHeader(http.StatusConflict)
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"error": map[string]any{"code": "LOCK_ID_MISMATCH", "message": "mismatch"},
-				})
-				return
-			}
-			current = ""
-			releases = append(releases, id)
-			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"task_id": "task-release-old"})
-		}
-	}))
+	state := newLockStateTestServer()
+	server := httptest.NewServer(state)
 	defer server.Close()
 
 	clock := libtime.NewCurrentDateTime()
@@ -445,6 +478,48 @@ func TestLockReleaseOldLockWhileSpawnPending(t *testing.T) {
 		libtime.NewWaiterDuration(),
 	)
 	jobSpawner := &internalLockSpawner{}
+	h := newInternalLockHandlerWithClock(jobSpawner, mgr, clock, server.URL)
+	task := internalLockTask("task-release-old")
+	h.markSpawnPending(task.TaskIdentifier)
+
+	if err := h.ReleaseTaskLock(
+		context.Background(), task.TaskIdentifier, "lock-L1",
+		now.Add(2*time.Hour), "in_progress", "execution", false, time.Time{},
+	); err != nil {
+		t.Fatalf("ReleaseTaskLock = %v, want nil", err)
+	}
+	h.clearSpawnPending(task.TaskIdentifier)
+
+	current, releases, _ := state.snapshot()
+	if current != "" || len(releases) != 1 || releases[0] != "lock-L1" {
+		t.Fatalf("after release: releases=%v current=%q, want [lock-L1] and empty", releases, current)
+	}
+
+	spawnCtx, spawnCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer spawnCancel()
+	outcome, err := h.spawnIfNeededClaimed(spawnCtx, task, internalLockConfig(), nil)
+	if err != nil || outcome != spawnOutcomeSpawned || jobSpawner.spawned() != 1 {
+		t.Fatalf("spawn outcome=%v err=%v spawns=%d, want spawned with 1", outcome, err, jobSpawner.spawned())
+	}
+	held, ok := mgr.Held(string(task.TaskIdentifier))
+	if !ok || held.LockID == "" || held.LockID == "lock-L1" {
+		t.Fatalf("held = %+v ok=%v, want replacement lock L2", held, ok)
+	}
+	_, releases, takes := state.snapshot()
+	if len(releases) != 1 || releases[0] != "lock-L1" {
+		t.Fatalf("releases after replacement = %v, want only [lock-L1] (L2 untouched)", releases)
+	}
+	if len(takes) != 1 || takes[0] != held.LockID {
+		t.Fatalf("takes = %v, held=%q", takes, held.LockID)
+	}
+}
+
+func newInternalLockHandlerWithClock(
+	jobSpawner spawner.JobSpawner,
+	manager lock.Manager,
+	clock libtime.CurrentDateTimeGetter,
+	serverURL string,
+) *taskEventHandler {
 	built := NewTaskEventHandler(
 		jobSpawner,
 		"dev",
@@ -462,64 +537,12 @@ func TestLockReleaseOldLockWhileSpawnPending(t *testing.T) {
 		DefaultReconcileInterval,
 		pkg.ClaimModeOff,
 		nil,
-		WithLockManager(mgr),
-		WithLockConfig(server.URL, "vault-api-gateway", true),
+		WithLockManager(manager),
+		WithLockConfig(serverURL, "vault-api-gateway", true),
 	)
 	h, ok := built.(*taskEventHandler)
 	if !ok {
-		t.Fatal("expected *taskEventHandler")
+		panic("expected *taskEventHandler")
 	}
-	task := internalLockTask("task-release-old")
-	h.markSpawnPending(task.TaskIdentifier)
-
-	if err := h.ReleaseTaskLock(
-		context.Background(),
-		task.TaskIdentifier,
-		"lock-L1",
-		now.Add(2*time.Hour),
-		"in_progress",
-		"execution",
-		false,
-		time.Time{},
-	); err != nil {
-		t.Fatalf("ReleaseTaskLock = %v, want nil", err)
-	}
-	h.clearSpawnPending(task.TaskIdentifier)
-
-	mu.Lock()
-	gotReleases := append([]string(nil), releases...)
-	gotCurrent := current
-	mu.Unlock()
-	if len(gotReleases) != 1 || gotReleases[0] != "lock-L1" || gotCurrent != "" {
-		t.Fatalf("after release: releases=%v current=%q, want [lock-L1] and empty", gotReleases, gotCurrent)
-	}
-
-	spawnCtx, spawnCancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer spawnCancel()
-	outcome, err := h.spawnIfNeededClaimed(
-		spawnCtx, task, internalLockConfig(), nil,
-	)
-	if err != nil {
-		t.Fatalf("spawnIfNeededClaimed = %v", err)
-	}
-	if outcome != spawnOutcomeSpawned {
-		t.Fatalf("outcome = %v, want spawned", outcome)
-	}
-	if jobSpawner.spawned() != 1 {
-		t.Fatalf("spawn calls = %d, want 1", jobSpawner.spawned())
-	}
-	held, ok := mgr.Held(string(task.TaskIdentifier))
-	if !ok || held.LockID == "" || held.LockID == "lock-L1" {
-		t.Fatalf("held = %+v ok=%v, want replacement lock L2", held, ok)
-	}
-	mu.Lock()
-	gotReleases = append([]string(nil), releases...)
-	gotTakes := append([]string(nil), takes...)
-	mu.Unlock()
-	if len(gotReleases) != 1 || gotReleases[0] != "lock-L1" {
-		t.Fatalf("releases after replacement = %v, want only [lock-L1] (L2 untouched)", gotReleases)
-	}
-	if len(gotTakes) != 1 || gotTakes[0] != held.LockID {
-		t.Fatalf("takes = %v, held=%q", gotTakes, held.LockID)
-	}
+	return h
 }
