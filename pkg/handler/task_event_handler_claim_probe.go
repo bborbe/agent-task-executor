@@ -59,6 +59,11 @@ func (h *taskEventHandler) claimProbe(
 	ctx context.Context,
 	task lib.Task,
 ) (claimProbeResult, error) {
+	if h.lockEnabled {
+		// Lock mode does not use the claim-ref path for spawn gating: the
+		// task-file lock is the shared record, so no claim ref is read.
+		return claimProbeUnavailable, nil
+	}
 	if h.claimMode != pkg.ClaimModeOn {
 		return claimProbeUnavailable, nil
 	}

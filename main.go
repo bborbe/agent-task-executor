@@ -417,11 +417,18 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 	}
 
 	logCapture := pkg.NewLogCapture(kubeClient)
+	// In lock mode no claim ref is written: the publisher's redrive reason and
+	// streak stores are the only remaining claim-ref writers, so its factory is
+	// nil while the lock is on.
+	publisherClaimRefClientFactory := claimRefClientFactory
+	if a.LockEnabled {
+		publisherClaimRefClientFactory = nil
+	}
 	resultPublisher := pkg.NewResultPublisher(
 		syncProducer,
 		a.TopicPrefix,
 		currentDateTimeGetter,
-		claimRefClientFactory,
+		publisherClaimRefClientFactory,
 		pkg.NewPodLogReader(kubeClient),
 		pkg.WithResultPublisherLogCapture(logCapture),
 	)
