@@ -32,8 +32,9 @@ import (
 // (falling back to the listing only for an unreadable lease) and the walk's
 // end rules leave the pending set when the claim is gone, changed by a peer
 // (taken over), already held by this process, handled (adopted, released,
-// fenced, or its Job is gone), or its lease lapsed past TakeoverGrace — see
-// dropExpiredRecoveryPending.
+// fenced, or its Job is gone), or its lease lapsed past TakeoverGrace — where
+// this cluster's still-running Job is fenced first — see
+// settleExpiredRecoveryPending.
 func (m *leaseManager) Recover(ctx context.Context) error {
 	claims, retry := m.recoveryPendingClaims()
 	if !retry {
@@ -44,7 +45,7 @@ func (m *leaseManager) Recover(ctx context.Context) error {
 		}
 		claims = listed
 	} else {
-		claims = m.dropExpiredRecoveryPending(claims)
+		claims = m.settleExpiredRecoveryPending(ctx, claims)
 		glog.V(2).Infof("event=claim_recovery_pending_retry pending=%d", len(claims))
 	}
 	byTask := map[string][]Claim{}
@@ -98,29 +99,106 @@ func (m *leaseManager) setRecoveryPending(claims []Claim) {
 	m.recoveryPending = claims
 }
 
-// dropExpiredRecoveryPending ends the retry for a pending claim whose lease has
-// already lapsed past TakeoverGrace. The recovery end rule: from that point the
-// protocol lets another cluster take the claim over, so the claim is no longer
-// this cluster's to adopt or fence — retrying it could fence a Job a peer now
-// holds, and the retry would otherwise run for ever while the store is down.
-// The claim stays in the ref store for the peer or for its own expiry; only the
-// retry ends. It is not applied to the first listing: a claim already due to be
-// fenced at startup is fenced by recoverFenceGroup, as it always was.
-func (m *leaseManager) dropExpiredRecoveryPending(claims []Claim) []Claim {
+// settleExpiredRecoveryPending ends the retry for a pending claim whose lease
+// has already lapsed past TakeoverGrace, and stops this cluster's Job for it
+// before letting it go. The recovery end rule: from lease_until + TakeoverGrace
+// on the protocol lets another cluster take the claim over
+// (docs/claim-lease-protocol.md § Takeover), so the claim is no longer this
+// cluster's to adopt; but the protocol orders the fence before any takeover —
+// fence at lease_until − 70 s, earliest takeover at lease_until + 120 s, 190 s
+// between them (§ Fence, § Mixed-version rollout) — so a Job of this cluster
+// that is still running must be stopped, not left running beside a peer's run.
+// That holds even when the claim store is unreachable for everybody: the fence
+// is this cluster's local k8s action, not a store write, and a fence that lands
+// late still closes the double-run window as early as it can. Job gone: drop.
+// Job still running: fence it the way recoverFenceGroup does (DeleteJob,
+// run-failure record, best-effort release); a failed Job delete enters pending
+// deletion in the held set, which the tick retries every 10 s. A failed Job
+// check keeps the claim pending for the fence only. It is not applied to the
+// first listing: a claim already fence-due at startup goes through
+// recoverFenceGroup, as it always was.
+func (m *leaseManager) settleExpiredRecoveryPending(ctx context.Context, claims []Claim) []Claim {
 	now := m.currentDateTime.Now()
 	kept := make([]Claim, 0, len(claims))
 	for _, listed := range claims {
-		if now.Time().After(listed.LeaseUntil.Add(TakeoverGrace).Time()) {
-			glog.Infof(
-				"event=claim_recovery_pending_dropped key=%s task=%s: the lease lapsed past the takeover grace, the claim is no longer this cluster's to recover",
-				claimKeyOf(listed),
-				listed.TaskID,
-			)
+		if !now.Time().After(listed.LeaseUntil.Add(TakeoverGrace).Time()) {
+			kept = append(kept, listed)
 			continue
 		}
-		kept = append(kept, listed)
+		if !m.settleExpiredPendingClaim(ctx, listed) {
+			kept = append(kept, listed)
+		}
 	}
 	return kept
+}
+
+// settleExpiredPendingClaim stops or releases the Job of one pending claim
+// whose lease lapsed past TakeoverGrace and reports whether the retry may end
+// for it. It returns false only when the Job check failed: the claim stays
+// pending for the fence only.
+func (m *leaseManager) settleExpiredPendingClaim(ctx context.Context, listed Claim) bool {
+	key := claimKeyOf(listed)
+	running, err := m.jobControl.IsJobRunning(ctx, listed.TaskID)
+	if err != nil {
+		countClaim("error")
+		glog.Warningf(
+			"event=claim_recovery_pending_kept key=%s task=%s: the lease lapsed past the takeover grace and the Job check failed: %v",
+			key,
+			listed.TaskID,
+			err,
+		)
+		return false
+	}
+	if running {
+		if delErr := m.jobControl.DeleteJob(ctx, listed.TaskID); delErr != nil {
+			countClaim("error")
+			countClaimFencePending(key, listed.TaskID)
+			m.mu.Lock()
+			m.held[key] = &heldClaim{
+				key:                 key,
+				target:              targetFor(listed),
+				taskID:              listed.TaskID,
+				leaseToken:          listed.LeaseToken,
+				leaseUntil:          listed.LeaseUntil,
+				pendingJobDeletion:  true,
+				pendingDeletionPath: "fence",
+			}
+			m.mu.Unlock()
+			glog.Infof(
+				"event=claim_recovery_pending_dropped key=%s task=%s reason=fence_pending: the lease lapsed past the takeover grace; the running Job delete failed and the tick retries it",
+				key,
+				listed.TaskID,
+			)
+			return true
+		}
+		m.noteRunFailure(listed.TaskID, RunFailureReasonFenced)
+		m.bestEffortRelease(ctx, &heldClaim{
+			key:        key,
+			target:     targetFor(listed),
+			taskID:     listed.TaskID,
+			leaseToken: listed.LeaseToken,
+		})
+		countClaimRemoval(key, listed.TaskID, "fenced", listed.LeaseToken)
+		glog.Infof(
+			"event=claim_recovery_pending_dropped key=%s task=%s reason=fenced: the lease lapsed past the takeover grace and the running Job was stopped",
+			key,
+			listed.TaskID,
+		)
+		return true
+	}
+	m.bestEffortRelease(ctx, &heldClaim{
+		key:        key,
+		target:     targetFor(listed),
+		taskID:     listed.TaskID,
+		leaseToken: listed.LeaseToken,
+	})
+	countClaimRemoval(key, listed.TaskID, "released", listed.LeaseToken)
+	glog.Infof(
+		"event=claim_recovery_pending_dropped key=%s task=%s reason=job_gone: the lease lapsed past the takeover grace and the Job is gone",
+		key,
+		listed.TaskID,
+	)
+	return true
 }
 
 // recoverTaskGroup splits one task's listed claims into groups. A repository

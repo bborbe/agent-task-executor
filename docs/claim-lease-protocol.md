@@ -94,6 +94,21 @@ Job's claim, and fences a claim inside the fence window, so the work continues
 or is released without waiting out the lease. A clean release or a success/failure
 outcome frees the key immediately.
 
+**Startup recovery retry.** When the claim store is stalling, startup recovery
+retries in the background with a growing pause (2 s doubling to 30 s) until the
+first success or shutdown. A failed attempt keeps only the claims whose re-read
+failed as its pending set; the next attempt walks only those, with no fresh
+listing, and re-reads each with the single-ref `Read` (falling back to the
+listing only for an unparseable lease). A pending claim leaves the set when it
+is handled (adopted, released, fenced, or its Job is gone), already held by this
+process, changed or gone since the listing (a peer's takeover — left untouched),
+or when its lease has lapsed past `TakeoverGrace`: at that point the claim is no
+longer this cluster's to adopt and the retry ends, but the fence is ordered
+before any takeover (§ Fence: fence at `lease_until − 70 s`; § Takeover:
+earliest takeover at `lease_until + 120 s`), so a Job of this cluster that is
+still running is stopped the same way the fence stops it — the claim is fenced
+even though the retry ends.
+
 ### Mixed-version rollout
 
 The fleet rolls cluster by cluster, so during a rollout one executor runs these

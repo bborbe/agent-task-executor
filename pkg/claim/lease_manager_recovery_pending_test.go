@@ -6,6 +6,7 @@ package claim_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"sync"
@@ -160,7 +161,7 @@ var _ = Describe("LeaseManager pending-only recovery retry", func() {
 		Expect(getRefsRequests(fake, "claims/")).To(HaveLen(1))
 	})
 
-	It("ends the retry when a pending claim's lease lapses past TakeoverGrace", func() {
+	It("fences the own Job when a pending claim's lease lapses past TakeoverGrace", func() {
 		seedTask("t-b", "SB")
 		job.SetRunning(map[string]bool{"t-b": true})
 		var mu sync.Mutex
@@ -179,8 +180,9 @@ var _ = Describe("LeaseManager pending-only recovery retry", func() {
 		})
 		Expect(mgr.Recover(ctx)).To(HaveOccurred())
 
-		// The lease was 1000 s; past its end plus TakeoverGrace the claim is no
-		// longer this cluster's to recover, so the retry ends without a read.
+		// The lease was 1000 s; past its end plus TakeoverGrace a peer may take
+		// the claim over, so the retry ends — but this cluster's Job is still
+		// running and is fenced first, as recoverFenceGroup would.
 		clock.SetNow(leaseTestT0.Add(1000*libtime.Second + claim.TakeoverGrace + libtime.Second))
 		mu.Lock()
 		failB = false
@@ -189,9 +191,83 @@ var _ = Describe("LeaseManager pending-only recovery retry", func() {
 
 		Expect(mgr.Recover(ctx)).To(Succeed())
 
-		Expect(fake.Requests()).To(BeEmpty())
+		Expect(job.DeleteCallCount("t-b")).To(Equal(1))
 		Expect(mgr.HeldClaims()).To(BeEmpty())
+		Expect(getRefsRequests(fake, "claims/")).To(BeEmpty())
+		Expect(requestsMatching(fake.Requests(), http.MethodDelete, "")).To(HaveLen(1))
+	})
+
+	It("drops a pending claim whose lease lapsed past TakeoverGrace and Job is gone", func() {
+		seedTask("t-b", "SB")
+		job.SetRunning(map[string]bool{"t-b": true})
+		var mu sync.Mutex
+		failB := true
+		fake.SetFault(func(request fakeRequest) *fakeFault {
+			if request.Method != http.MethodGet ||
+				request.RawQuery != "prefix="+url.QueryEscape("claims/task/t-b") {
+				return nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if failB {
+				return &fakeFault{Status: http.StatusInternalServerError}
+			}
+			return nil
+		})
+		Expect(mgr.Recover(ctx)).To(HaveOccurred())
+
+		job.SetRunning(map[string]bool{"t-b": false})
+		clock.SetNow(leaseTestT0.Add(1000*libtime.Second + claim.TakeoverGrace + libtime.Second))
+		mu.Lock()
+		failB = false
+		mu.Unlock()
+		fake.ResetRequests()
+
+		Expect(mgr.Recover(ctx)).To(Succeed())
+
 		Expect(job.DeleteCallCount("t-b")).To(Equal(0))
+		Expect(mgr.HeldClaims()).To(BeEmpty())
+		Expect(getRefsRequests(fake, "claims/")).To(BeEmpty())
+		Expect(requestsMatching(fake.Requests(), http.MethodDelete, "")).To(HaveLen(1))
+	})
+
+	It("keeps a lapsed pending claim for the fence when the Job check fails", func() {
+		seedTask("t-b", "SB")
+		job.SetRunning(map[string]bool{"t-b": true})
+		var mu sync.Mutex
+		failB := true
+		fake.SetFault(func(request fakeRequest) *fakeFault {
+			if request.Method != http.MethodGet ||
+				request.RawQuery != "prefix="+url.QueryEscape("claims/task/t-b") {
+				return nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if failB {
+				return &fakeFault{Status: http.StatusInternalServerError}
+			}
+			return nil
+		})
+		Expect(mgr.Recover(ctx)).To(HaveOccurred())
+
+		job.SetRunningFn(func(string, int) (bool, error) {
+			return false, errors.New("kube api unavailable")
+		})
+		clock.SetNow(leaseTestT0.Add(1000*libtime.Second + claim.TakeoverGrace + libtime.Second))
+
+		// The Job check failed, so the claim stays pending for the fence only;
+		// the store read still fails too, so the retry continues and no Job is
+		// deleted yet.
+		Expect(mgr.Recover(ctx)).To(HaveOccurred())
+		Expect(job.DeleteCallCount("t-b")).To(Equal(0))
+
+		mu.Lock()
+		failB = false
+		mu.Unlock()
+		job.SetRunning(map[string]bool{"t-b": true})
+		Expect(mgr.Recover(ctx)).To(Succeed())
+		Expect(job.DeleteCallCount("t-b")).To(Equal(1))
+		Expect(mgr.HeldClaims()).To(BeEmpty())
 	})
 
 	It("releases a claim whose Job is gone and does not retry it", func() {
