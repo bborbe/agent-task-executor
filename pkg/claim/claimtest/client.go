@@ -137,6 +137,9 @@ func (c *Client) Release(
 }
 
 // Read returns the current claim, or ErrClaimFree when there is none.
+//
+// Like the vault-api single-claim route, Read refuses a claim whose lease_until
+// cannot be parsed; List returns that claim with LeaseUnreadable set instead.
 func (c *Client) Read(ctx context.Context, target claim.ClaimTarget) (*claim.Claim, error) {
 	key, ok := claim.KeyFor(target)
 	if !ok {
@@ -149,7 +152,16 @@ func (c *Client) Read(ctx context.Context, target claim.ClaimTarget) (*claim.Cla
 	if ref == nil {
 		return nil, errors.Wrapf(ctx, claim.ErrClaimFree, "read %s", target.String())
 	}
-	return claimFromRef(*ref, target)
+	result := claimFromRef(*ref, target)
+	if result.LeaseUnreadable {
+		return nil, errors.Errorf(
+			ctx,
+			"parse lease_until %q: read %s",
+			ref.LeaseUntil,
+			target.String(),
+		)
+	}
+	return result, nil
 }
 
 // List returns every claim, optionally narrowed to one holder.
@@ -167,10 +179,7 @@ func (c *Client) List(ctx context.Context, holder string) ([]claim.Claim, error)
 		if holder != "" && ref.Cluster != holder {
 			continue
 		}
-		parsed, err := claimFromRef(ref, target)
-		if err != nil {
-			return nil, err
-		}
+		parsed := claimFromRef(ref, target)
 		result = append(result, *parsed)
 	}
 	return result, nil
@@ -252,7 +261,7 @@ func newClaim(
 	}
 }
 
-func claimFromRef(ref claim.ClaimRef, target claim.ClaimTarget) (*claim.Claim, error) {
+func claimFromRef(ref claim.ClaimRef, target claim.ClaimTarget) *claim.Claim {
 	result := &claim.Claim{
 		Scope:      scopeOf(target),
 		ID:         idOf(target),
@@ -264,10 +273,10 @@ func claimFromRef(ref claim.ClaimRef, target claim.ClaimTarget) (*claim.Claim, e
 	until, err := libtime.ParseDateTime(context.Background(), ref.LeaseUntil)
 	if err != nil {
 		result.LeaseUnreadable = true
-		return result, nil
+		return result
 	}
 	result.LeaseUntil = *until
-	return result, nil
+	return result
 }
 
 func scopeOf(target claim.ClaimTarget) string {
