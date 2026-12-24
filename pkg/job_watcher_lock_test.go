@@ -131,7 +131,7 @@ var _ = Describe("jobWatcher Lock release from the Job's annotations", func() {
 		Expect(releaser.claimReleaseCount()).To(Equal(0))
 	})
 
-	It("Lock: a succeeded Job with no CompletionTime holds with a zero completedAt", func() {
+	It("Lock: a succeeded Job with no CompletionTime passes a zero completedAt for immediate release", func() {
 		job := lockJob("job-succeeded-no-time", batchv1.JobCondition{
 			Type:   batchv1.JobComplete,
 			Status: corev1.ConditionTrue,

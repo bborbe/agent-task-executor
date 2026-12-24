@@ -369,4 +369,30 @@ var _ = Describe("Client", func() {
 			Expect(err.Error()).NotTo(ContainSubstring(gatewaySecret))
 		})
 	})
+
+	Context("Redirects", func() {
+		It("Lock: does not follow a redirect, so the gateway secret is never sent to another host", func() {
+			var targetHits int
+			var targetMu sync.Mutex
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetMu.Lock()
+				targetHits++
+				targetMu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer target.Close()
+			redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+			}))
+			defer redirector.Close()
+			redirectClient := lock.NewClient(redirector.URL, gatewaySecret, "agent-task-executor")
+
+			err := redirectClient.Release(ctx, "t-1", "lock-1")
+
+			Expect(stderrors.Is(err, lock.ErrLockUnavailable)).To(BeTrue())
+			targetMu.Lock()
+			defer targetMu.Unlock()
+			Expect(targetHits).To(Equal(0))
+		})
+	})
 })

@@ -74,15 +74,22 @@ func tickLockUntil(mgr lock.Manager, clock libtime.CurrentDateTime, target time.
 // returns everything written. The suite runs serially, so the global os.Stderr
 // swap cannot race another spec's logging.
 func captureLockGlog(fn func()) string {
+	originalLogToStderr := "false"
+	if f := flag.Lookup("logtostderr"); f != nil && f.Value != nil {
+		originalLogToStderr = f.Value.String()
+	}
 	Expect(flag.Set("logtostderr", "true")).To(Succeed())
 	defer func() {
-		Expect(flag.Set("logtostderr", "false")).To(Succeed())
+		_ = flag.Set("logtostderr", originalLogToStderr)
 	}()
 
 	original := os.Stderr
 	reader, writer, err := os.Pipe()
 	Expect(err).ToNot(HaveOccurred())
 	os.Stderr = writer
+	defer func() {
+		os.Stderr = original
+	}()
 
 	fn()
 	glog.Flush()

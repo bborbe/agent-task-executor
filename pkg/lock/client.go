@@ -75,8 +75,15 @@ type Client interface {
 // never appear in a log line or an error string.
 func NewClient(baseURL, gatewaySecret, gatewayInitiator string) Client {
 	return &lockClient{
-		baseURL:          strings.TrimRight(baseURL, "/"),
-		httpClient:       &http.Client{},
+		baseURL: strings.TrimRight(baseURL, "/"),
+		// Never follow a redirect: the gateway headers (X-Gateway-Secret and
+		// X-Gateway-Initator) would otherwise be copied to another host. A 3xx
+		// is returned to the caller as ErrLockUnavailable.
+		httpClient: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		gatewaySecret:    gatewaySecret,
 		gatewayInitiator: gatewayInitiator,
 	}

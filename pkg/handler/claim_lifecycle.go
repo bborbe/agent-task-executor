@@ -101,10 +101,13 @@ func (h *taskEventHandler) ReleaseTaskClaimAfterSuccess(
 // job watcher only calls it for a Job carrying a lock id, which a lock-off Job
 // never has.
 //
-// The per-task claim-release lock and the spawn-pending guard are the same as
-// the claim release path: a spawn in flight for the task holds the lock for the
-// replacement Job, so a terminal event arriving during that window must not
-// release it.
+// Unlike the claim release path there is no spawn-pending guard: a task-file
+// lock is identified by the Job's own lock_id, so releasing it cannot touch a
+// replacement Job's lock (which carries a different lock_id, and the server
+// answers 409 LOCK_ID_MISMATCH to an id that is no longer current). Skipping
+// the release while a spawn is in flight would strand the old lock until
+// lock_valid_until, and the replacement spawn's own take would keep conflicting
+// with it.
 func (h *taskEventHandler) ReleaseTaskLock(
 	ctx context.Context,
 	taskID lib.TaskIdentifier,
@@ -120,14 +123,6 @@ func (h *taskEventHandler) ReleaseTaskLock(
 	}
 	unlockClaim := h.lockClaimRelease(taskID)
 	defer unlockClaim()
-	if h.spawnPendingFor(taskID) {
-		glog.V(2).Infof(
-			"event=lock_release_skipped task=%s lock_id=%s reason=spawn_pending",
-			taskID,
-			lockID,
-		)
-		return nil
-	}
 	if err := h.lockManager.ReleaseFromJob(
 		ctx,
 		string(taskID),

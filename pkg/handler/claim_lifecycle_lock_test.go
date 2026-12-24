@@ -355,16 +355,14 @@ var _ = Describe("ClaimLifecycle Lock release", func() {
 		}
 	})
 
-	It("Lock: a spawn in flight for the task skips the release", func() {
+	It("Lock: a release for an older lock is not skipped while a spawn is in flight", func() {
 		manager := newRealManager()
 		lh := newLockHarness(
 			clock,
 			handler.WithLockManager(manager),
 			handler.WithLockConfig(server.URL, "", true),
 		)
-		var mu sync.Mutex
-		var releaseErr error
-		releasedDuringSpawn := false
+		releaseDone := make(chan error, 1)
 		lh.spawner.spawnHook = func(
 			hookCtx context.Context,
 			task lib.Task,
@@ -372,13 +370,10 @@ var _ = Describe("ClaimLifecycle Lock release", func() {
 			_ string,
 			lockInfo *spawner.LockInfo,
 		) (string, error) {
-			mu.Lock()
-			releasedDuringSpawn = true
-			mu.Unlock()
-			releaseErr = lh.h.ReleaseTaskLock(
+			releaseDone <- lh.h.ReleaseTaskLock(
 				hookCtx,
 				task.TaskIdentifier,
-				lockInfo.ID,
+				"older-lock-id",
 				lockInfo.ValidUntil,
 				lockInfo.TakeStatus,
 				lockInfo.TakePhase,
@@ -393,30 +388,17 @@ var _ = Describe("ClaimLifecycle Lock release", func() {
 		task := lockTask("lock-spawn-pending")
 		Expect(lh.consume(task)).To(Succeed())
 		Eventually(lh.spawner.spawnCount).Should(Equal(1))
-		Eventually(func() bool {
-			mu.Lock()
-			defer mu.Unlock()
-			return releasedDuringSpawn
-		}).Should(BeTrue())
+		var releaseErr error
+		select {
+		case releaseErr = <-releaseDone:
+		case <-time.After(5 * time.Second):
+			Fail("the release during the spawn did not finish")
+		}
 		Expect(releaseErr).NotTo(HaveOccurred())
-		Expect(server.deleteLockIDs()).To(BeEmpty(),
-			"a spawn in flight must not have its lock released")
+		Expect(server.deleteLockIDs()).To(ContainElement("older-lock-id"),
+			"a release for the previous Job's lock must not be skipped while a spawn is in flight")
 		held, ok := manager.Held("lock-spawn-pending")
 		Expect(ok).To(BeTrue())
-		Expect(held.LockID).NotTo(BeEmpty())
-
-		// Once the spawn has finished, a release for the same lock goes through.
-		lh.stop()
-		Expect(lh.h.ReleaseTaskLock(
-			ctx,
-			task.TaskIdentifier,
-			held.LockID,
-			held.ValidUntil,
-			held.TakeStatus,
-			held.TakePhase,
-			false,
-			time.Time{},
-		)).To(Succeed())
-		Expect(server.deleteLockIDs()).To(Equal([]string{held.LockID}))
+		Expect(held.LockID).NotTo(Equal("older-lock-id"))
 	})
 })

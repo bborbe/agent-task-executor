@@ -513,7 +513,7 @@ var _ = Describe("Lock spawn", func() {
 				body    []byte
 			}
 			var requests []recordedRequest
-			takeSeq := int64(0)
+			var takeSeq atomic.Int64
 			server := httptest.NewServer(
 				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					raw, _ := io.ReadAll(r.Body)
@@ -523,7 +523,7 @@ var _ = Describe("Lock spawn", func() {
 					})
 					mu.Unlock()
 					if r.Method == http.MethodPost {
-						takeSeq = seq.Add(1)
+						takeSeq.Store(seq.Add(1))
 						var body struct {
 							LockID         string `json:"lock_id"`
 							LockValidUntil string `json:"lock_valid_until"`
@@ -558,7 +558,8 @@ var _ = Describe("Lock spawn", func() {
 				handler.WithLockManager(realManager),
 				handler.WithLockConfig(server.URL, "vault-api-gateway", true),
 			)
-			spawnSeq := int64(0)
+			var spawnSeq atomic.Int64
+			spawnDone := make(chan struct{})
 			lh.spawner.spawnHook = func(
 				_ context.Context,
 				_ lib.Task,
@@ -566,7 +567,8 @@ var _ = Describe("Lock spawn", func() {
 				_ string,
 				lockInfo *spawner.LockInfo,
 			) (string, error) {
-				spawnSeq = seq.Add(1)
+				spawnSeq.Store(seq.Add(1))
+				close(spawnDone)
 				return lockInfo.JobName, nil
 			}
 			lh.start()
@@ -576,11 +578,12 @@ var _ = Describe("Lock spawn", func() {
 			takenBefore := lockMetric("taken")
 			Expect(lh.consume(task)).To(Succeed())
 			Eventually(lh.spawner.spawnCount).Should(Equal(1))
+			Eventually(spawnDone).Should(BeClosed())
 			Expect(lockMetric("taken") - takenBefore).To(Equal(float64(1)))
 
 			// The take request precedes the Job creation.
-			Expect(takeSeq).To(BeNumerically(">", 0))
-			Expect(takeSeq).To(BeNumerically("<", spawnSeq))
+			Expect(takeSeq.Load()).To(BeNumerically(">", 0))
+			Expect(takeSeq.Load()).To(BeNumerically("<", spawnSeq.Load()))
 
 			mu.Lock()
 			Expect(requests).To(HaveLen(1))

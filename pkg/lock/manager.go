@@ -98,13 +98,30 @@ func NewManager(
 		held:            map[string]*heldLockRecord{},
 		unresolved:      map[string]*unresolvedTake{},
 		released:        map[string]time.Time{},
+		pending:         map[string]*pendingRelease{},
+		successHolds:    map[string]*HeldLock{},
+		releasing:       map[string]struct{}{},
 	}
 }
 
+// pendingRelease is one failed release kept for Tick's retry loop, keyed by
+// its own lock id so a newer lock held for the same task never hides it.
+type pendingRelease struct {
+	taskID     string
+	lockID     string
+	validUntil time.Time
+}
+
+// releasedZeroRetention bounds how long a released lock id with no known end
+// time stays in the released map, so the map cannot grow for the process
+// lifetime when the release came through ReleaseByID.
+const releasedZeroRetention = time.Hour
+
 type manager struct {
-	// mu guards the held, unresolved and released maps and every field of the
-	// values in them. It is a state lock only and is never held across a network
-	// call: a 70 s release must not block Take or another Release.
+	// mu guards the held, unresolved, released, pending, successHolds and
+	// releasing maps and every field of the values in them. It is a state lock
+	// only and is never held across a network call: a 70 s release must not
+	// block Take or another Release.
 	mu              sync.Mutex
 	client          Client
 	currentDateTime libtime.CurrentDateTimeGetter
@@ -112,9 +129,18 @@ type manager struct {
 	held            map[string]*heldLockRecord
 	unresolved      map[string]*unresolvedTake
 	// released remembers lock ids already released until their ValidUntil passes
-	// (or until process end when ValidUntil is zero), so a re-delivered Job event
-	// does not send a second DELETE.
+	// (or the bounded retention when the end time is unknown), so a re-delivered
+	// Job event does not send a second DELETE.
 	released map[string]time.Time
+	// pending holds failed releases keyed by lock id, independent of the held
+	// record, so a newer lock for the same task never hides an older one.
+	pending map[string]*pendingRelease
+	// successHolds holds succeeded Jobs' locks keyed by lock id, so a success
+	// hold never overwrites a different lock currently held for the task.
+	successHolds map[string]*HeldLock
+	// releasing marks lock ids with a DELETE in flight, so concurrent callers do
+	// not send a second DELETE for the same lock id.
+	releasing map[string]struct{}
 }
 
 // Take calls Client.Take and records the held lock on success.
@@ -152,6 +178,38 @@ func (m *manager) Check(ctx context.Context, taskID string) (*State, error) {
 	return state, nil
 }
 
+// beginRelease marks lockID as having a DELETE in flight. It returns false when
+// the id is already released or another DELETE for it is in flight, so a
+// concurrent caller never sends a second DELETE for the same lock id.
+func (m *manager) beginRelease(lockID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.released[lockID]; ok {
+		return false
+	}
+	if _, ok := m.releasing[lockID]; ok {
+		return false
+	}
+	m.releasing[lockID] = struct{}{}
+	return true
+}
+
+// endRelease clears the in-flight marker set by beginRelease.
+func (m *manager) endRelease(lockID string) {
+	m.mu.Lock()
+	delete(m.releasing, lockID)
+	m.mu.Unlock()
+}
+
+// isRetryableReleaseError reports whether a release error keeps the release
+// pending for retry. A wrong id, a bad request or a missing lock is terminal.
+func isRetryableReleaseError(err error) bool {
+	return err != nil &&
+		!stderrors.Is(err, ErrLockIDMismatch) &&
+		!stderrors.Is(err, ErrLockBadRequest) &&
+		!stderrors.Is(err, ErrLockNotFound)
+}
+
 // Release releases the held lock for taskID by its id. An unknown taskID is a
 // no-op.
 func (m *manager) Release(ctx context.Context, taskID string) error {
@@ -167,8 +225,12 @@ func (m *manager) Release(ctx context.Context, taskID string) error {
 	if lockID == "" {
 		return nil
 	}
+	if !m.beginRelease(lockID) {
+		return nil
+	}
 	err := m.client.Release(ctx, taskID, lockID)
 	m.applyReleaseOutcome(taskID, lockID, validUntil, err)
+	m.endRelease(lockID)
 	return nil
 }
 
@@ -178,8 +240,12 @@ func (m *manager) ReleaseByID(ctx context.Context, taskID, lockID string) error 
 	if lockID == "" {
 		return nil
 	}
+	if !m.beginRelease(lockID) {
+		return nil
+	}
 	err := m.client.Release(ctx, taskID, lockID)
 	m.applyReleaseOutcome(taskID, lockID, time.Time{}, err)
+	m.endRelease(lockID)
 	return nil
 }
 
@@ -206,37 +272,46 @@ func (m *manager) ReleaseFromJob(
 		return nil
 	}
 	m.mu.Unlock()
+	if !m.beginRelease(lockID) {
+		return nil
+	}
 	err := m.client.Release(ctx, taskID, lockID)
 	m.applyReleaseOutcome(taskID, lockID, lockValidUntil, err)
+	m.endRelease(lockID)
 	return nil
 }
 
 // storeSuccessHoldLocked records a succeeded Job's lock for the success hold.
-// The caller holds m.mu.
+// The hold is keyed by its own lock id, and it updates the per-task held record
+// only when that record is absent or names the same lock id, so it never
+// overwrites a different lock currently held for the task. The caller holds
+// m.mu.
 func (m *manager) storeSuccessHoldLocked(
 	taskID, lockID string,
 	lockValidUntil time.Time,
 	takeStatus, takePhase string,
 	completedAt time.Time,
 ) {
+	if _, pending := m.pending[lockID]; pending {
+		return
+	}
 	jobName := ""
-	releasePending := false
 	if existing, ok := m.held[taskID]; ok && existing.LockID == lockID {
 		jobName = existing.JobName
-		releasePending = existing.releasePending
 	}
-	m.held[taskID] = &heldLockRecord{
-		HeldLock: HeldLock{
-			TaskID:      taskID,
-			LockID:      lockID,
-			ValidUntil:  lockValidUntil,
-			JobName:     jobName,
-			TakeStatus:  takeStatus,
-			TakePhase:   takePhase,
-			Succeeded:   true,
-			CompletedAt: completedAt,
-		},
-		releasePending: releasePending,
+	hold := &HeldLock{
+		TaskID:      taskID,
+		LockID:      lockID,
+		ValidUntil:  lockValidUntil,
+		JobName:     jobName,
+		TakeStatus:  takeStatus,
+		TakePhase:   takePhase,
+		Succeeded:   true,
+		CompletedAt: completedAt,
+	}
+	m.successHolds[lockID] = hold
+	if existing, ok := m.held[taskID]; !ok || existing.LockID == lockID {
+		m.held[taskID] = &heldLockRecord{HeldLock: *hold}
 	}
 }
 
@@ -286,10 +361,21 @@ func (m *manager) applyReleaseOutcome(
 			validUntil = record.ValidUntil
 		}
 	}
+	if hold, ok := m.successHolds[lockID]; ok && jobName == "" {
+		jobName = hold.JobName
+	}
+	if p, ok := m.pending[lockID]; ok && validUntil.IsZero() {
+		validUntil = p.validUntil
+	}
 	switch {
 	case releaseErr == nil:
 		if matching {
 			delete(m.held, taskID)
+		}
+		delete(m.pending, lockID)
+		delete(m.successHolds, lockID)
+		if validUntil.IsZero() {
+			validUntil = m.currentDateTime.Now().Time().Add(releasedZeroRetention)
 		}
 		m.released[lockID] = validUntil
 		m.mu.Unlock()
@@ -302,6 +388,8 @@ func (m *manager) applyReleaseOutcome(
 		if matching {
 			delete(m.held, taskID)
 		}
+		delete(m.pending, lockID)
+		delete(m.successHolds, lockID)
 		m.mu.Unlock()
 		glog.Warningf(
 			"event=lock_release_mismatch task=%s lock_id=%s job=%s", taskID, lockID, jobName,
@@ -310,6 +398,7 @@ func (m *manager) applyReleaseOutcome(
 		return
 	default:
 		m.markReleasePendingLocked(taskID, lockID, validUntil, matching, record)
+		delete(m.successHolds, lockID)
 		m.mu.Unlock()
 		glog.Warningf(
 			"event=lock_release_pending task=%s lock_id=%s job=%s", taskID, lockID, jobName,
@@ -320,23 +409,36 @@ func (m *manager) applyReleaseOutcome(
 }
 
 // markReleasePendingLocked keeps the entry for Tick's pending-release loop. The
-// caller holds m.mu.
+// pending map is keyed by lock id, so a failed release is retried even when a
+// newer lock is held for the same task; the held record is updated only when it
+// is absent or names the same lock id. The caller holds m.mu.
 func (m *manager) markReleasePendingLocked(
 	taskID, lockID string,
 	validUntil time.Time,
 	matching bool,
 	record *heldLockRecord,
 ) {
-	if matching {
+	m.pending[lockID] = &pendingRelease{
+		taskID:     taskID,
+		lockID:     lockID,
+		validUntil: validUntil,
+	}
+	if matching && record != nil {
 		record.releasePending = true
 		if record.ValidUntil.IsZero() && !validUntil.IsZero() {
 			record.ValidUntil = validUntil
 		}
 		return
 	}
-	if _, exists := m.held[taskID]; exists {
-		// A different lock is held for this task; leave it untouched rather than
-		// overwriting it with this stale pending release.
+	if existing, exists := m.held[taskID]; exists {
+		if existing.LockID == lockID {
+			existing.releasePending = true
+			if existing.ValidUntil.IsZero() && !validUntil.IsZero() {
+				existing.ValidUntil = validUntil
+			}
+		}
+		// A different lock is held for this task; leave it untouched. The
+		// pending map still owns the retry of this lock id.
 		return
 	}
 	m.held[taskID] = &heldLockRecord{
@@ -385,40 +487,51 @@ func (m *manager) pruneReleased() {
 // retryPendingReleases retries the DELETE of entries whose release failed.
 func (m *manager) retryPendingReleases(ctx context.Context) {
 	m.mu.Lock()
-	taskIDs := sortedHeldTaskIDs(m.held)
+	lockIDs := sortedPendingLockIDs(m.pending)
 	m.mu.Unlock()
-	for _, taskID := range taskIDs {
+	for _, lockID := range lockIDs {
 		if ctx.Err() != nil {
 			return
 		}
 		m.mu.Lock()
-		record, ok := m.held[taskID]
-		if !ok || !record.releasePending || record.LockID == "" {
+		pending, ok := m.pending[lockID]
+		if !ok {
 			m.mu.Unlock()
 			continue
 		}
-		lockID := record.LockID
-		validUntil := record.ValidUntil
+		snapshot := *pending
 		m.mu.Unlock()
 		now := m.currentDateTime.Now().Time()
-		if !validUntil.IsZero() && !now.Before(validUntil) {
-			m.dropExpiredHeld(taskID, lockID)
+		if !snapshot.validUntil.IsZero() && !now.Before(snapshot.validUntil) {
+			m.dropExpiredLock(snapshot.taskID, snapshot.lockID)
 			continue
 		}
-		err := m.client.Release(ctx, taskID, lockID)
-		m.applyReleaseOutcome(taskID, lockID, validUntil, err)
+		if !m.beginRelease(snapshot.lockID) {
+			continue
+		}
+		err := m.client.Release(ctx, snapshot.taskID, snapshot.lockID)
+		m.applyReleaseOutcome(snapshot.taskID, snapshot.lockID, snapshot.validUntil, err)
+		m.endRelease(snapshot.lockID)
 	}
 }
 
-// dropExpiredHeld removes an expired held entry without sending a DELETE.
-func (m *manager) dropExpiredHeld(taskID, lockID string) {
+// dropExpiredLock removes an expired held, pending or success-hold entry
+// without sending a DELETE.
+func (m *manager) dropExpiredLock(taskID, lockID string) {
 	m.mu.Lock()
-	record, ok := m.held[taskID]
 	dropped := false
 	jobName := ""
-	if ok && record.LockID == lockID {
+	if record, ok := m.held[taskID]; ok && record.LockID == lockID {
 		jobName = record.JobName
 		delete(m.held, taskID)
+		dropped = true
+	}
+	if _, ok := m.pending[lockID]; ok {
+		delete(m.pending, lockID)
+		dropped = true
+	}
+	if _, ok := m.successHolds[lockID]; ok {
+		delete(m.successHolds, lockID)
 		dropped = true
 	}
 	m.mu.Unlock()
@@ -429,22 +542,22 @@ func (m *manager) dropExpiredHeld(taskID, lockID string) {
 	metrics.LockTotal("expired").Inc()
 }
 
-// processSuccessHolds evaluates the success hold of every held succeeded lock.
+// processSuccessHolds evaluates the success hold of every succeeded lock.
 func (m *manager) processSuccessHolds(ctx context.Context) {
 	m.mu.Lock()
-	taskIDs := sortedHeldTaskIDs(m.held)
+	lockIDs := sortedSuccessHoldIDs(m.successHolds)
 	m.mu.Unlock()
-	for _, taskID := range taskIDs {
+	for _, lockID := range lockIDs {
 		if ctx.Err() != nil {
 			return
 		}
 		m.mu.Lock()
-		record, ok := m.held[taskID]
-		if !ok || !record.Succeeded || record.releasePending {
+		hold, ok := m.successHolds[lockID]
+		if !ok {
 			m.mu.Unlock()
 			continue
 		}
-		snapshot := record.HeldLock
+		snapshot := *hold
 		m.mu.Unlock()
 		m.processSuccessHold(ctx, snapshot)
 	}
@@ -454,7 +567,7 @@ func (m *manager) processSuccessHolds(ctx context.Context) {
 func (m *manager) processSuccessHold(ctx context.Context, snapshot HeldLock) {
 	now := m.currentDateTime.Now().Time()
 	if !snapshot.ValidUntil.IsZero() && !now.Before(snapshot.ValidUntil) {
-		m.dropExpiredHeld(snapshot.TaskID, snapshot.LockID)
+		m.dropExpiredLock(snapshot.TaskID, snapshot.LockID)
 		return
 	}
 	if !now.Before(snapshot.CompletedAt.Add(SuccessGrace)) {
@@ -479,8 +592,12 @@ func (m *manager) processSuccessHold(ctx context.Context, snapshot HeldLock) {
 
 // releaseSnapshot releases a snapshot's lock and applies the outcome mapping.
 func (m *manager) releaseSnapshot(ctx context.Context, snapshot HeldLock) {
+	if !m.beginRelease(snapshot.LockID) {
+		return
+	}
 	err := m.client.Release(ctx, snapshot.TaskID, snapshot.LockID)
 	m.applyReleaseOutcome(snapshot.TaskID, snapshot.LockID, snapshot.ValidUntil, err)
+	m.endRelease(snapshot.LockID)
 }
 
 // processUnresolved cleans up takes whose outcome was unknown.
@@ -524,15 +641,38 @@ func (m *manager) processUnresolvedEntry(ctx context.Context, key string, entry 
 	}
 	switch {
 	case entry.lockID != "" && state.LockID == entry.lockID:
+		if !m.beginRelease(entry.lockID) {
+			// Another DELETE for this lock id is in flight; keep the unresolved
+			// entry for the next tick so the outcome is still observed.
+			return
+		}
 		releaseErr := m.client.Release(ctx, entry.taskID, entry.lockID)
-		m.applyReleaseOutcome(entry.taskID, entry.lockID, entry.validUntil, releaseErr)
-		if m.removeUnresolved(key) && releaseErr == nil {
-			glog.Infof(
-				"event=lock_unresolved_released task=%s lock_id=%s",
+		if releaseErr == nil {
+			m.applyReleaseOutcome(entry.taskID, entry.lockID, entry.validUntil, nil)
+			m.endRelease(entry.lockID)
+			if m.removeUnresolved(key) {
+				glog.Infof(
+					"event=lock_unresolved_released task=%s lock_id=%s",
+					entry.taskID, entry.lockID,
+				)
+				metrics.LockTotal("unresolved_released").Inc()
+			}
+			return
+		}
+		if isRetryableReleaseError(releaseErr) {
+			m.endRelease(entry.lockID)
+			// Keep the unresolved entry: the next tick re-checks the remote and
+			// retries the release, even when another lock is held for the task.
+			glog.Warningf(
+				"event=lock_release_pending task=%s lock_id=%s job=",
 				entry.taskID, entry.lockID,
 			)
-			metrics.LockTotal("unresolved_released").Inc()
+			metrics.LockTotal("release_pending").Inc()
+			return
 		}
+		m.applyReleaseOutcome(entry.taskID, entry.lockID, entry.validUntil, releaseErr)
+		m.endRelease(entry.lockID)
+		m.removeUnresolved(key)
 	case state.LockID != "":
 		m.dropUnresolved(key, entry)
 	case !now.Before(entry.takeStarted.Add(CleanCheckTrustAfter)):
@@ -577,9 +717,18 @@ func (m *manager) Run(ctx context.Context) error {
 	}
 }
 
-func sortedHeldTaskIDs(held map[string]*heldLockRecord) []string {
-	ids := make([]string, 0, len(held))
-	for id := range held {
+func sortedPendingLockIDs(pending map[string]*pendingRelease) []string {
+	ids := make([]string, 0, len(pending))
+	for id := range pending {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func sortedSuccessHoldIDs(holds map[string]*HeldLock) []string {
+	ids := make([]string, 0, len(holds))
+	for id := range holds {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)

@@ -227,3 +227,20 @@ var _ = Describe("TaskEventHandler view-not-ready hand-off", func() {
 		Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(viewNotReadyCap))
 	})
 })
+
+var _ = Describe("Lock: view-not-ready drain", func() {
+	It("Lock: lock-mode drain enqueues the pending entry and reaches the take", func() {
+		lh := newLockHarness(nil)
+		lh.view.ReadyReturns(false)
+		lh.start()
+		defer lh.stop()
+
+		Expect(lh.consume(lockTask("lock-drain-1"))).To(Succeed())
+		Expect(lh.manager.takeCount()).To(Equal(0))
+
+		lh.view.ReadyReturns(true)
+		Expect(lh.h.ReconcileOnce(context.Background())).To(Succeed())
+		Eventually(lh.spawner.spawnCount).Should(Equal(1))
+		Expect(lh.manager.takeCount()).To(Equal(1))
+	})
+})

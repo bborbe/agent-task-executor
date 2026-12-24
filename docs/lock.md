@@ -30,7 +30,7 @@ exist:
 | Scope | Task |
 |---|---|
 | `task/<task_identifier>` | Every task. |
-| `pr/<owner>/<repo>/<number>` | A `pr-review` task whose body carries a standalone `https://github.com/<owner>/<repo>/pull/<number>` line. A `pr-review` without such a line falls back to the task key only. |
+| `pr/<owner>/<repo>/<number>` | A `pr-review` task whose body carries a standalone `https://github.com/<owner>/<repo>/pull/<number>` line whose owner and repository match the task's own `owner`/`repo` (case-insensitive). A URL for another repository, or no such line, falls back to the task key only. |
 | `repo/<owner>/<repo>` | The repository-keyed task types `update-go`, `release` and `build-fix`. |
 
 Owner and repository components are lowercased. Components are validated with
@@ -82,10 +82,10 @@ placed as a literal in the Job environment.
 
 In the start worker's spawn path, after every existing spawn gate and
 immediately before the Job is created, the executor checks the remaining start
-context deadline. When the remaining deadline is below 210 s (70 s take plus
-two resolution calls of 70 s), the spawn is refused without a take
-(`event=lock_take_failed`). With the lock enabled the start worker's per-item
-context budget is at least 240 s.
+context deadline. When the remaining deadline is below 210 s (the take budget
+is 70 s and the two resolution checks are 15 s each), the spawn is refused
+without a take (`event=lock_take_failed`). With the lock enabled the start
+worker's per-item context budget is at least 240 s.
 
 Otherwise the executor computes `lock_id`, `lock_keys`, `lock_job`,
 `lock_cluster` and `lock_valid_until` (take instant plus
@@ -106,10 +106,10 @@ the spawn outcome is suppressed and the task stays eligible for the next pass.
 provides it; the other failures log `event=lock_take_failed`.
 
 A `503` or timeout on take leaves the outcome unknown, because the push may
-still land. The executor resolves it by re-checking the lock and/or retrying
-the take with the same `lock_id`, bounded at 2 resolution calls. Its own
-`lock_id` on the remote proceeds through the same `status`/`phase` check and
-deadline cap; another holder's `lock_id` or a clean check refuses the spawn.
+still land. The executor resolves it by re-checking the lock with `GET`
+(15 s per check), bounded at 2 resolution calls. Its own `lock_id` on the
+remote proceeds through the same `status`/`phase` check and deadline cap;
+another holder's `lock_id` or a clean check refuses the spawn.
 An unresolved take never starts a Job and is handed to the unresolved-take
 cleanup described below.
 
@@ -147,7 +147,7 @@ Its container environment carries:
 |---|---|
 | `LOCK_CHECK_URL` | `<VAULT_API_URL>/api/v1/tasks/<task_identifier>/lock`. |
 | `LOCK_ID` | The taken `lock_id`. |
-| `LOCK_CHECK_SECRET` | A `valueFrom.secretKeyRef` to the vault-api gateway Secret (data key `gateway-secret`), never a literal secret value. |
+| `LOCK_CHECK_SECRET` | A `valueFrom.secretKeyRef` to the vault-api gateway Secret (data key `gateway-secret`), never a literal secret value. Optional: omitted when no gateway Secret name is configured. |
 
 With `LOCK_ENABLED=false` none of the annotations or variables is present.
 
@@ -208,9 +208,9 @@ The loop polls the check every 10 s and acts on the first clear answer (a
 ## Shutdown, crash and termination grace
 
 On SIGTERM no new take starts. An in-flight take and its resolution finish on a
-shutdown-independent context bounded by their own 70 s timeouts. If the
-executor is shutting down when the take resolves, it releases the lock by
-`lock_id` with a fresh 10 s context and creates no Job.
+shutdown-independent context bounded by their own timeouts (70 s take, 15 s per
+check, 10 s release). If the executor is shutting down when the take resolves,
+it releases the lock by `lock_id` with a fresh 10 s context and creates no Job.
 
 A hard kill (SIGKILL/OOM) between a `200` take and the Job creation sends no
 release; the lock, if landed, ends at `lock_valid_until`. For a `pr-review`
@@ -218,11 +218,12 @@ task at the default 1800 s zombie timeout that hard-crash bound is 1920 s
 (1800 + 120) after the take.
 
 The executor Deployment needs a `terminationGracePeriodSeconds` of at least
-250 s: 70 s take plus 2 × 70 s resolution plus 10 s release plus a 30 s
-margin. The floor is 90 s (70 s take + 10 s release + 10 s margin), which cuts
-an in-flight resolution short and falls into the hard-crash bound. The field is
-set in the agent chart's `executor` / `executors[]` values, outside this
-repository:
+250 s: the worst case is a 70 s take plus 2 × 15 s resolution checks plus a
+10 s release, and the 250 s value leaves the rest as margin for shutdown and
+slow responses. The floor is 90 s (70 s take + 10 s release + 10 s margin),
+which cuts an in-flight resolution short and falls into the hard-crash bound.
+The field is set in the agent chart's `executor` / `executors[]` values,
+outside this repository:
 
 - `bborbe/nuke`: `agent/values-dev.yaml` and `agent/values-prod.yaml`.
 - `bborbe/sun`: `agent/values.yaml` (and the chart template if it does not

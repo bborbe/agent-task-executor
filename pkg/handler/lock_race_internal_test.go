@@ -10,7 +10,6 @@ package handler
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -467,7 +466,6 @@ func raceRunTaskCase(
 	)
 	started := spawner1.startedFor(task.TaskIdentifier) + spawner2.startedFor(task.TaskIdentifier)
 	raceAssertRun(t, run, "task", started, srv.snapshot())
-	fmt.Printf("run=%d case=task started=%d\n", run, started)
 }
 
 func raceRunPRCase(
@@ -499,7 +497,6 @@ func raceRunPRCase(
 	)
 	started := spawner1.totalStarted() + spawner2.totalStarted()
 	raceAssertRun(t, run, "pr", started, srv.snapshot())
-	fmt.Printf("run=%d case=pr started=%d\n", run, started)
 }
 
 func TestLockRace(t *testing.T) {

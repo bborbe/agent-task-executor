@@ -117,7 +117,7 @@ func (h *taskEventHandler) evalDeferredRespawns(ctx context.Context) error {
 			// the raised start budget and outside this loop; the queue carries the
 			// deferredClaim so a removal epoch still invalidates the queued start.
 			// The start worker owns the spawn and the next pass reconciles.
-			h.startQueue.enqueue(entry.task, &entry.config, &replay.claim, false)
+			h.startQueue.enqueueDeferred(entry.task, &entry.config, &replay.claim)
 			continue
 		}
 		outcome, err := h.spawnIfNeededClaimed(ctx, entry.task, &entry.config, &replay.claim)

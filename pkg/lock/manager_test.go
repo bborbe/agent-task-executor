@@ -964,4 +964,139 @@ var _ = Describe("Manager", func() {
 		_, ok = mgr.Held("t-1")
 		Expect(ok).To(BeFalse())
 	})
+
+	Context("Lock order: per-lock pending, success hold and unresolved cleanup", func() {
+		It("Lock order: failed L1 release while L2 held -> pending L1, L2 untouched, retry releases L1", func() {
+			takeTestLock(mgr, "t-1", "lock-L2", "job-2", lockTestT0.Add(2*time.Hour))
+			validUntil := lockTestT0.Add(time.Hour)
+			server.setRelease(http.StatusServiceUnavailable, `{}`)
+
+			Expect(mgr.ReleaseFromJob(
+				ctx, "t-1", "lock-L1", validUntil,
+				"in_progress", "execution", false, time.Time{},
+			)).To(Succeed())
+
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1"}))
+			held, ok := mgr.Held("t-1")
+			Expect(ok).To(BeTrue())
+			Expect(held.LockID).To(Equal("lock-L2"))
+
+			server.setRelease(http.StatusOK, releaseOKBody)
+			clock.SetNow(libtime.DateTime(lockTestT0.Add(lock.PollInterval.Duration())))
+			before := snapshotLockResults()
+			Expect(mgr.Tick(ctx)).To(Succeed())
+
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1", "lock-L1"}))
+			held, ok = mgr.Held("t-1")
+			Expect(ok).To(BeTrue())
+			Expect(held.LockID).To(Equal("lock-L2"))
+			expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+				"released": 1,
+			})
+		})
+
+		It("Lock order: unresolved L1 release 503 while L2 held -> L1 kept, L2 untouched, next tick releases L1", func() {
+			takeTestLock(mgr, "t-1", "lock-L2", "job-2", lockTestT0.Add(2*time.Hour))
+			mgr.AddUnresolved("t-1", "lock-L1", lockTestT0, lockTestT0.Add(2*time.Hour))
+			server.setCheck(http.StatusOK, stateJSON("lock-L1", "in_progress", "execution"))
+			server.setRelease(http.StatusServiceUnavailable, `{}`)
+
+			clock.SetNow(libtime.DateTime(lockTestT0.Add(10 * time.Second)))
+			before := snapshotLockResults()
+			Expect(mgr.Tick(ctx)).To(Succeed())
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1"}))
+			expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+				"release_pending": 1,
+			})
+			held, ok := mgr.Held("t-1")
+			Expect(ok).To(BeTrue())
+			Expect(held.LockID).To(Equal("lock-L2"))
+
+			server.setRelease(http.StatusOK, releaseOKBody)
+			clock.SetNow(libtime.DateTime(lockTestT0.Add(20 * time.Second)))
+			before = snapshotLockResults()
+			Expect(mgr.Tick(ctx)).To(Succeed())
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1", "lock-L1"}))
+			expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+				"released":            1,
+				"unresolved_released": 1,
+			})
+			held, ok = mgr.Held("t-1")
+			Expect(ok).To(BeTrue())
+			Expect(held.LockID).To(Equal("lock-L2"))
+
+			clock.SetNow(libtime.DateTime(lockTestT0.Add(30 * time.Second)))
+			Expect(mgr.Tick(ctx)).To(Succeed())
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1", "lock-L1"}))
+			Expect(server.callCount(http.MethodGet)).To(Equal(2))
+		})
+
+		It("Lock order: succeeded L1 hold while L2 held -> L2 kept, L1 released when its result lands", func() {
+			takeTestLock(mgr, "t-1", "lock-L2", "job-2", lockTestT0.Add(2*time.Hour))
+			validUntil := lockTestT0.Add(2 * time.Hour)
+			Expect(mgr.ReleaseFromJob(
+				ctx, "t-1", "lock-L1", validUntil,
+				"in_progress", "execution", true, lockTestT0,
+			)).To(Succeed())
+			held, ok := mgr.Held("t-1")
+			Expect(ok).To(BeTrue())
+			Expect(held.LockID).To(Equal("lock-L2"))
+
+			server.setCheck(http.StatusOK, stateJSON("lock-L1", "completed", "done"))
+			clock.SetNow(libtime.DateTime(lockTestT0.Add(lock.PollInterval.Duration())))
+			before := snapshotLockResults()
+			Expect(mgr.Tick(ctx)).To(Succeed())
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1"}))
+			held, ok = mgr.Held("t-1")
+			Expect(ok).To(BeTrue())
+			Expect(held.LockID).To(Equal("lock-L2"))
+			expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+				"released": 1,
+			})
+		})
+
+		It("Lock order: two concurrent releases of one lock id send one DELETE", func() {
+			fake := &mocks.FakeLockClient{}
+			fake.TakeReturns(&lock.State{Status: "in_progress", Phase: "execution"}, nil)
+			started := make(chan struct{})
+			finish := make(chan struct{})
+			fake.ReleaseStub = func(context.Context, string, string) error {
+				select {
+				case <-started:
+				default:
+					close(started)
+				}
+				<-finish
+				return nil
+			}
+			mgr = lock.NewManager(fake, clock, libtime.NewWaiterDuration())
+
+			done := make(chan error, 1)
+			go func() {
+				defer GinkgoRecover()
+				done <- mgr.ReleaseByID(ctx, "t-1", "lock-L1")
+			}()
+			<-started
+			Expect(mgr.ReleaseByID(ctx, "t-1", "lock-L1")).To(Succeed())
+			Expect(fake.ReleaseCallCount()).To(Equal(1))
+			close(finish)
+			Expect(<-done).To(Succeed())
+			Expect(fake.ReleaseCallCount()).To(Equal(1))
+		})
+
+		It("Lock order: a zero-end released id is pruned after the bounded retention", func() {
+			Expect(mgr.ReleaseByID(ctx, "t-1", "lock-L1")).To(Succeed())
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1"}))
+
+			clock.SetNow(libtime.DateTime(lockTestT0.Add(59 * time.Minute)))
+			Expect(mgr.Tick(ctx)).To(Succeed())
+			Expect(mgr.ReleaseByID(ctx, "t-1", "lock-L1")).To(Succeed())
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1"}))
+
+			clock.SetNow(libtime.DateTime(lockTestT0.Add(61 * time.Minute)))
+			Expect(mgr.Tick(ctx)).To(Succeed())
+			Expect(mgr.ReleaseByID(ctx, "t-1", "lock-L1")).To(Succeed())
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1", "lock-L1"}))
+		})
+	})
 })

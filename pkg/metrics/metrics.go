@@ -353,9 +353,8 @@ var lockTotal = promauto.NewCounterVec(
 	[]string{"result"},
 )
 
-// LockTotal returns the task-file lock outcome counter for result. It is the
-// single increment path, so the closed vocabulary is the only way a series can
-// be created.
+// LockTotal returns the task-file lock outcome counter for result. Callers
+// pass one of the closed result set that init() pre-initialises.
 func LockTotal(result string) prometheus.Counter {
 	return lockTotal.WithLabelValues(result)
 }
