@@ -141,8 +141,14 @@ func (m *leaseManager) settleExpiredRecoveryPending(ctx context.Context, claims 
 // claim, and applies the same two guards as recoverGroup before touching the
 // Job: a claim this process holds now is a NEW run's claim (it was re-acquired
 // after TakeoverGrace) and is left alone; and the claim is re-read and must
-// still carry the snapshot's lease token — the run id of the snapshot — so a
-// claim taken over or released since the listing is left alone too. Only when
+// still carry the snapshot's lease token — the run id of the snapshot. When the
+// claim changed or is gone (a peer took it over, or it was released), the
+// snapshot's run is over as far as the claim protocol goes, but this cluster's
+// Job from before the restart may still be running and nothing else stops it:
+// the lost-claim Job delete runs only for a claim this process holds
+// (claimLost, lease_manager_tick.go, reached only from renewReadBack over
+// m.heldKeys), and the sweeper only publishes a failure. So the own Job is
+// stopped here — only the Job, never the claim the peer now holds. Only when
 // the re-read itself fails (the store is unreachable) does the fence proceed
 // on the snapshot's token: the held check already proved the claim is not this
 // process's, and the protocol orders the fence before any takeover.
@@ -161,11 +167,11 @@ func (m *leaseManager) settleExpiredPendingClaim(ctx context.Context, listed Cla
 	unchanged, err := m.claimsUnchanged(ctx, listed, nil)
 	if err == nil && !unchanged {
 		glog.Infof(
-			"event=claim_recovery_pending_dropped key=%s task=%s reason=changed: the claim changed or is gone since the listing, leaving its Job alone",
+			"event=claim_recovery_pending_stale key=%s task=%s: the claim changed or is gone since the listing, stopping the own Job of the snapshot's run",
 			key,
 			listed.TaskID,
 		)
-		return true
+		return m.stopStaleOwnJob(ctx, key, listed)
 	}
 	if err != nil {
 		glog.V(2).Infof(
@@ -176,6 +182,63 @@ func (m *leaseManager) settleExpiredPendingClaim(ctx context.Context, listed Cla
 		)
 	}
 	return m.fenceOrReleaseExpiredPending(ctx, key, listed)
+}
+
+// stopStaleOwnJob stops this cluster's Job of a lapsed pending claim whose
+// claim changed or is gone since the listing (a peer took it over, or it was
+// released). It deletes only the Job — never the claim ref, which the peer may
+// now hold — records the run as fenced, and drops the claim from the pending
+// set. A finished Job is simply dropped; a failed Job check keeps the claim
+// pending to retry the check.
+func (m *leaseManager) stopStaleOwnJob(ctx context.Context, key string, listed Claim) bool {
+	running, err := m.jobControl.IsJobRunning(ctx, listed.TaskID)
+	if err != nil {
+		countClaim("error")
+		glog.Warningf(
+			"event=claim_recovery_pending_kept key=%s task=%s: the claim changed and the Job check failed: %v",
+			key,
+			listed.TaskID,
+			err,
+		)
+		return false
+	}
+	if !running {
+		glog.Infof(
+			"event=claim_recovery_pending_dropped key=%s task=%s reason=stale_job_gone: the claim changed and the own Job is gone",
+			key,
+			listed.TaskID,
+		)
+		return true
+	}
+	if delErr := m.jobControl.DeleteJob(ctx, listed.TaskID); delErr != nil {
+		countClaim("error")
+		countClaimFencePending(key, listed.TaskID)
+		m.mu.Lock()
+		m.held[key] = &heldClaim{
+			key:                 key,
+			target:              targetFor(listed),
+			taskID:              listed.TaskID,
+			leaseToken:          listed.LeaseToken,
+			leaseUntil:          listed.LeaseUntil,
+			pendingJobDeletion:  true,
+			pendingDeletionPath: "fence",
+		}
+		m.mu.Unlock()
+		glog.Infof(
+			"event=claim_recovery_pending_dropped key=%s task=%s reason=stale_fence_pending: the claim changed and the own Job delete failed; the tick retries it",
+			key,
+			listed.TaskID,
+		)
+		return true
+	}
+	m.noteRunFailure(listed.TaskID, RunFailureReasonFenced)
+	countClaimRemoval(key, listed.TaskID, "fenced", listed.LeaseToken)
+	glog.Infof(
+		"event=claim_recovery_pending_dropped key=%s task=%s reason=stale_job_stopped: the claim changed and the own Job was stopped",
+		key,
+		listed.TaskID,
+	)
+	return true
 }
 
 // fenceOrReleaseExpiredPending stops the own Job of a lapsed pending claim when

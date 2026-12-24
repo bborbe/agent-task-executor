@@ -274,7 +274,7 @@ var _ = Describe("LeaseManager pending-only recovery retry", func() {
 		Expect(mgr.HeldClaims()).To(HaveLen(1))
 	})
 
-	It("does not fence a lapsed pending claim's Job when a peer took it over", func() {
+	It("stops the own Job when a peer took the lapsed pending claim over", func() {
 		seedTask("t-b", "SB")
 		job.SetRunning(map[string]bool{"t-b": true})
 		var mu sync.Mutex
@@ -302,11 +302,80 @@ var _ = Describe("LeaseManager pending-only recovery retry", func() {
 
 		Expect(mgr.Recover(ctx)).To(Succeed())
 
-		Expect(job.DeleteCallCount("t-b")).To(Equal(0))
+		// The own Job from before the restart is stopped; the peer's claim is
+		// never touched (no DELETE, ref still the peer's).
+		Expect(job.DeleteCallCount("t-b")).To(Equal(1))
 		Expect(requestsMatching(fake.Requests(), http.MethodDelete, "")).To(BeEmpty())
 		stored, ok := fake.Ref("refs/claims/task/t-b")
 		Expect(ok).To(BeTrue())
 		Expect(stored.Sha).To(Equal("S-PEER"))
+		Expect(mgr.HeldClaims()).To(BeEmpty())
+	})
+
+	It("stops the own Job when the lapsed pending claim is free", func() {
+		seedTask("t-b", "SB")
+		job.SetRunning(map[string]bool{"t-b": true})
+		var mu sync.Mutex
+		failB := true
+		fake.SetFault(func(request fakeRequest) *fakeFault {
+			if request.Method != http.MethodGet ||
+				request.RawQuery != "prefix="+url.QueryEscape("claims/task/t-b") {
+				return nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if failB {
+				return &fakeFault{Status: http.StatusInternalServerError}
+			}
+			return nil
+		})
+		Expect(mgr.Recover(ctx)).To(HaveOccurred())
+
+		fake.DeleteRef("refs/claims/task/t-b")
+		clock.SetNow(leaseTestT0.Add(1000*libtime.Second + claim.TakeoverGrace + libtime.Second))
+		mu.Lock()
+		failB = false
+		mu.Unlock()
+		fake.ResetRequests()
+
+		Expect(mgr.Recover(ctx)).To(Succeed())
+
+		Expect(job.DeleteCallCount("t-b")).To(Equal(1))
+		Expect(requestsMatching(fake.Requests(), http.MethodDelete, "")).To(BeEmpty())
+		Expect(mgr.HeldClaims()).To(BeEmpty())
+	})
+
+	It("drops a lapsed pending claim whose claim is free and Job already finished", func() {
+		seedTask("t-b", "SB")
+		job.SetRunning(map[string]bool{"t-b": true})
+		var mu sync.Mutex
+		failB := true
+		fake.SetFault(func(request fakeRequest) *fakeFault {
+			if request.Method != http.MethodGet ||
+				request.RawQuery != "prefix="+url.QueryEscape("claims/task/t-b") {
+				return nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if failB {
+				return &fakeFault{Status: http.StatusInternalServerError}
+			}
+			return nil
+		})
+		Expect(mgr.Recover(ctx)).To(HaveOccurred())
+
+		fake.DeleteRef("refs/claims/task/t-b")
+		job.SetRunning(map[string]bool{"t-b": false})
+		clock.SetNow(leaseTestT0.Add(1000*libtime.Second + claim.TakeoverGrace + libtime.Second))
+		mu.Lock()
+		failB = false
+		mu.Unlock()
+		fake.ResetRequests()
+
+		Expect(mgr.Recover(ctx)).To(Succeed())
+
+		Expect(job.DeleteCallCount("t-b")).To(Equal(0))
+		Expect(requestsMatching(fake.Requests(), http.MethodDelete, "")).To(BeEmpty())
 		Expect(mgr.HeldClaims()).To(BeEmpty())
 	})
 

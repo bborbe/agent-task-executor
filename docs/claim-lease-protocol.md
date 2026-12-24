@@ -108,11 +108,15 @@ peer's takeover — left untouched), or when its lease has lapsed past
 `TakeoverGrace`. At that point the claim is no longer this cluster's to adopt
 and the retry ends; the claim's own Job is still stopped if it is running,
 under the claim's key lock and after the same held and lease-token guards as
-recovery itself: a claim this process holds now (re-acquired after
-`TakeoverGrace` for a new run) and a claim that changed or is gone since the
-listing are left untouched, while a failed re-read (the store is unreachable)
-still fences the own Job on the snapshot's lease token, because the fence is
-ordered before any takeover (§ Fence: fence at `lease_until − 70 s`;
+recovery itself. A claim this process holds now (re-acquired after
+`TakeoverGrace` for a new run) is left untouched — its Job is the new run's. A
+claim that changed or is gone since the listing (a peer took it over, or it was
+released) is never written, but this cluster's Job of the snapshot's run is
+still stopped if it is running: the lost-claim Job delete runs only for a claim
+this process holds, and the sweeper only publishes a failure, so nothing else
+would stop it beside the peer's run. A failed re-read (the store is
+unreachable) fences the own Job on the snapshot's lease token, because the
+fence is ordered before any takeover (§ Fence: fence at `lease_until − 70 s`;
 § Takeover: earliest takeover at `lease_until + 120 s`).
 
 ### Mixed-version rollout
