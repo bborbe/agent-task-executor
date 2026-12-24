@@ -7,8 +7,25 @@ package factory
 import (
 	"testing"
 
+	"github.com/IBM/sarama"
 	libkafka "github.com/bborbe/kafka"
 )
+
+// TestTaskViewClientOptions pins the reader's own Kafka client id: the client
+// exists so the reader's connection to the broker is separate from the live
+// consumer's, and the id is what names it at the broker.
+func TestTaskViewClientOptions(t *testing.T) {
+	config := sarama.NewConfig()
+	for _, option := range taskViewClientOptions() {
+		option(config)
+	}
+	if config.ClientID != TaskViewClientID {
+		t.Fatalf("ClientID=%q, want %q", config.ClientID, TaskViewClientID)
+	}
+	if TaskViewClientID == sarama.NewConfig().ClientID {
+		t.Fatalf("TaskViewClientID=%q collides with the default client id", TaskViewClientID)
+	}
+}
 
 // TestTaskViewConsumerOptions pins the escape hatch's default: the task-view
 // reader skips corrupt batches only when the flag says so, because a skipped
