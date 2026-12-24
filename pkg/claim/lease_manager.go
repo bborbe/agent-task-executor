@@ -1668,22 +1668,11 @@ func (m *leaseManager) recoverTaskGroup(ctx context.Context, claims []Claim) err
 // recoverGroup applies the restart rule to one claim, which is either a single
 // listed claim or the repository/per-PR pair. It holds the keys' locks for the
 // group, so recovery of one claim never races an operation on it.
-//
-// A claim this manager already holds is left alone. Recovery retries in the
-// background, so a later listing can contain claims this process took itself
-// after boot, and an earlier attempt may have adopted claims before a later one
-// failed; acting on one again would release or fence a claim the process is
-// renewing — deleting the Job of a run that just started — or adopt it a second
-// time, overwriting the held entry and its pending state.
 func (m *leaseManager) recoverGroup(ctx context.Context, primary Claim, secondary *Claim) error {
 	unlock := m.keyLocks.lock(claimKeyOf(primary), secondKeyOf(secondary))
 	defer unlock()
-	if heldKey, held := m.recoverHeldKey(primary, secondary); held {
-		glog.V(2).Infof(
-			"event=claim_recovery_skipped key=%s task=%s: the claim is held by this process",
-			heldKey,
-			primary.TaskID,
-		)
+	if key, held := m.recoverHeldKey(primary, secondary); held {
+		glog.V(2).Infof("event=claim_recovery_skipped key=%s task=%s", key, primary.TaskID)
 		return nil
 	}
 	now := m.currentDateTime.Now()
@@ -1699,26 +1688,6 @@ func (m *leaseManager) recoverGroup(ctx context.Context, primary Claim, secondar
 		return m.recoverFenceGroup(ctx, primary, secondary, leaseUntil)
 	}
 	return m.recoverAdoptGroup(ctx, primary, secondary, leaseUntil, now)
-}
-
-// recoverHeldKey reports whether this manager already holds either claim of the
-// recovery group, and returns the held key.
-//
-// The caller holds the group's key locks, so a concurrent ClaimPair cannot store
-// a claim between this check and the action it guards. findHeld matches both the
-// primary and the secondary key of a held pair.
-func (m *leaseManager) recoverHeldKey(primary Claim, secondary *Claim) (string, bool) {
-	key := claimKeyOf(primary)
-	if _, held := m.findHeld(key); held {
-		return key, true
-	}
-	if secondary != nil {
-		secondKey := claimKeyOf(*secondary)
-		if _, held := m.findHeld(secondKey); held {
-			return secondKey, true
-		}
-	}
-	return "", false
 }
 
 // recoveredLeaseUntil is the lease a recovered claim is judged by. A lease that

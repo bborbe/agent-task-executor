@@ -105,6 +105,28 @@ func RecoverAtStartup(
 	}
 }
 
+// recoverHeldKey reports whether this manager already holds either claim of a
+// recovery group, and returns the held key. A held claim is left alone by
+// recovery: retries run in the background, so a later listing can contain claims
+// this process took itself after boot, and acting on one again would release or
+// fence a claim the process is renewing (deleting the Job of a run that just
+// started) or adopt it a second time. The caller holds the group's key locks, so
+// a concurrent ClaimPair cannot store a claim between this check and the action
+// it guards; findHeld matches both the primary and the secondary key of a pair.
+func (m *leaseManager) recoverHeldKey(primary Claim, secondary *Claim) (string, bool) {
+	key := claimKeyOf(primary)
+	if _, held := m.findHeld(key); held {
+		return key, true
+	}
+	if secondary != nil {
+		secondKey := claimKeyOf(*secondary)
+		if _, held := m.findHeld(secondKey); held {
+			return secondKey, true
+		}
+	}
+	return "", false
+}
+
 // waitForTaskView blocks until the task view has replayed, the bound expires or
 // ctx is done. A nil check function means the caller has no view and every
 // namespace lookup is the executor's own, so there is nothing to wait for.
