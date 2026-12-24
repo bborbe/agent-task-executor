@@ -66,10 +66,10 @@ func (h *taskEventHandler) recordTaskSuccess(
 	taskID lib.TaskIdentifier,
 	phase string,
 	completedAt time.Time,
-) {
+) error {
 	store := h.successStore()
 	if store == nil {
-		return
+		return nil
 	}
 	if err := store.Record(
 		ctx,
@@ -81,12 +81,13 @@ func (h *taskEventHandler) recordTaskSuccess(
 			"event=success_record_failed task=%s phase=%s error=%v",
 			taskID, phase, err,
 		)
-		return
+		return err
 	}
 	glog.V(2).Infof(
 		"event=success_recorded task=%s phase=%s completed=%s",
 		taskID, phase, completedAt.UTC().Format(time.RFC3339),
 	)
+	return nil
 }
 
 // sharedSuccess returns the completion time recorded in the shared store for

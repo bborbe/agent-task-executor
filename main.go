@@ -91,6 +91,10 @@ type application struct {
 	// loop. A non-positive value is rejected at startup.
 	ReconcilePassTimeout time.Duration `required:"false" arg:"reconcile-pass-timeout"         env:"RECONCILE_PASS_TIMEOUT"         usage:"Deadline for one reconcile pass over the in-memory task view"                                                                                                                                                                                                                       default:"45s"`
 	ReconcileInterval    time.Duration `required:"false" arg:"reconcile-interval"             env:"RECONCILE_INTERVAL"             usage:"Interval between reconcile passes"                                                                                                                                                                                                                                                  default:"60s"`
+	// JobEndWorkers is the number of workers that handle finished Jobs outside
+	// the Job informer callback goroutine. At least 1; an invalid value is
+	// rejected at startup.
+	JobEndWorkers int `required:"false" arg:"job-end-workers"                env:"JOB_END_WORKERS"                usage:"Number of workers that handle finished Jobs outside the Job informer callback (>= 1)"                                                                                                                                                                                               default:"4"`
 	// StartWorkers is the bounded starter pool size: the Kafka consumer only
 	// queues a task and this many starters run the claim and Job create outside
 	// the consumer. 0 keeps the inline start in the consumer. Default 1 until
@@ -167,6 +171,13 @@ func (a *application) validate(ctx context.Context) error {
 			ctx,
 			"job-ttl-seconds-after-finished must be >= 0 (0 deletes immediately), got %d",
 			a.JobTTLSecondsAfterFinished,
+		)
+	}
+	if a.JobEndWorkers < 1 {
+		return errors.Errorf(
+			ctx,
+			"job-end-workers must be >= 1, got %d",
+			a.JobEndWorkers,
 		)
 	}
 	if !vaultSlugRegexp.MatchString(a.VaultName) {
@@ -466,6 +477,7 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		taskEventHandler,
 		currentDateTimeGetter,
 		logCapture,
+		a.JobEndWorkers,
 	)
 
 	zombieSweeper := factory.CreateZombieSweeper(

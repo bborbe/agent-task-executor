@@ -250,6 +250,7 @@ var _ = Describe("application.Run startup validation", func() {
 			a := &application{
 				VaultName:         "personal",
 				ReconcileInterval: time.Minute,
+				JobEndWorkers:     4,
 			}
 			err := a.Run(context.Background(), nil)
 			Expect(err).To(HaveOccurred())
@@ -260,10 +261,37 @@ var _ = Describe("application.Run startup validation", func() {
 			a := &application{
 				VaultName:            "personal",
 				ReconcilePassTimeout: time.Minute,
+				JobEndWorkers:        4,
 			}
 			err := a.Run(context.Background(), nil)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("reconcile-interval"))
+		})
+	})
+
+	Describe("job-end workers", func() {
+		It("declares env, arg and the default", func() {
+			typ := reflect.TypeOf(application{})
+			f, ok := typ.FieldByName("JobEndWorkers")
+			Expect(ok).To(BeTrue())
+			Expect(f.Type).To(Equal(reflect.TypeOf(0)))
+			Expect(f.Tag.Get("env")).To(Equal("JOB_END_WORKERS"))
+			Expect(f.Tag.Get("arg")).To(Equal("job-end-workers"))
+			Expect(f.Tag.Get("default")).To(Equal("4"))
+		})
+
+		It("rejects a non-positive worker count before the k8s client", func() {
+			for _, workers := range []int{0, -1} {
+				a := &application{
+					VaultName:            "personal",
+					ReconcilePassTimeout: time.Minute,
+					ReconcileInterval:    time.Minute,
+					JobEndWorkers:        workers,
+				}
+				err := a.Run(context.Background(), nil)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("job-end-workers"))
+			}
 		})
 	})
 
@@ -285,6 +313,7 @@ var _ = Describe("application.Run startup validation", func() {
 				TaskVault:            "Bad_Vault",
 				ReconcilePassTimeout: time.Minute,
 				ReconcileInterval:    time.Minute,
+				JobEndWorkers:        4,
 			}
 			err := a.Run(context.Background(), nil)
 			Expect(err).To(HaveOccurred())
@@ -296,6 +325,7 @@ var _ = Describe("application.Run startup validation", func() {
 				VaultName:            "personal",
 				ReconcilePassTimeout: time.Minute,
 				ReconcileInterval:    time.Minute,
+				JobEndWorkers:        4,
 			}
 			Expect(a.validate(context.Background())).To(BeNil())
 		})
