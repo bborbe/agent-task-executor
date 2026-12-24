@@ -628,8 +628,14 @@ equals its own name. The listed refs are grouped by task id, so a repository key
 and a per-pull-request key belonging to the same task are recovered together.
 The listing is a snapshot read once, and the walk over it can take tens of
 minutes, so before either branch acts on a claim (fence or adopt/release) the
-claim is read again and left alone when it is gone or carries a different lease
-token; a failed re-read is returned so the start-up recovery retries.
+claim is read again through the listing and left alone when it is gone or
+carries a different lease token; a failed re-read is returned so the start-up
+recovery retries. The re-read is the listing view, not a single-claim read: a
+single-claim read refuses a claim whose `lease_until` cannot be parsed, while
+the listing returns it as `LeaseUnreadable` — a claim nobody can read a lease
+from must still be fenceable, not unfenceable. The takeover pre-check reads
+through the same view, so an unparseable `lease_until` reaches the refusal and
+is answered with `ErrLeaseNotExpired` instead of a read error.
 For each group:
 
 - A claim inside the fence window (`now > lease_until − 70 s`, i.e.

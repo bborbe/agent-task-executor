@@ -185,6 +185,29 @@ var _ = Describe("LeaseManager run-failure recording", func() {
 		Expect(record.snapshot()).To(HaveLen(3))
 		tick(fenceOffset + 70)
 		Expect(record.snapshot()).To(HaveLen(4))
+		// Fourth failure at +70 s: the pause is 80 s, so +150 s retries.
+		tick(fenceOffset + 150)
+		Expect(record.snapshot()).To(HaveLen(5))
+		// Fifth failure at +150 s: the pause is 160 s, so +310 s retries.
+		tick(fenceOffset + 310)
+		Expect(record.snapshot()).To(HaveLen(6))
+		// Sixth failure at +310 s: the pause is 320 s, so +630 s retries.
+		tick(fenceOffset + 630)
+		Expect(record.snapshot()).To(HaveLen(7))
+		// Seventh failure at +630 s: the pause would double to 640 s, but the cap
+		// holds it at RunFailureRetryMaxPause (600 s), so +1230 s retries and
+		// every tick before it is skipped.
+		for _, offset := range []int{640, 700, 900, 1100, 1220} {
+			tick(fenceOffset + offset)
+		}
+		Expect(record.snapshot()).To(HaveLen(7))
+		tick(fenceOffset + 1230)
+		Expect(record.snapshot()).To(HaveLen(8))
+		// Eighth failure at +1230 s: still capped at 600 s, so +1830 s retries.
+		tick(fenceOffset + 1500)
+		Expect(record.snapshot()).To(HaveLen(8))
+		tick(fenceOffset + 1830)
+		Expect(record.snapshot()).To(HaveLen(9))
 	})
 
 	It("keeps a healthy running Job alive through 15 minutes of failed renewals", func() {

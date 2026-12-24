@@ -229,6 +229,103 @@ var _ = Describe("LeaseManager startup recovery against a stale listing", func()
 		Expect(mgr.HeldClaims()).To(BeEmpty())
 	})
 
+	// A claim that vanished between the listing and the re-read is not acted on:
+	// no Job is deleted and no DELETE is sent for a claim that is no longer there.
+	It("leaves a claim that vanished since the listing alone", func() {
+		key := "claims/task/gone"
+		job.SetRunning(map[string]bool{"t-gone": true})
+		oldListing, err := json.Marshal([]claim.ClaimRef{{
+			Ref:        "refs/" + key,
+			Sha:        "S-old",
+			Cluster:    "self",
+			TaskID:     "t-gone",
+			LeaseUntil: rfc3339(leaseTestT0),
+		}})
+		Expect(err).NotTo(HaveOccurred())
+		var mu sync.Mutex
+		gets := 0
+		fake.SetFault(func(request fakeRequest) *fakeFault {
+			if request.Method != http.MethodGet {
+				return nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			gets++
+			if gets == 1 {
+				return &fakeFault{Status: http.StatusOK, Body: string(oldListing)}
+			}
+			return nil
+		})
+		mgr := newTestManager(
+			"self",
+			claim.NewClaimRefClient(fake.URL(), "", ""),
+			job,
+			clock,
+		)
+
+		Expect(mgr.Recover(ctx)).To(Succeed())
+
+		Expect(job.DeleteCallCount("t-gone")).To(Equal(0))
+		Expect(requestsMatching(fake.Requests(), http.MethodDelete, key)).To(BeEmpty())
+		Expect(mgr.HeldClaims()).To(BeEmpty())
+	})
+
+	// The adopt branch returns a failed re-read too, so RecoverAtStartup retries
+	// the recovery instead of adopting a claim whose current state was unread.
+	It("returns an adopt-branch re-read error so the retry adopts the claim", func() {
+		key := "claims/task/live"
+		fake.Seed(
+			"refs/"+key,
+			"S-old",
+			"self",
+			"t-live",
+			rfc3339(leaseTestT0.Add(claim.LeaseDuration)),
+		)
+		job.SetRunning(map[string]bool{"t-live": true})
+		oldListing, err := json.Marshal([]claim.ClaimRef{{
+			Ref:        "refs/" + key,
+			Sha:        "S-old",
+			Cluster:    "self",
+			TaskID:     "t-live",
+			LeaseUntil: rfc3339(leaseTestT0.Add(claim.LeaseDuration)),
+		}})
+		Expect(err).NotTo(HaveOccurred())
+		var mu sync.Mutex
+		gets := 0
+		failReread := true
+		fake.SetFault(func(request fakeRequest) *fakeFault {
+			if request.Method != http.MethodGet {
+				return nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			gets++
+			if gets == 1 {
+				return &fakeFault{Status: http.StatusOK, Body: string(oldListing)}
+			}
+			if failReread {
+				return &fakeFault{Status: http.StatusInternalServerError}
+			}
+			return nil
+		})
+		mgr := newTestManager(
+			"self",
+			claim.NewClaimRefClient(fake.URL(), "", ""),
+			job,
+			clock,
+		)
+
+		Expect(mgr.Recover(ctx)).To(HaveOccurred())
+		Expect(mgr.HeldClaims()).To(BeEmpty())
+
+		mu.Lock()
+		failReread = false
+		mu.Unlock()
+		Expect(mgr.Recover(ctx)).To(Succeed())
+		Expect(mgr.HeldClaims()).To(HaveLen(1))
+		Expect(mgr.HeldClaims()[0].Key).To(Equal(key))
+	})
+
 	// Negative control: an unchanged claim is still fenced and its Job deleted.
 	It("fences a claim that is still the one the listing showed", func() {
 		key := "claims/task/old"

@@ -564,6 +564,43 @@ func (m *leaseManager) readBack(ctx context.Context, target ClaimTarget) (*Claim
 	return claim, nil
 }
 
+// lookupClaim returns the claim on target read through the listing, or nil when
+// the key is free. holder narrows the listing the way List does; empty lists
+// every holder.
+//
+// It is the non-strict view: Read refuses a claim whose lease_until cannot be
+// parsed, while the listing returns that claim with LeaseUnreadable set. A
+// caller that must still see such a claim — the startup recovery has to fence
+// it, the takeover pre-check has to refuse it — uses this instead of readBack.
+func (m *leaseManager) lookupClaim(
+	ctx context.Context,
+	holder string,
+	target ClaimTarget,
+) (*Claim, error) {
+	claims, err := m.claimClient.List(ctx, holder)
+	if err != nil {
+		return nil, err
+	}
+	key := claimKeyOfTarget(target)
+	for i := range claims {
+		if claimKeyOf(claims[i]) == key {
+			found := claims[i]
+			return &found, nil
+		}
+	}
+	return nil, nil
+}
+
+// claimKeyOfTarget rebuilds the claim key of a typed target, the inverse of
+// TargetFromKey.
+func claimKeyOfTarget(target ClaimTarget) string {
+	key, ok := KeyFor(target)
+	if !ok {
+		return ""
+	}
+	return key
+}
+
 // heldByUs reports whether the listed claim is this manager's own. It replaces
 // the git-rest ownTriple check: the typed API returns a token and a holder
 // rather than a SHA and a cluster, and "ours" is the holder comparison.
@@ -1273,7 +1310,7 @@ func (m *leaseManager) TakeoverPair(
 		}
 	}
 	now := m.currentDateTime.Now()
-	listed, err := m.readBack(ctx, primaryTarget)
+	listed, err := m.lookupClaim(ctx, "", primaryTarget)
 	if err != nil {
 		countClaim("error")
 		return nil, err
@@ -1765,8 +1802,14 @@ func (m *leaseManager) claimsUnchanged(
 
 // claimUnchanged reads one listed claim again and reports whether it still
 // carries the lease token the listing showed.
+//
+// The re-read is a listing, not a single-claim Read: Read refuses a claim whose
+// lease_until cannot be parsed, while the listing returns it as LeaseUnreadable
+// — the same view the recovery listing came from. A LeaseUnreadable claim must
+// still be fenceable, and a strict Read here would fail on every attempt and
+// leave it unfenced while RecoverAtStartup gave up.
 func (m *leaseManager) claimUnchanged(ctx context.Context, listed Claim) (bool, error) {
-	current, err := m.readBack(ctx, targetFor(listed))
+	current, err := m.lookupClaim(ctx, m.cluster, targetFor(listed))
 	if err != nil {
 		countClaim("error")
 		glog.V(2).Infof(

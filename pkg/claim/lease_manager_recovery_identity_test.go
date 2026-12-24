@@ -86,12 +86,14 @@ var _ = Describe("LeaseManager read-back identity after a failed acquire", func(
 				return nil
 			}
 			// Our own task and holder, a live lease, but one that ends two minutes
-			// before a write made now would: an older claim of this cluster.
+			// before a write made now would: an older claim of this cluster. The
+			// task id is the one the address carries, so the read-back clears the
+			// task check and is rejected by the lease-freshness check alone.
 			fake.Seed(
 				"refs/"+key,
 				"S-old",
 				"self",
-				"t-fresh",
+				"fresh",
 				rfc3339(leaseTestT0.Add(claim.LeaseDuration-120*libtime.Second)),
 			)
 			return &fakeFault{Status: http.StatusInternalServerError}
@@ -101,6 +103,54 @@ var _ = Describe("LeaseManager read-back identity after a failed acquire", func(
 		held, err := mgr.Claim(ctx, key, "t-fresh")
 		Expect(held).To(BeNil())
 		Expect(err).To(HaveOccurred())
+		Expect(mgr.HeldClaims()).To(BeEmpty())
+		expectClaimDelta(before, snapshotClaims(), map[string]float64{"error": 1})
+	})
+
+	// A read-back that still carries the prior claim's token is that prior
+	// claim, not the write this call made — even when the lease it shows is
+	// fresh and every other check passes.
+	It("does not recover a read-back that still carries the prior token", func() {
+		key := "claims/task/prior"
+		mgr := newTestManager(
+			"self",
+			claim.NewClaimRefClient(fake.URL(), "", ""),
+			job,
+			clock,
+		)
+		fake.Seed(
+			"refs/"+key,
+			"S-prior",
+			"self",
+			"prior",
+			rfc3339(leaseTestT0.Add(-claim.TakeoverGrace-libtime.Minute)),
+		)
+		fake.SetFault(func(request fakeRequest) *fakeFault {
+			if request.Method != http.MethodPut {
+				return nil
+			}
+			return &fakeFault{
+				Status: http.StatusInternalServerError,
+				Apply:  true,
+				// The write landed, but the read-back shows the prior claim's token
+				// with a fresh lease: the token proves it is not this call's write.
+				AfterApply: func() {
+					fake.Seed(
+						"refs/"+key,
+						"S-prior",
+						"self",
+						"prior",
+						rfc3339(leaseTestT0.Add(claim.LeaseDuration)),
+					)
+				},
+			}
+		})
+
+		before := snapshotClaims()
+		result, err := mgr.Takeover(ctx, key, "t-new")
+		Expect(result).To(BeNil())
+		Expect(err).To(HaveOccurred())
+		Expect(stderrors.Is(err, claim.ErrLeaseConflict)).To(BeFalse())
 		Expect(mgr.HeldClaims()).To(BeEmpty())
 		expectClaimDelta(before, snapshotClaims(), map[string]float64{"error": 1})
 	})
