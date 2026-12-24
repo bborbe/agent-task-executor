@@ -96,18 +96,24 @@ outcome frees the key immediately.
 
 **Startup recovery retry.** When the claim store is stalling, startup recovery
 retries in the background with a growing pause (2 s doubling to 30 s) until the
-first success or shutdown. A failed attempt keeps only the claims whose re-read
-failed as its pending set; the next attempt walks only those, with no fresh
-listing, and re-reads each with the single-ref `Read` (falling back to the
-listing only for an unparseable lease). A pending claim leaves the set when it
-is handled (adopted, released, fenced, or its Job is gone), already held by this
-process, changed or gone since the listing (a peer's takeover — left untouched),
-or when its lease has lapsed past `TakeoverGrace`: at that point the claim is no
-longer this cluster's to adopt and the retry ends, but the fence is ordered
-before any takeover (§ Fence: fence at `lease_until − 70 s`; § Takeover:
-earliest takeover at `lease_until + 120 s`), so a Job of this cluster that is
-still running is stopped the same way the fence stops it — the claim is fenced
-even though the retry ends.
+first success or shutdown. A failed attempt keeps the claims whose recovery
+failed (a failed re-read, or a failed Job check on a lapsed claim) as its
+pending set; an attempt that fails at its initial listing keeps none, so the
+next attempt lists again. When a pending set exists, the next attempt walks
+only those claims, with no fresh listing, and re-reads each with the single-ref
+`Read` (falling back to the listing only for an unparseable lease). A pending
+claim leaves the set when it is handled (adopted, released, fenced, or its Job
+is gone), already held by this process, changed or gone since the listing (a
+peer's takeover — left untouched), or when its lease has lapsed past
+`TakeoverGrace`. At that point the claim is no longer this cluster's to adopt
+and the retry ends; the claim's own Job is still stopped if it is running,
+under the claim's key lock and after the same held and lease-token guards as
+recovery itself: a claim this process holds now (re-acquired after
+`TakeoverGrace` for a new run) and a claim that changed or is gone since the
+listing are left untouched, while a failed re-read (the store is unreachable)
+still fences the own Job on the snapshot's lease token, because the fence is
+ordered before any takeover (§ Fence: fence at `lease_until − 70 s`;
+§ Takeover: earliest takeover at `lease_until + 120 s`).
 
 ### Mixed-version rollout
 

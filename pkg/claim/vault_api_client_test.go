@@ -298,6 +298,7 @@ var _ = Describe("VaultAPIClaimClient", func() {
 
 			_, err := client.Read(ctx, claim.NewTaskClaim("t-1"))
 			Expect(err).NotTo(BeNil())
+			Expect(stderrors.Is(err, claim.ErrLeaseUnreadable)).To(BeTrue())
 		})
 
 		// A response missing lease_token cannot be renewed or released, so it is

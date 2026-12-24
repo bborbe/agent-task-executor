@@ -136,8 +136,57 @@ func (m *leaseManager) settleExpiredRecoveryPending(ctx context.Context, claims 
 // whose lease lapsed past TakeoverGrace and reports whether the retry may end
 // for it. It returns false only when the Job check failed: the claim stays
 // pending for the fence only.
+//
+// It runs under the claim's key lock, like every other path that acts on a
+// claim, and applies the same two guards as recoverGroup before touching the
+// Job: a claim this process holds now is a NEW run's claim (it was re-acquired
+// after TakeoverGrace) and is left alone; and the claim is re-read and must
+// still carry the snapshot's lease token — the run id of the snapshot — so a
+// claim taken over or released since the listing is left alone too. Only when
+// the re-read itself fails (the store is unreachable) does the fence proceed
+// on the snapshot's token: the held check already proved the claim is not this
+// process's, and the protocol orders the fence before any takeover.
 func (m *leaseManager) settleExpiredPendingClaim(ctx context.Context, listed Claim) bool {
 	key := claimKeyOf(listed)
+	unlock := m.keyLocks.lock(key)
+	defer unlock()
+	if _, held := m.findHeld(key); held {
+		glog.Infof(
+			"event=claim_recovery_pending_dropped key=%s task=%s reason=held: the claim is held by this process now, its Job belongs to the new run",
+			key,
+			listed.TaskID,
+		)
+		return true
+	}
+	unchanged, err := m.claimsUnchanged(ctx, listed, nil)
+	if err == nil && !unchanged {
+		glog.Infof(
+			"event=claim_recovery_pending_dropped key=%s task=%s reason=changed: the claim changed or is gone since the listing, leaving its Job alone",
+			key,
+			listed.TaskID,
+		)
+		return true
+	}
+	if err != nil {
+		glog.V(2).Infof(
+			"claim recovery: lapsed pending claim re-read failed key=%s task=%s error=%v; fencing the own Job on the snapshot's lease token",
+			key,
+			listed.TaskID,
+			err,
+		)
+	}
+	return m.fenceOrReleaseExpiredPending(ctx, key, listed)
+}
+
+// fenceOrReleaseExpiredPending stops the own Job of a lapsed pending claim when
+// it is still running, or releases the ref when the Job is gone. It returns
+// false only when the Job check failed: the claim stays pending for the fence
+// only.
+func (m *leaseManager) fenceOrReleaseExpiredPending(
+	ctx context.Context,
+	key string,
+	listed Claim,
+) bool {
 	running, err := m.jobControl.IsJobRunning(ctx, listed.TaskID)
 	if err != nil {
 		countClaim("error")
@@ -149,52 +198,52 @@ func (m *leaseManager) settleExpiredPendingClaim(ctx context.Context, listed Cla
 		)
 		return false
 	}
-	if running {
-		if delErr := m.jobControl.DeleteJob(ctx, listed.TaskID); delErr != nil {
-			countClaim("error")
-			countClaimFencePending(key, listed.TaskID)
-			m.mu.Lock()
-			m.held[key] = &heldClaim{
-				key:                 key,
-				target:              targetFor(listed),
-				taskID:              listed.TaskID,
-				leaseToken:          listed.LeaseToken,
-				leaseUntil:          listed.LeaseUntil,
-				pendingJobDeletion:  true,
-				pendingDeletionPath: "fence",
-			}
-			m.mu.Unlock()
-			glog.Infof(
-				"event=claim_recovery_pending_dropped key=%s task=%s reason=fence_pending: the lease lapsed past the takeover grace; the running Job delete failed and the tick retries it",
-				key,
-				listed.TaskID,
-			)
-			return true
-		}
-		m.noteRunFailure(listed.TaskID, RunFailureReasonFenced)
+	if !running {
 		m.bestEffortRelease(ctx, &heldClaim{
 			key:        key,
 			target:     targetFor(listed),
 			taskID:     listed.TaskID,
 			leaseToken: listed.LeaseToken,
 		})
-		countClaimRemoval(key, listed.TaskID, "fenced", listed.LeaseToken)
+		countClaimRemoval(key, listed.TaskID, "released", listed.LeaseToken)
 		glog.Infof(
-			"event=claim_recovery_pending_dropped key=%s task=%s reason=fenced: the lease lapsed past the takeover grace and the running Job was stopped",
+			"event=claim_recovery_pending_dropped key=%s task=%s reason=job_gone: the lease lapsed past the takeover grace and the Job is gone",
 			key,
 			listed.TaskID,
 		)
 		return true
 	}
+	if delErr := m.jobControl.DeleteJob(ctx, listed.TaskID); delErr != nil {
+		countClaim("error")
+		countClaimFencePending(key, listed.TaskID)
+		m.mu.Lock()
+		m.held[key] = &heldClaim{
+			key:                 key,
+			target:              targetFor(listed),
+			taskID:              listed.TaskID,
+			leaseToken:          listed.LeaseToken,
+			leaseUntil:          listed.LeaseUntil,
+			pendingJobDeletion:  true,
+			pendingDeletionPath: "fence",
+		}
+		m.mu.Unlock()
+		glog.Infof(
+			"event=claim_recovery_pending_dropped key=%s task=%s reason=fence_pending: the lease lapsed past the takeover grace; the running Job delete failed and the tick retries it",
+			key,
+			listed.TaskID,
+		)
+		return true
+	}
+	m.noteRunFailure(listed.TaskID, RunFailureReasonFenced)
 	m.bestEffortRelease(ctx, &heldClaim{
 		key:        key,
 		target:     targetFor(listed),
 		taskID:     listed.TaskID,
 		leaseToken: listed.LeaseToken,
 	})
-	countClaimRemoval(key, listed.TaskID, "released", listed.LeaseToken)
+	countClaimRemoval(key, listed.TaskID, "fenced", listed.LeaseToken)
 	glog.Infof(
-		"event=claim_recovery_pending_dropped key=%s task=%s reason=job_gone: the lease lapsed past the takeover grace and the Job is gone",
+		"event=claim_recovery_pending_dropped key=%s task=%s reason=fenced: the lease lapsed past the takeover grace and the running Job was stopped",
 		key,
 		listed.TaskID,
 	)
