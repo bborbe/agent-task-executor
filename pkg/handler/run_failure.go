@@ -89,25 +89,9 @@ func (h *taskEventHandler) RecordRunFailure(
 	// retries while the record has not landed — must not republish it: while the
 	// store is down the page write is usually down too, and each retry would
 	// write the same Failure section again.
-	if !h.runFailurePublished(taskID, reason) {
-		if err := h.resultPublisher.PublishRunFailure(
-			ctx,
-			task,
-			jobName,
-			reason,
-		); err != nil {
-			glog.Warningf(
-				"event=run_failure_publish_failed task=%s job=%s reason=%s error=%v",
-				taskID,
-				jobName,
-				reason,
-				err,
-			)
-			if firstErr == nil {
-				firstErr = err
-			}
-		} else {
-			h.markRunFailurePublished(taskID, reason)
+	if err := h.publishRunFailureOnce(ctx, task, jobName, taskID, reason); err != nil {
+		if firstErr == nil {
+			firstErr = err
 		}
 	}
 	if firstErr == nil {
@@ -116,6 +100,33 @@ func (h *taskEventHandler) RecordRunFailure(
 		h.clearRunFailurePublished(taskID, reason)
 	}
 	return firstErr
+}
+
+// publishRunFailureOnce publishes the failure page unless this handler already
+// published it for this task and reason, and records the publish when it
+// succeeds.
+func (h *taskEventHandler) publishRunFailureOnce(
+	ctx context.Context,
+	task lib.Task,
+	jobName string,
+	taskID string,
+	reason string,
+) error {
+	if h.runFailurePublished(taskID, reason) {
+		return nil
+	}
+	if err := h.resultPublisher.PublishRunFailure(ctx, task, jobName, reason); err != nil {
+		glog.Warningf(
+			"event=run_failure_publish_failed task=%s job=%s reason=%s error=%v",
+			taskID,
+			jobName,
+			reason,
+			err,
+		)
+		return err
+	}
+	h.markRunFailurePublished(taskID, reason)
+	return nil
 }
 
 // runFailurePublishKey names one published failure page: a task can fail with
