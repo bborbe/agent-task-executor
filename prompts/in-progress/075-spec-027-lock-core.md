@@ -22,7 +22,7 @@ Add `pkg/lock` with the vault-api lock client (take, check, release), lock-key d
 </objective>
 
 <context>
-Prompt 1 of this spec creates only `pkg/lock` and one metric; it touches no handler code. `bborbe/agent-task-executor#319` (job-end worker pool: `pkg/job_end_queue.go` `jobEndQueue`; `pkg/job_watcher.go` `EnqueueJobEnd`, `processJob`, `runJobEndWorker`), `#320` (`spawnPhase` in `pkg/handler/run_failure.go`) and `#322` (assignee-lock admission split: `reserveSpawnSlot`, `spawnWithReservation`, `createJobWithLock`, `createJob` in `pkg/handler/spawn_reservation.go`) are merged before this prompt runs; the later prompts of this spec rely on their names.
+Prompt 1 of this spec creates only `pkg/lock` and one metric; it touches no handler code. `bborbe/agent-task-executor#319` (job-end worker pool: `pkg/job_end_queue.go` `jobEndQueue`; `pkg/job_watcher.go` `EnqueueJobEnd`, `processJob`, `runJobEndWorker`), `#320` (`spawnPhase` in `pkg/handler/run_failure.go`), `#322` (assignee-lock admission split: `reserveSpawnSlot`, `spawnWithReservation`, `createJobWithLock`, `createJob`, `releaseSpawnClaim` in `pkg/handler/spawn_reservation.go`) and `#330` (retrying claim startup recovery in `pkg/claim/recover_startup.go`) are merged before this prompt runs; the later prompts of this spec rely on their names.
 
 Read these files in full before changing anything:
 
