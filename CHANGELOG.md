@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.74.5
 
 - fix: **the task-view reader gets its own Kafka client, so a restart reads the task history fast again.** The reader and the live task-event consumer shared one sarama client, so one TCP connection to the broker; Kafka answers the requests on a connection in request order, and the live consumer sits at the head of the topic where every fetch is a 500 ms long-poll (`Consumer.MaxWaitTime` default), so the reader's fetch responses were held behind those long-polls. Measured on nuke prod 2026-12-23 (v0.74.1, pods started 23:41:11Z): the reader replayed 1.1-1.2 GB of task history at 1.05 MB/s (`task_view_ready` elapsed 17 m 20 s) on the two executors whose live consumer was at the head, and at 36 MB/s (33 s) on the one whose live consumer had a backlog to read and so never long-polled. `factory.CreateTaskViewClient` now builds a second client (`ClientID` `agent-task-executor-task-view`) and `main.go` passes it to `CreateTaskView`. Change set: `main.go`, `pkg/factory/factory.go`, `pkg/factory/task_view_internal_test.go`, `CHANGELOG.md`.
 
