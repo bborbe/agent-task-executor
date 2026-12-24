@@ -15,6 +15,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 
 	pkg "github.com/bborbe/agent-task-executor/pkg"
@@ -199,6 +200,21 @@ func (c *kubeJobControl) jobsForTask(
 	namespace libk8s.Namespace,
 	taskID string,
 ) ([]batchv1.Job, error) {
+	// A task id that is not a valid label value (longer than 63 bytes, or outside
+	// the label alphabet) cannot label a Job: the API server rejects the label on
+	// create and rejects this selector with a 400 on every list. The fence reads
+	// a failed list as "the Job may be running" and the pending-deletion retry
+	// counts it as an error on every tick, so one such claim stayed pending for
+	// good (measured on nuke dev 2026-12-24: the 65-byte task id
+	// verify-the-strategy-prototype-agent-opens-a-pr-via-its-github-app). No Job
+	// can carry the label, so there is no Job to find.
+	if len(validation.IsValidLabelValue(taskID)) > 0 {
+		glog.V(2).Infof(
+			"event=claim_job_task_id_unlabelable task=%s: task id is not a valid label value, no Job can carry it",
+			taskID,
+		)
+		return nil, nil
+	}
 	jobs, err := c.kubeClient.BatchV1().Jobs(string(namespace)).List(
 		ctx,
 		metav1.ListOptions{LabelSelector: claimTaskIDLabel + "=" + taskID},
