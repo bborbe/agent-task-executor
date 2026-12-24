@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [027-task-file-lock]
+summary: Added pkg/lock with the vault-api lock client, lock-key derivation, held-lock manager with unresolved cleanup and release retry loop, executor_lock_total metric, generated fakes, tests, and CHANGELOG entry.
+execution_id: 13916528-6e4d-520a-807d-a85a50cc2a0b-exec-075-spec-027-lock-core
+dark-factory-version: dev
 created: "2026-12-24T00:20:00Z"
 queued: "2026-12-24T08:47:35Z"
+started: "2026-12-24T12:36:00Z"
+completed: "2026-12-24T13:01:57Z"
 ---
 
 # Add the task-file lock core package

@@ -342,6 +342,24 @@ var ClaimTotal = promauto.NewCounterVec(
 	[]string{"result"},
 )
 
+// lockTotal counts task-file lock outcomes by result. The result set is closed
+// and pre-initialised in init(), so every series is visible before the first
+// lock activity; task ids, lock ids and keys are never label values.
+var lockTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "executor_lock_total",
+		Help: "Total number of task-file lock outcomes by result.",
+	},
+	[]string{"result"},
+)
+
+// LockTotal returns the task-file lock outcome counter for result. It is the
+// single increment path, so the closed vocabulary is the only way a series can
+// be created.
+func LockTotal(result string) prometheus.Counter {
+	return lockTotal.WithLabelValues(result)
+}
+
 // SpawnClaimTotal counts the spawn-claim decision, by outcome and by the stage
 // that produced it. It exists because executor_claim_total answers "what did
 // the lease manager do" but not "what did this spawn decide", and the two
@@ -708,6 +726,7 @@ func init() {
 	ClaimKeyFallbackTotal.Add(0)
 	initJobEndOutcomeSeries()
 	initClaimSchemeSeries()
+	initLockResultSeries()
 	for _, result := range []string{"parked", "failed"} {
 		ParkedLostClaimTotal.WithLabelValues(result).Add(0)
 	}
@@ -737,6 +756,27 @@ func init() {
 	// exports the metric" are the same reading.
 	for _, pair := range SpawnClaimPairs {
 		SpawnClaimTotal.WithLabelValues(pair[0], pair[1]).Add(0)
+	}
+}
+
+// initLockResultSeries pre-initialises the closed task-file lock result set so
+// every series is visible before any lock activity.
+func initLockResultSeries() {
+	for _, result := range []string{
+		"taken",
+		"refused",
+		"failed",
+		"stale_task",
+		"phase_moved",
+		"expired_before_start",
+		"unresolved_released",
+		"unresolved_dropped",
+		"released",
+		"release_mismatch",
+		"release_pending",
+		"expired",
+	} {
+		lockTotal.WithLabelValues(result).Add(0)
 	}
 }
 
