@@ -40,6 +40,11 @@ type startQueue struct {
 	inFlight map[lib.TaskIdentifier]lib.Task
 	wake     chan struct{}
 	now      libtime.CurrentDateTimeGetter
+	// lastMetricsAt is when the queue gauges were last refreshed. While a
+	// backlog exists next() returns immediately with the next entry, so the idle
+	// metrics tick never runs; enqueue and next refresh the oldest-age gauge at
+	// most once per startQueueMetricsInterval instead of leaving it at 0.
+	lastMetricsAt time.Time
 }
 
 type startEntry struct {
@@ -93,6 +98,7 @@ func (q *startQueue) enqueue(
 	metrics.StartQueueLength.Set(float64(len(q.pending)))
 	q.mu.Unlock()
 	q.signal()
+	q.maybeRefreshMetrics()
 }
 
 // next blocks until a pending task is available and not already in flight.
@@ -124,6 +130,7 @@ func (q *startQueue) next(ctx context.Context) (startEntry, bool) {
 			q.inFlight[id] = entry.task
 			metrics.StartQueueLength.Set(float64(len(q.pending)))
 			q.mu.Unlock()
+			q.maybeRefreshMetrics()
 			return entry, true
 		}
 		q.mu.Unlock()
@@ -155,6 +162,7 @@ func (q *startQueue) done(id lib.TaskIdentifier, started bool) {
 	metrics.StartQueueLength.Set(float64(len(q.pending)))
 	q.mu.Unlock()
 	q.signal()
+	q.maybeRefreshMetrics()
 }
 
 // removeOrderLocked drops id from the pending order list.
@@ -174,10 +182,37 @@ func (q *startQueue) signal() {
 	}
 }
 
-// refreshMetrics republishes the oldest-age gauge. It walks the pending map,
-// so it runs on the metrics tick and never on the enqueue/next hot path.
-func (q *startQueue) refreshMetrics() {
+// maybeRefreshMetrics refreshes the oldest-age gauge when the metrics interval
+// has elapsed since the last refresh. It runs from enqueue and next so a
+// backlog keeps the gauge current even though next() never blocks while entries
+// are pending.
+func (q *startQueue) maybeRefreshMetrics() {
 	q.mu.Lock()
+	due := q.metricsDueLocked()
+	q.mu.Unlock()
+	if due {
+		q.refreshMetrics()
+	}
+}
+
+// metricsDueLocked reports whether the oldest-age gauge is due for a refresh
+// and records the refresh as taken. The caller holds q.mu.
+func (q *startQueue) metricsDueLocked() bool {
+	now := q.now.Now().Time()
+	if !q.lastMetricsAt.IsZero() && now.Sub(q.lastMetricsAt) < startQueueMetricsInterval {
+		return false
+	}
+	q.lastMetricsAt = now
+	return true
+}
+
+// refreshMetrics republishes the oldest-age gauge. It walks the pending map, so
+// callers reach it through maybeRefreshMetrics or the idle tick, never once per
+// enqueue or dequeue.
+func (q *startQueue) refreshMetrics() {
+	now := q.now.Now().Time()
+	q.mu.Lock()
+	q.lastMetricsAt = now
 	var oldest time.Time
 	for _, entry := range q.pending {
 		if oldest.IsZero() || entry.queuedAt.Before(oldest) {
@@ -189,17 +224,16 @@ func (q *startQueue) refreshMetrics() {
 		metrics.StartQueueOldestAgeSeconds.Set(0)
 		return
 	}
-	metrics.StartQueueOldestAgeSeconds.Set(q.now.Now().Time().Sub(oldest).Seconds())
+	metrics.StartQueueOldestAgeSeconds.Set(now.Sub(oldest).Seconds())
 }
 
 // DefaultStartWorkers is the bounded starter pool size: enough to keep the
 // consumer flowing while one claim hangs, small enough not to multiply load on
-// git-rest and vault-api. pkg/claim has been safe for concurrent claims since
-// v0.73.6 (per-key locking), but the per-assignee spawn lock
-// (task_event_handler.go lockAssigneeSpawn, held across the claim) still
-// serialises the starts of one assignee — and all reviews share
-// pr-reviewer-agent — so a second starter would wait on that lock. Keep one
-// until the assignee lock is narrowed to the admission count.
+// git-rest and vault-api. The per-assignee spawn lock is narrowed to admission
+// and the Job create (the claim runs outside it, see spawn_reservation.go), so
+// several starters can run claims of one assignee in parallel. The default stays
+// 1 until the starter count is measured on nuke dev and raised through the
+// rollout.
 const DefaultStartWorkers = 1
 
 // startQueueMetricsInterval is how often the queue gauges are refreshed while

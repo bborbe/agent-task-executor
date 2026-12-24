@@ -444,10 +444,10 @@ var _ = Describe("TaskEventHandler", func() {
 
 			err := h.ConsumeMessage(ctx, buildMsg(task))
 			Expect(err).To(BeNil())
-			// One list serves both the active-Job check and the cap count. With no
-			// cap configured the cap branch returns early, so exactly one call
-			// happens — for the active check — and the spawn proceeds.
-			Expect(fakeSpawner.ListActiveJobsCallCount()).To(Equal(1))
+			// One list for the pre-claim active-Job check and one for the re-check
+			// immediately before the Job is created. With no cap configured the cap
+			// branch returns early, so no third list happens, and the spawn proceeds.
+			Expect(fakeSpawner.ListActiveJobsCallCount()).To(Equal(2))
 			Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
 		})
 
