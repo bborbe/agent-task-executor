@@ -1,10 +1,12 @@
 ---
-task: 13916528-6e4d-520a-807d-a85a50cc2a0b
-status: prompted
+status: completed
 approved: "2026-12-23T23:06:48Z"
 generating: "2026-12-24T08:48:24Z"
 prompted: "2026-12-24T08:48:24Z"
+verifying: "2026-12-24T13:29:58Z"
+completed: "2026-12-24T13:30:05Z"
 branch: dark-factory/task-file-lock
+task: 13916528-6e4d-520a-807d-a85a50cc2a0b
 ---
 
 ## Summary
