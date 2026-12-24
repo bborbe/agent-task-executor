@@ -41,18 +41,80 @@ the success grace.
 
 | Constant | Value | Meaning |
 |---|---|---|
-| Lease length | 300 s | How long a claim stays valid without a renew. |
+| Lease length | 1200 s | How long a claim stays valid without a renew. |
 | Tick interval | 10 s | How often the lease loop evaluates the fence and renews. |
-| Renew interval | 60 s | How often a held claim is renewed. |
+| Renew interval | 120 s | How often a held claim is renewed. |
 | Fence margin | 60 s | `fenceAt` is this long before `lease_until`. |
 | Fence lead | 10 s | The fence fires when `now > fenceAt − 10 s`, so a 10 s tick lands at or before `fenceAt`. |
-| Takeover grace | 30 s | A claim may be taken over no earlier than `lease_until + 30 s`. |
+| Takeover grace | 120 s | A claim may be taken over no earlier than `lease_until + 120 s`, where `lease_until` is the value the holder wrote. |
 | Jobless grace | 300 s | A held claim whose Job has been continuously not running for this long is released. |
 | Jobless check interval | 60 s | How often the lease loop asks whether a held claim's Job is still running. |
 | Jobless pass budget | 10 s | One jobless pass starts no new Job check after this long; due claims are visited oldest-check-first, so claims a pass did not reach are checked first on the following ticks. A check already started may still run up to the request timeout. |
 | Request timeout cap | 30 s | Hard cap on every git-rest request; a tick also caps each request at the earliest `fenceAt` among held claims. |
 
-`fenceAt = lease_until − 60 s`. The fence fires when `now > fenceAt − 10 s`.
+`fenceAt = lease_until − 60 s`. The fence fires when `now > fenceAt − 10 s`, so a
+holder stops its Job at least `LeaseDuration − FenceMargin − FenceLead =
+1130 s` after its last successful renewal.
+
+### Stated bound: how long a healthy run survives failed renewals
+
+**Worst case: 1010 s (16 min 50 s) of failed renewals.** The 1130 s above is
+measured from the last *successful* renewal, but a renew is attempted every
+120 s, so an outage that begins just before a due renewal spends the first 120 s
+of the 1130 s window before the first failure:
+
+```
+LeaseDuration − FenceMargin − FenceLead − RenewInterval
+  = 1200 s − 60 s − 10 s − 120 s = 1010 s (16 min 50 s)
+```
+
+The fence fires on the first 10 s tick strictly after the threshold, so the
+actual margin is between 1010 s and 1020 s; the stated bound is the lower one.
+
+**Why this bound.** On 2026-12-23 the claim renewals of a healthy prototype run
+failed on the vault's git-rest pod (a 409 at 14:33:07 and a 500 at 14:35:18),
+and the old 300 s lease fenced the Job at 14:36:18 — about 230 s without a
+successful renewal — deleting a run whose result lived only in the pod. Two
+prototype runs start at 20:00 every weekday evening against the same git-rest,
+so a multi-minute git-rest outage must not cost a run. 1010 s covers the
+measured multi-minute stalls with headroom while keeping the fence, takeover
+and crash-block costs bounded (below). Renewal write load falls from 60 to 30
+writes per hour per held claim. The lease is accepted by vault-api, whose
+`MaxLeaseSeconds` is 86400 s (24 h); the executor sends `ttl_seconds=1200`
+explicitly and vault-api stores the resulting `lease_until` in git-rest, which
+does not cap it itself.
+
+**Price: how long a crashed executor blocks a task.** After a real executor
+crash — no renew and no clean release — a peer may take the claim over no
+earlier than `lease_until + TakeoverGrace` = 1200 s + 120 s = **1320 s (22 min)**
+after the last renewal, instead of the previous 300 s + 30 s = 330 s (5.5 min).
+A normal pod restart or rollout does **not** pay that wait: `Recover` lists the
+claims this cluster held, re-adopts a running Job's claim, releases a finished
+Job's claim, and fences a claim inside the fence window, so the work continues
+or is released without waiting out the lease. A clean release or a success/failure
+outcome frees the key immediately.
+
+### Mixed-version rollout
+
+The fleet rolls cluster by cluster, so during a rollout one executor runs these
+constants while another still runs the old 300 s / 60 s / 30 s ones. Exactly-once
+holds across both because **the takeover side reads the `lease_until` the holder
+wrote** — `takeoverAllowed` is `now >= listed.lease_until + TakeoverGrace` with
+the *taker's* grace, never a duration derived from the taker's own
+`LeaseDuration`, and the spawn guard's "past its lease by the takeover grace"
+check uses the listed `lease_until` the same way.
+
+- New holder (lease 1200 s) + old taker (grace 30 s): the holder fences at
+  `lease_until − 70 s`; the old taker's earliest takeover is `lease_until + 30 s`,
+  leaving 100 s for the Job deletion to land.
+- Old holder (lease 300 s) + new taker (grace 120 s): the old holder fences at
+  `lease_until − 70 s`; the new taker waits until `lease_until + 120 s`, leaving
+  190 s.
+- New holder + new taker: 190 s between fence and earliest takeover.
+
+The holder's own fence always reads the `lease_until` returned by its acquire
+or renew, so a holder on either constant set fences relative to the lease it
+actually holds.
 
 ## Claim keys
 
@@ -236,10 +298,13 @@ exist, which is the defect the field is meant to catch.
   every holder that has not spawned, carries none. A reader treats absent as "no
   Job was started", never as a read failure.
 - **Not part of the recovery identity.** Lost-response recovery recognises its
-  own write by the holder matching this cluster; the marker cannot destabilise
-  that. A `MarkSpawned` write whose response was lost is covered by the same
-  read-back: when the listed claim is still this holder's with a new token, the
-  listed token and lease are adopted and the marker is recorded.
+  own write by the holder matching this cluster, the claim's task id equal to
+  the claimant this call sent, a lease ending about now + `LeaseDuration`, and —
+  when the key held a claim before the call — a lease token different from the
+  prior one; the marker cannot destabilise that. A `MarkSpawned` write whose
+  response was lost is covered by the same read-back: when the listed claim is
+  still this holder's with a new token, the listed token and lease are adopted
+  and the marker is recorded.
 
 ## Claim state machine
 
@@ -254,8 +319,24 @@ claimed → held → renewed / recovered / lost / fenced / released
 - `renewed`: a renew compare-and-swap succeeded and a new sha was adopted.
 - `recovered`: a write that failed on the wire — or a renew that returned `409`
   or timed out — was read back and found to be the manager's own: the listed
-  holder matches this cluster, and for a primary renew the listed token differs
-  from the held one.
+  holder matches this cluster, the listed task id is the claimant this call
+  sent, the listed lease ends about now + `LeaseDuration` (within
+  `recoveryLeaseSkew`), and — when the key held a claim before the call — the
+  listed token differs from the prior one and its lease is later. The skew is
+  `RequestTimeout` + `ReadBackTimeout` + 20 s: the server stamps `lease_until`
+  at write time and the read-back runs after the write call returned, so the
+  write may have taken up to `RequestTimeout` and the read-back up to
+  `ReadBackTimeout` before the lease is compared, plus server clock skew. A
+  read-back with another run's task id, the same token or an older lease is the
+  claim that was already there, not this call's write, and counts as `error`.
+- `renew_failed` on a `409`: a `409` on the holder's own renew is not proof of a
+  takeover — a git-rest conflict while the claim still names this holder answers
+  `409` too. Both the primary and the secondary renew re-read the claim before
+  fencing. When the read shows this holder with the unchanged token the Job is
+  kept and the interval counts as one failed renew (`renew_failed`); when it
+  shows this holder with a new token the listed token and lease are adopted
+  (`recovered`). Only a read-back that shows another holder or an absent ref
+  loses the claim.
 - `lost`: a renew read-back showed another holder, or the ref was absent. The
   task's Job is deleted and the claim is dropped without contacting git-rest.
 - `fenced`: the holder could not keep the lease alive and stopped its own Job at
@@ -319,13 +400,19 @@ must be able to see without inferring it from `cap`.
 
 ## Fence
 
-A held claim is fenced when `now > fenceAt − 10 s`. The holder:
+A held claim is fenced when `now > fenceAt − 10 s`, i.e. on the first 10 s tick
+after `lease_until − 70 s` — 1130 s after the last successful renewal. The
+holder:
 
 1. deletes the task's Job (skipped when the claim is pending release because its
    Job already ended);
 2. sends one best-effort compare-and-swap `DELETE` with the held sha, ignoring
    `409` and any error;
 3. drops the claim.
+
+When the Job deletion succeeds the fence also records the run as failed (see
+Run failure records), so an older success is not republished as this run's
+result.
 
 A fenced claim is never renewed. If the Job deletion fails, the claim enters the
 pending-deletion state and the deletion is retried every tick until it succeeds;
@@ -338,17 +425,54 @@ once the Job is gone.
 
 ## Takeover
 
-A claim is takeable only at or after `lease_until + 30 s`. Before that, or when
-`lease_until` cannot be parsed as RFC3339, the manager refuses with
-`ErrLeaseNotExpired` and sends no write. A takeover is one compare-and-swap
-`PUT` carrying the expired claim's sha as `expected_sha`. Exactly one of two
-racing takers wins; the loser gets `ErrLeaseConflict` and sends no further
-request. A takeover of an absent key falls back to a create with an empty
-`expected_sha`.
+A claim is takeable only at or after `lease_until + 120 s`, where `lease_until`
+is the value the holder wrote. Before that, or when `lease_until` cannot be
+parsed as RFC3339, the manager refuses with `ErrLeaseNotExpired` and sends no
+write. The grace is the taker's own constant applied to the holder-written
+`lease_until`, never to a duration derived from the taker's own `LeaseDuration`,
+which is what keeps a mixed-version fleet safe (see Mixed-version rollout). A
+takeover is one compare-and-swap `PUT` carrying the expired claim's sha as
+`expected_sha`. Exactly one of two racing takers wins; the loser gets
+`ErrLeaseConflict` and sends no further request. A takeover of an absent key
+falls back to a create with an empty `expected_sha`.
 
 A takeover must win the pair: a live secondary refuses the takeover before any
 write, and a secondary conflict after the primary was taken releases the primary
 again so the pair is never half-held.
+
+## Run failure records
+
+A fence or lost claim that deletes a running Job records the run as failed for
+that run, so an older success record cannot be republished as its result. Two
+writes are made, both retried by the lease manager on every later tick until
+they land, because the store that failed is usually the one whose outage caused
+the fence:
+
+- **Shared outcome record.** `claims/run-failure/<taskid>/<unix seconds>`
+  (sentinel cluster `run-failure-record`, retention = the success-record
+  retention). `RecordFailure` deletes the task's strictly older success records,
+  and `Lookup`/`Snapshot` treat any success no newer than the latest live
+  failure as gone even if a delete raced. A later success supersedes the
+  failure. Before writing, the recorder looks up the success record for the
+  phase the Job was spawned for (from `trigger_scope`); a success recorded at or
+  after the run started skips the failure write so a real result is never
+  replaced, and a failed lookup returns without writing anything (retried on a
+  later tick), because a failed read is not evidence that the run produced no
+  result.
+- **Task-page failure.** `PublishRunFailure` writes a `## Failure` section with
+  the job name and reason (`claim_fenced` or `claim_lost`), clears `current_job`
+  and sets `last_result_status: failed`. It deliberately writes no
+  `trigger_count` increment, no `max_triggers`, and no re-drive failure record:
+  a fence or lost claim is an infrastructure stop, not a crash — it must allow a
+  later re-run and must not count toward the crash class or the trigger cap.
+
+The pod's in-memory success record is cleared on the path that records a
+failure, after the success check, so a real success is never dropped from
+memory. On the lookup-error path a provably older in-memory success (a different
+phase, or completed before the Job started) is cleared so the pod does not
+republish it while the shared store is unreadable, while this run's own success
+is kept. The failures are not counted in `executor_claim_total`; the fence or
+lost path's own result label is the count.
 
 ## Parking
 
@@ -506,11 +630,22 @@ that says "this park already went out" must be shared too. The per-pod map
 On start the manager lists `claims/` and keeps only entries whose `cluster`
 equals its own name. The listed refs are grouped by task id, so a repository key
 and a per-pull-request key belonging to the same task are recovered together.
+The listing is a snapshot read once, and the walk over it can take tens of
+minutes, so before either branch acts on a claim (fence or adopt/release) the
+claim is read again through the listing and left alone when it is gone or
+carries a different lease token; a failed re-read is returned so the start-up
+recovery retries. The re-read is the listing view, not a single-claim read: a
+single-claim read refuses a claim whose `lease_until` cannot be parsed, while
+the listing returns it as `LeaseUnreadable` — a claim nobody can read a lease
+from must still be fenceable, not unfenceable. The takeover pre-check reads
+through the same view, so an unparseable `lease_until` reaches the refusal and
+is answered with `ErrLeaseNotExpired` instead of a read error.
 For each group:
 
-- A claim inside the fence window (`now > lease_until − 70 s`) is fenced: the
-  task's Job is deleted if it is running, then one best-effort `DELETE` with the
-  listed sha is sent and the claim is not adopted.
+- A claim inside the fence window (`now > lease_until − 70 s`, i.e.
+  `FenceMargin + FenceLead` before the lease end) is fenced: the task's Job is
+  deleted if it is running, then one best-effort `DELETE` with the listed sha is
+  sent and the claim is not adopted.
 - A running Job's pair is re-adopted as one claim with both refs at their listed
   shas and the earlier of their two `lease_until` values, with no create; ticks
   renew it from there.

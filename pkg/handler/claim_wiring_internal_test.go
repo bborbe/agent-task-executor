@@ -320,6 +320,34 @@ type parkRecordingPublisher struct {
 	// failFirst makes the next failFirst park calls fail, so a test can pin the
 	// retry and the final-failure path without a second fake.
 	failFirst int
+	// runFailures records PublishRunFailure calls.
+	runFailures []runFailurePublish
+	// failRunFailure makes every PublishRunFailure fail.
+	failRunFailure bool
+}
+
+// runFailurePublish is one recorded PublishRunFailure call.
+type runFailurePublish struct {
+	taskID  lib.TaskIdentifier
+	jobName string
+	reason  string
+}
+
+func (s *parkRecordingPublisher) PublishRunFailure(
+	_ context.Context,
+	task lib.Task,
+	jobName string,
+	reason string,
+) error {
+	if s.failRunFailure {
+		return stderrors.New("publish failed")
+	}
+	s.runFailures = append(s.runFailures, runFailurePublish{
+		taskID:  task.TaskIdentifier,
+		jobName: jobName,
+		reason:  reason,
+	})
+	return nil
 }
 
 func (s *parkRecordingPublisher) PublishParkLostClaim(
@@ -452,7 +480,7 @@ func (s *parkRecordingPublisher) PublishRaw(
 func parkOnLostClaimHandler() (*taskEventHandler, *parkRecordingPublisher) {
 	client := takeoverClient(takeoverClaimRef(
 		"expired-sha",
-		stdtime.Now().UTC().Add(-31*stdtime.Second),
+		stdtime.Now().UTC().Add(-stdtime.Duration(claim.TakeoverGrace)-stdtime.Second),
 	))
 	h := newGateHandler(pkg.ClaimModeOn, client)
 	publisher := &parkRecordingPublisher{}

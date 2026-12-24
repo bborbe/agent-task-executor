@@ -12,11 +12,8 @@ import (
 type FakeTaskEventHandler struct {
 	ConsumeMessageStub        func(context.Context, *sarama.ConsumerMessage) error
 	consumeMessageMutex       sync.RWMutex
-	consumeMessageArgsForCall []struct {
-		arg1 context.Context
-		arg2 *sarama.ConsumerMessage
-	}
-	consumeMessageReturns struct {
+	consumeMessageArgsForCall []FakeTaskEventHandlerConsumeMessageArgs
+	consumeMessageReturns     struct {
 		result1 error
 	}
 	consumeMessageReturnsOnCall map[int]struct {
@@ -24,10 +21,8 @@ type FakeTaskEventHandler struct {
 	}
 	EvalDeferredRespawnsStub        func(context.Context) error
 	evalDeferredRespawnsMutex       sync.RWMutex
-	evalDeferredRespawnsArgsForCall []struct {
-		arg1 context.Context
-	}
-	evalDeferredRespawnsReturns struct {
+	evalDeferredRespawnsArgsForCall []FakeTaskEventHandlerEvalDeferredRespawnsArgs
+	evalDeferredRespawnsReturns     struct {
 		result1 error
 	}
 	evalDeferredRespawnsReturnsOnCall map[int]struct {
@@ -35,10 +30,8 @@ type FakeTaskEventHandler struct {
 	}
 	ReconcileOnceStub        func(context.Context) error
 	reconcileOnceMutex       sync.RWMutex
-	reconcileOnceArgsForCall []struct {
-		arg1 context.Context
-	}
-	reconcileOnceReturns struct {
+	reconcileOnceArgsForCall []FakeTaskEventHandlerReconcileOnceArgs
+	reconcileOnceReturns     struct {
 		result1 error
 	}
 	reconcileOnceReturnsOnCall map[int]struct {
@@ -46,10 +39,8 @@ type FakeTaskEventHandler struct {
 	}
 	RunDeferredRespawnLoopStub        func(context.Context) error
 	runDeferredRespawnLoopMutex       sync.RWMutex
-	runDeferredRespawnLoopArgsForCall []struct {
-		arg1 context.Context
-	}
-	runDeferredRespawnLoopReturns struct {
+	runDeferredRespawnLoopArgsForCall []FakeTaskEventHandlerRunDeferredRespawnLoopArgs
+	runDeferredRespawnLoopReturns     struct {
 		result1 error
 	}
 	runDeferredRespawnLoopReturnsOnCall map[int]struct {
@@ -57,26 +48,76 @@ type FakeTaskEventHandler struct {
 	}
 	RunReconcileLoopStub        func(context.Context) error
 	runReconcileLoopMutex       sync.RWMutex
-	runReconcileLoopArgsForCall []struct {
-		arg1 context.Context
-	}
-	runReconcileLoopReturns struct {
+	runReconcileLoopArgsForCall []FakeTaskEventHandlerRunReconcileLoopArgs
+	runReconcileLoopReturns     struct {
 		result1 error
 	}
 	runReconcileLoopReturnsOnCall map[int]struct {
 		result1 error
 	}
+	RunStartWorkerStub        func(context.Context) error
+	runStartWorkerMutex       sync.RWMutex
+	runStartWorkerArgsForCall []FakeTaskEventHandlerRunStartWorkerArgs
+	runStartWorkerReturns     struct {
+		result1 error
+	}
+	runStartWorkerReturnsOnCall map[int]struct {
+		result1 error
+	}
+	RunStartWorkersStub        func(context.Context) error
+	runStartWorkersMutex       sync.RWMutex
+	runStartWorkersArgsForCall []FakeTaskEventHandlerRunStartWorkersArgs
+	runStartWorkersReturns     struct {
+		result1 error
+	}
+	runStartWorkersReturnsOnCall map[int]struct {
+		result1 error
+	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeTaskEventHandlerConsumeMessageArgs holds the arguments of one call to ConsumeMessage.
+type FakeTaskEventHandlerConsumeMessageArgs struct {
+	Arg1 context.Context
+	Arg2 *sarama.ConsumerMessage
+}
+
+// FakeTaskEventHandlerEvalDeferredRespawnsArgs holds the arguments of one call to EvalDeferredRespawns.
+type FakeTaskEventHandlerEvalDeferredRespawnsArgs struct {
+	Arg1 context.Context
+}
+
+// FakeTaskEventHandlerReconcileOnceArgs holds the arguments of one call to ReconcileOnce.
+type FakeTaskEventHandlerReconcileOnceArgs struct {
+	Arg1 context.Context
+}
+
+// FakeTaskEventHandlerRunDeferredRespawnLoopArgs holds the arguments of one call to RunDeferredRespawnLoop.
+type FakeTaskEventHandlerRunDeferredRespawnLoopArgs struct {
+	Arg1 context.Context
+}
+
+// FakeTaskEventHandlerRunReconcileLoopArgs holds the arguments of one call to RunReconcileLoop.
+type FakeTaskEventHandlerRunReconcileLoopArgs struct {
+	Arg1 context.Context
+}
+
+// FakeTaskEventHandlerRunStartWorkerArgs holds the arguments of one call to RunStartWorker.
+type FakeTaskEventHandlerRunStartWorkerArgs struct {
+	Arg1 context.Context
+}
+
+// FakeTaskEventHandlerRunStartWorkersArgs holds the arguments of one call to RunStartWorkers.
+type FakeTaskEventHandlerRunStartWorkersArgs struct {
+	Arg1 context.Context
 }
 
 func (fake *FakeTaskEventHandler) ConsumeMessage(arg1 context.Context, arg2 *sarama.ConsumerMessage) error {
 	fake.consumeMessageMutex.Lock()
 	ret, specificReturn := fake.consumeMessageReturnsOnCall[len(fake.consumeMessageArgsForCall)]
-	fake.consumeMessageArgsForCall = append(fake.consumeMessageArgsForCall, struct {
-		arg1 context.Context
-		arg2 *sarama.ConsumerMessage
-	}{arg1, arg2})
+	fake.consumeMessageArgsForCall = append(fake.consumeMessageArgsForCall, FakeTaskEventHandlerConsumeMessageArgs{arg1, arg2})
 	stub := fake.ConsumeMessageStub
 	fakeReturns := fake.consumeMessageReturns
 	fake.recordInvocation("ConsumeMessage", []interface{}{arg1, arg2})
@@ -106,7 +147,15 @@ func (fake *FakeTaskEventHandler) ConsumeMessageArgsForCall(i int) (context.Cont
 	fake.consumeMessageMutex.RLock()
 	defer fake.consumeMessageMutex.RUnlock()
 	argsForCall := fake.consumeMessageArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeTaskEventHandler) ConsumeMessageArgs() []FakeTaskEventHandlerConsumeMessageArgs {
+	fake.consumeMessageMutex.RLock()
+	defer fake.consumeMessageMutex.RUnlock()
+	args := make([]FakeTaskEventHandlerConsumeMessageArgs, len(fake.consumeMessageArgsForCall))
+	copy(args, fake.consumeMessageArgsForCall)
+	return args
 }
 
 func (fake *FakeTaskEventHandler) ConsumeMessageReturns(result1 error) {
@@ -135,9 +184,7 @@ func (fake *FakeTaskEventHandler) ConsumeMessageReturnsOnCall(i int, result1 err
 func (fake *FakeTaskEventHandler) EvalDeferredRespawns(arg1 context.Context) error {
 	fake.evalDeferredRespawnsMutex.Lock()
 	ret, specificReturn := fake.evalDeferredRespawnsReturnsOnCall[len(fake.evalDeferredRespawnsArgsForCall)]
-	fake.evalDeferredRespawnsArgsForCall = append(fake.evalDeferredRespawnsArgsForCall, struct {
-		arg1 context.Context
-	}{arg1})
+	fake.evalDeferredRespawnsArgsForCall = append(fake.evalDeferredRespawnsArgsForCall, FakeTaskEventHandlerEvalDeferredRespawnsArgs{arg1})
 	stub := fake.EvalDeferredRespawnsStub
 	fakeReturns := fake.evalDeferredRespawnsReturns
 	fake.recordInvocation("EvalDeferredRespawns", []interface{}{arg1})
@@ -167,7 +214,15 @@ func (fake *FakeTaskEventHandler) EvalDeferredRespawnsArgsForCall(i int) context
 	fake.evalDeferredRespawnsMutex.RLock()
 	defer fake.evalDeferredRespawnsMutex.RUnlock()
 	argsForCall := fake.evalDeferredRespawnsArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeTaskEventHandler) EvalDeferredRespawnsArgs() []FakeTaskEventHandlerEvalDeferredRespawnsArgs {
+	fake.evalDeferredRespawnsMutex.RLock()
+	defer fake.evalDeferredRespawnsMutex.RUnlock()
+	args := make([]FakeTaskEventHandlerEvalDeferredRespawnsArgs, len(fake.evalDeferredRespawnsArgsForCall))
+	copy(args, fake.evalDeferredRespawnsArgsForCall)
+	return args
 }
 
 func (fake *FakeTaskEventHandler) EvalDeferredRespawnsReturns(result1 error) {
@@ -196,9 +251,7 @@ func (fake *FakeTaskEventHandler) EvalDeferredRespawnsReturnsOnCall(i int, resul
 func (fake *FakeTaskEventHandler) ReconcileOnce(arg1 context.Context) error {
 	fake.reconcileOnceMutex.Lock()
 	ret, specificReturn := fake.reconcileOnceReturnsOnCall[len(fake.reconcileOnceArgsForCall)]
-	fake.reconcileOnceArgsForCall = append(fake.reconcileOnceArgsForCall, struct {
-		arg1 context.Context
-	}{arg1})
+	fake.reconcileOnceArgsForCall = append(fake.reconcileOnceArgsForCall, FakeTaskEventHandlerReconcileOnceArgs{arg1})
 	stub := fake.ReconcileOnceStub
 	fakeReturns := fake.reconcileOnceReturns
 	fake.recordInvocation("ReconcileOnce", []interface{}{arg1})
@@ -228,7 +281,15 @@ func (fake *FakeTaskEventHandler) ReconcileOnceArgsForCall(i int) context.Contex
 	fake.reconcileOnceMutex.RLock()
 	defer fake.reconcileOnceMutex.RUnlock()
 	argsForCall := fake.reconcileOnceArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeTaskEventHandler) ReconcileOnceArgs() []FakeTaskEventHandlerReconcileOnceArgs {
+	fake.reconcileOnceMutex.RLock()
+	defer fake.reconcileOnceMutex.RUnlock()
+	args := make([]FakeTaskEventHandlerReconcileOnceArgs, len(fake.reconcileOnceArgsForCall))
+	copy(args, fake.reconcileOnceArgsForCall)
+	return args
 }
 
 func (fake *FakeTaskEventHandler) ReconcileOnceReturns(result1 error) {
@@ -257,9 +318,7 @@ func (fake *FakeTaskEventHandler) ReconcileOnceReturnsOnCall(i int, result1 erro
 func (fake *FakeTaskEventHandler) RunDeferredRespawnLoop(arg1 context.Context) error {
 	fake.runDeferredRespawnLoopMutex.Lock()
 	ret, specificReturn := fake.runDeferredRespawnLoopReturnsOnCall[len(fake.runDeferredRespawnLoopArgsForCall)]
-	fake.runDeferredRespawnLoopArgsForCall = append(fake.runDeferredRespawnLoopArgsForCall, struct {
-		arg1 context.Context
-	}{arg1})
+	fake.runDeferredRespawnLoopArgsForCall = append(fake.runDeferredRespawnLoopArgsForCall, FakeTaskEventHandlerRunDeferredRespawnLoopArgs{arg1})
 	stub := fake.RunDeferredRespawnLoopStub
 	fakeReturns := fake.runDeferredRespawnLoopReturns
 	fake.recordInvocation("RunDeferredRespawnLoop", []interface{}{arg1})
@@ -289,7 +348,15 @@ func (fake *FakeTaskEventHandler) RunDeferredRespawnLoopArgsForCall(i int) conte
 	fake.runDeferredRespawnLoopMutex.RLock()
 	defer fake.runDeferredRespawnLoopMutex.RUnlock()
 	argsForCall := fake.runDeferredRespawnLoopArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeTaskEventHandler) RunDeferredRespawnLoopArgs() []FakeTaskEventHandlerRunDeferredRespawnLoopArgs {
+	fake.runDeferredRespawnLoopMutex.RLock()
+	defer fake.runDeferredRespawnLoopMutex.RUnlock()
+	args := make([]FakeTaskEventHandlerRunDeferredRespawnLoopArgs, len(fake.runDeferredRespawnLoopArgsForCall))
+	copy(args, fake.runDeferredRespawnLoopArgsForCall)
+	return args
 }
 
 func (fake *FakeTaskEventHandler) RunDeferredRespawnLoopReturns(result1 error) {
@@ -318,9 +385,7 @@ func (fake *FakeTaskEventHandler) RunDeferredRespawnLoopReturnsOnCall(i int, res
 func (fake *FakeTaskEventHandler) RunReconcileLoop(arg1 context.Context) error {
 	fake.runReconcileLoopMutex.Lock()
 	ret, specificReturn := fake.runReconcileLoopReturnsOnCall[len(fake.runReconcileLoopArgsForCall)]
-	fake.runReconcileLoopArgsForCall = append(fake.runReconcileLoopArgsForCall, struct {
-		arg1 context.Context
-	}{arg1})
+	fake.runReconcileLoopArgsForCall = append(fake.runReconcileLoopArgsForCall, FakeTaskEventHandlerRunReconcileLoopArgs{arg1})
 	stub := fake.RunReconcileLoopStub
 	fakeReturns := fake.runReconcileLoopReturns
 	fake.recordInvocation("RunReconcileLoop", []interface{}{arg1})
@@ -350,7 +415,15 @@ func (fake *FakeTaskEventHandler) RunReconcileLoopArgsForCall(i int) context.Con
 	fake.runReconcileLoopMutex.RLock()
 	defer fake.runReconcileLoopMutex.RUnlock()
 	argsForCall := fake.runReconcileLoopArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeTaskEventHandler) RunReconcileLoopArgs() []FakeTaskEventHandlerRunReconcileLoopArgs {
+	fake.runReconcileLoopMutex.RLock()
+	defer fake.runReconcileLoopMutex.RUnlock()
+	args := make([]FakeTaskEventHandlerRunReconcileLoopArgs, len(fake.runReconcileLoopArgsForCall))
+	copy(args, fake.runReconcileLoopArgsForCall)
+	return args
 }
 
 func (fake *FakeTaskEventHandler) RunReconcileLoopReturns(result1 error) {
@@ -376,6 +449,140 @@ func (fake *FakeTaskEventHandler) RunReconcileLoopReturnsOnCall(i int, result1 e
 	}{result1}
 }
 
+func (fake *FakeTaskEventHandler) RunStartWorker(arg1 context.Context) error {
+	fake.runStartWorkerMutex.Lock()
+	ret, specificReturn := fake.runStartWorkerReturnsOnCall[len(fake.runStartWorkerArgsForCall)]
+	fake.runStartWorkerArgsForCall = append(fake.runStartWorkerArgsForCall, FakeTaskEventHandlerRunStartWorkerArgs{arg1})
+	stub := fake.RunStartWorkerStub
+	fakeReturns := fake.runStartWorkerReturns
+	fake.recordInvocation("RunStartWorker", []interface{}{arg1})
+	fake.runStartWorkerMutex.Unlock()
+	if stub != nil {
+		return stub(arg1)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkerCallCount() int {
+	fake.runStartWorkerMutex.RLock()
+	defer fake.runStartWorkerMutex.RUnlock()
+	return len(fake.runStartWorkerArgsForCall)
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkerCalls(stub func(context.Context) error) {
+	fake.runStartWorkerMutex.Lock()
+	defer fake.runStartWorkerMutex.Unlock()
+	fake.RunStartWorkerStub = stub
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkerArgsForCall(i int) context.Context {
+	fake.runStartWorkerMutex.RLock()
+	defer fake.runStartWorkerMutex.RUnlock()
+	argsForCall := fake.runStartWorkerArgsForCall[i]
+	return argsForCall.Arg1
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkerArgs() []FakeTaskEventHandlerRunStartWorkerArgs {
+	fake.runStartWorkerMutex.RLock()
+	defer fake.runStartWorkerMutex.RUnlock()
+	args := make([]FakeTaskEventHandlerRunStartWorkerArgs, len(fake.runStartWorkerArgsForCall))
+	copy(args, fake.runStartWorkerArgsForCall)
+	return args
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkerReturns(result1 error) {
+	fake.runStartWorkerMutex.Lock()
+	defer fake.runStartWorkerMutex.Unlock()
+	fake.RunStartWorkerStub = nil
+	fake.runStartWorkerReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkerReturnsOnCall(i int, result1 error) {
+	fake.runStartWorkerMutex.Lock()
+	defer fake.runStartWorkerMutex.Unlock()
+	fake.RunStartWorkerStub = nil
+	if fake.runStartWorkerReturnsOnCall == nil {
+		fake.runStartWorkerReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.runStartWorkerReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkers(arg1 context.Context) error {
+	fake.runStartWorkersMutex.Lock()
+	ret, specificReturn := fake.runStartWorkersReturnsOnCall[len(fake.runStartWorkersArgsForCall)]
+	fake.runStartWorkersArgsForCall = append(fake.runStartWorkersArgsForCall, FakeTaskEventHandlerRunStartWorkersArgs{arg1})
+	stub := fake.RunStartWorkersStub
+	fakeReturns := fake.runStartWorkersReturns
+	fake.recordInvocation("RunStartWorkers", []interface{}{arg1})
+	fake.runStartWorkersMutex.Unlock()
+	if stub != nil {
+		return stub(arg1)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkersCallCount() int {
+	fake.runStartWorkersMutex.RLock()
+	defer fake.runStartWorkersMutex.RUnlock()
+	return len(fake.runStartWorkersArgsForCall)
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkersCalls(stub func(context.Context) error) {
+	fake.runStartWorkersMutex.Lock()
+	defer fake.runStartWorkersMutex.Unlock()
+	fake.RunStartWorkersStub = stub
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkersArgsForCall(i int) context.Context {
+	fake.runStartWorkersMutex.RLock()
+	defer fake.runStartWorkersMutex.RUnlock()
+	argsForCall := fake.runStartWorkersArgsForCall[i]
+	return argsForCall.Arg1
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkersArgs() []FakeTaskEventHandlerRunStartWorkersArgs {
+	fake.runStartWorkersMutex.RLock()
+	defer fake.runStartWorkersMutex.RUnlock()
+	args := make([]FakeTaskEventHandlerRunStartWorkersArgs, len(fake.runStartWorkersArgsForCall))
+	copy(args, fake.runStartWorkersArgsForCall)
+	return args
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkersReturns(result1 error) {
+	fake.runStartWorkersMutex.Lock()
+	defer fake.runStartWorkersMutex.Unlock()
+	fake.RunStartWorkersStub = nil
+	fake.runStartWorkersReturns = struct {
+		result1 error
+	}{result1}
+}
+
+func (fake *FakeTaskEventHandler) RunStartWorkersReturnsOnCall(i int, result1 error) {
+	fake.runStartWorkersMutex.Lock()
+	defer fake.runStartWorkersMutex.Unlock()
+	fake.RunStartWorkersStub = nil
+	if fake.runStartWorkersReturnsOnCall == nil {
+		fake.runStartWorkersReturnsOnCall = make(map[int]struct {
+			result1 error
+		})
+	}
+	fake.runStartWorkersReturnsOnCall[i] = struct {
+		result1 error
+	}{result1}
+}
+
 func (fake *FakeTaskEventHandler) Invocations() map[string][][]interface{} {
 	fake.invocationsMutex.RLock()
 	defer fake.invocationsMutex.RUnlock()
@@ -386,9 +593,18 @@ func (fake *FakeTaskEventHandler) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeTaskEventHandler) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeTaskEventHandler) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

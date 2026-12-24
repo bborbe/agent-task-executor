@@ -14,6 +14,7 @@ import (
 	lib "github.com/bborbe/agent"
 	"github.com/bborbe/errors"
 	libk8s "github.com/bborbe/k8s"
+	"github.com/bborbe/run"
 	libtime "github.com/bborbe/time"
 	"github.com/golang/glog"
 	batchv1 "k8s.io/api/batch/v1"
@@ -47,6 +48,18 @@ type JobWatcher interface {
 	// nil when that namespace is not watched or its cache has not synced. The
 	// returned lister is safe for concurrent read access.
 	PodLister(namespace libk8s.Namespace) corev1listers.PodLister
+	// EnqueueJobEnd hands a finished Job to the job-end worker pool. The
+	// informer callback calls it and returns at once; the pool handles different
+	// Jobs in parallel, never the same Job twice at once, and merges repeated
+	// events for a waiting Job into one.
+	EnqueueJobEnd(job *batchv1.Job)
+	// IsJobEndPending reports whether jobName in namespace is waiting for or
+	// being handled by the job-end worker pool.
+	IsJobEndPending(namespace libk8s.Namespace, name string) bool
+	// GetJob reads the Job from the API server. A missing Job returns the
+	// Kubernetes NotFound error unchanged, so the caller can tell "really gone"
+	// from a failed read.
+	GetJob(ctx context.Context, namespace libk8s.Namespace, name string) (*batchv1.Job, error)
 }
 
 // NewJobWatcher creates a JobWatcher. The executor namespace is watched
@@ -72,10 +85,14 @@ func NewJobWatcher(
 		currentDateTimeGetter: currentDateTimeGetter,
 		startedAt:             currentDateTimeGetter.Now(),
 		newNamespaceInformer:  newJobWatcherNamespaceInformer,
+		endWorkers:            DefaultJobEndWorkers,
 	}
 	for _, opt := range opts {
 		opt(w)
 	}
+	w.endQueue = newJobEndQueue()
+	w.endQueue.now = func() time.Time { return currentDateTimeGetter.Now().Time() }
+	w.handled = map[string]string{}
 	w.watched = map[libk8s.Namespace]bool{namespace: true}
 	w.synced = map[libk8s.Namespace]bool{namespace: true}
 	w.informers = map[libk8s.Namespace]jobWatcherNamespaceInformer{}
@@ -91,6 +108,17 @@ type JobWatcherOption func(*jobWatcher)
 // terminal state. A nil capture leaves the watcher's behaviour unchanged.
 func WithJobWatcherLogCapture(capture LogCapture) JobWatcherOption {
 	return func(w *jobWatcher) { w.logCapture = capture }
+}
+
+// WithJobWatcherEndWorkers sets the number of workers that handle finished
+// Jobs. A non-positive value is ignored here; the configuration is validated at
+// startup so an invalid value never reaches the watcher.
+func WithJobWatcherEndWorkers(n int) JobWatcherOption {
+	return func(w *jobWatcher) {
+		if n > 0 {
+			w.endWorkers = n
+		}
+	}
 }
 
 type jobWatcher struct {
@@ -122,6 +150,21 @@ type jobWatcher struct {
 	// nuke dev 2026-11-04), so the reason must be captured while the pod is alive
 	// or the failure path can never read it back.
 	neverStarted map[string]waitingReason
+	// endQueue is the coalescing work queue the informer callbacks put finished
+	// Jobs into. The callbacks only enqueue; endWorkers workers handle different
+	// Jobs in parallel (see jobEndQueue).
+	endQueue   *jobEndQueue
+	endWorkers int
+	// handledMu guards handled, which remembers the terminal state already
+	// handled for a Job key so the informer's 5-minute resync does not repeat the
+	// network calls of a finished Job. Cleared when the Job is deleted.
+	handledMu sync.Mutex
+	handled   map[string]string
+}
+
+// jobEndHandledKey is the handled-map key of a Job.
+func jobEndHandledKey(namespace, name string) string {
+	return namespace + "/" + name
 }
 
 // waitingReason is the container state observed on a pod that never started: the
@@ -250,6 +293,17 @@ func (w *jobWatcher) Run(ctx context.Context) error {
 	if err := w.reconcileNamespaceSet(ctx); err != nil {
 		return err
 	}
+	funcs := make([]run.Func, 0, w.endWorkers+1)
+	for i := 0; i < w.endWorkers; i++ {
+		funcs = append(funcs, w.runJobEndWorker)
+	}
+	funcs = append(funcs, w.runNamespaceWatchLoop)
+	return run.All(ctx, funcs...)
+}
+
+// runNamespaceWatchLoop re-resolves the watched namespace set on each tick
+// until ctx is done.
+func (w *jobWatcher) runNamespaceWatchLoop(ctx context.Context) error {
 	ticker := time.NewTicker(jobWatcherNamespaceReresolveInterval)
 	defer ticker.Stop()
 	for {
@@ -323,16 +377,19 @@ func (w *jobWatcher) startNamespaceInformer(
 			if !ok {
 				return
 			}
-			w.HandleJob(ctx, job)
+			// The informer callback only enqueues; the job-end workers handle
+			// the Job outside the informer goroutine.
+			w.EnqueueJobEnd(job)
 		},
 		UpdateFunc: func(_, newObj interface{}) {
 			job, ok := newObj.(*batchv1.Job)
 			if !ok {
 				return
 			}
-			w.HandleJob(ctx, job)
+			w.EnqueueJobEnd(job)
 		},
 		DeleteFunc: func(obj interface{}) {
+			w.forgetJobEnd(obj)
 			w.forgetDeletedJob(obj)
 		},
 	}); err != nil {
@@ -469,11 +526,11 @@ func (w *jobWatcher) releaseClaimAfterSuccess(
 	jobName string,
 	phase string,
 	completedAt time.Time,
-) {
+) error {
 	if !w.claimReleaseAllowed(taskID, jobName) {
-		return
+		return nil
 	}
-	w.claimReleaser.ReleaseTaskClaimAfterSuccess(ctx, taskID, phase, completedAt)
+	return w.claimReleaser.ReleaseTaskClaimAfterSuccess(ctx, taskID, phase, completedAt)
 }
 
 // releaseSucceededJobClaim releases the claim of a succeeded Job, holding it for
@@ -490,12 +547,12 @@ func (w *jobWatcher) releaseSucceededJobClaim(
 	ctx context.Context,
 	taskID lib.TaskIdentifier,
 	job *batchv1.Job,
-) {
+) error {
 	if job.Status.CompletionTime == nil {
 		w.releaseClaim(ctx, taskID, job.Name)
-		return
+		return nil
 	}
-	w.releaseClaimAfterSuccess(
+	return w.releaseClaimAfterSuccess(
 		ctx,
 		taskID,
 		job.Name,
@@ -523,26 +580,192 @@ func (w *jobWatcher) claimReleaseAllowed(
 	return true
 }
 
+// HandleJob processes one Job synchronously. The informer callbacks do not call
+// it: they enqueue the Job with EnqueueJobEnd and the job-end workers call
+// processJob. HandleJob stays for direct callers (the sweeper, tests).
 func (w *jobWatcher) HandleJob(ctx context.Context, job *batchv1.Job) {
+	if err := w.processJob(ctx, job); err != nil {
+		glog.Errorf("handle job %s/%s: %v", job.Namespace, job.Name, err)
+	}
+}
+
+// EnqueueJobEnd puts job into the job-end work queue and returns at once. A
+// terminal Job already handled in this process is skipped, so the informer's
+// 5-minute resync does not repeat the network calls of a finished Job.
+func (w *jobWatcher) EnqueueJobEnd(job *batchv1.Job) {
+	if job == nil || job.Name == "" {
+		return
+	}
+	if w.jobEndAlreadyHandled(job) {
+		return
+	}
+	w.endQueue.enqueue(job)
+	metrics.JobEndQueueLength.Set(float64(w.endQueue.length()))
+}
+
+// IsJobEndPending reports whether jobName in namespace is waiting for or being
+// handled by the job-end worker pool.
+func (w *jobWatcher) IsJobEndPending(namespace libk8s.Namespace, name string) bool {
+	return w.endQueue.pending(JobEndKey{Namespace: namespace.String(), Name: name})
+}
+
+// GetJob reads the Job from the API server. A missing Job returns the Kubernetes
+// NotFound error unchanged, so the caller can tell "really gone" from a failed
+// read.
+func (w *jobWatcher) GetJob(ctx context.Context, namespace libk8s.Namespace, name string) (*batchv1.Job, error) {
+	return w.kubeClient.BatchV1().Jobs(namespace.String()).Get(ctx, name, metav1.GetOptions{})
+}
+
+// runJobEndWorker handles queued Jobs until ctx is done.
+func (w *jobWatcher) runJobEndWorker(ctx context.Context) error {
+	for {
+		key, job, ok := w.endQueue.next(ctx)
+		if !ok {
+			return nil
+		}
+		metrics.JobEndQueueLength.Set(float64(w.endQueue.length()))
+		started := w.currentDateTimeGetter.Now().Time()
+		err := w.processJob(ctx, job)
+		if completed := jobEndCompletedAt(job); !completed.IsZero() && started.After(completed) {
+			metrics.JobEndHandledDelaySeconds.Observe(started.Sub(completed).Seconds())
+		}
+		deadline := jobEndRetryDeadline(job, started)
+		outcome := w.endQueue.complete(key, job, err, deadline)
+		metrics.JobEndQueueLength.Set(float64(w.endQueue.length()))
+		switch outcome {
+		case jobEndCompleted:
+			if result := jobEndResult(job); result != "" {
+				metrics.JobEndHandledTotal.WithLabelValues(result).Inc()
+			}
+		case jobEndRetrying:
+			glog.Warningf(
+				"job-end handling for %s/%s failed, retrying: %v",
+				key.Namespace, key.Name, err,
+			)
+			metrics.JobEndHandledTotal.WithLabelValues(metrics.JobEndResultRetry).Inc()
+		case jobEndDropped:
+			glog.Errorf(
+				"job-end handling for %s/%s failed and the retry window (%s) is spent, dropped: %v",
+				key.Namespace, key.Name, jobEndRetryWindow, err,
+			)
+			metrics.JobEndHandledTotal.WithLabelValues(metrics.JobEndResultDropped).Inc()
+		case jobEndForgotten:
+			glog.V(2).Infof(
+				"job-end handling for %s/%s finished after the Job was deleted",
+				key.Namespace, key.Name,
+			)
+		}
+	}
+}
+
+// jobEndResult returns the metric outcome of a handled terminal Job, or "" for a
+// Job that is not terminal (nothing was handled).
+func jobEndResult(job *batchv1.Job) string {
+	switch jobEndTerminalState(job) {
+	case "failed":
+		return metrics.JobEndResultFailed
+	case "succeeded":
+		return metrics.JobEndResultSucceeded
+	default:
+		return ""
+	}
+}
+
+// jobEndCompletedAt returns when the Job ended: its CompletionTime, else the
+// JobFailed condition's transition time. Zero when unknown.
+func jobEndCompletedAt(job *batchv1.Job) time.Time {
+	if job.Status.CompletionTime != nil && !job.Status.CompletionTime.IsZero() {
+		return job.Status.CompletionTime.Time
+	}
+	if at, ok := jobFailedAt(job); ok {
+		return at
+	}
+	return time.Time{}
+}
+
+// jobEndTerminalState returns the terminal state of job, or "" when the Job is
+// neither succeeded nor failed.
+func jobEndTerminalState(job *batchv1.Job) string {
+	switch {
+	case IsJobSucceeded(job):
+		return "succeeded"
+	case IsJobFailed(job):
+		return "failed"
+	default:
+		return ""
+	}
+}
+
+// jobEndAlreadyHandled reports whether job's terminal state was already handled
+// in this process.
+func (w *jobWatcher) jobEndAlreadyHandled(job *batchv1.Job) bool {
+	state := jobEndTerminalState(job)
+	if state == "" {
+		return false
+	}
+	w.handledMu.Lock()
+	defer w.handledMu.Unlock()
+	return w.handled[jobEndHandledKey(job.Namespace, job.Name)] == state
+}
+
+// markJobEndHandled records that job's terminal state was handled, so a later
+// resync re-delivery of the same Job is skipped.
+func (w *jobWatcher) markJobEndHandled(job *batchv1.Job) {
+	state := jobEndTerminalState(job)
+	if state == "" {
+		return
+	}
+	w.handledMu.Lock()
+	defer w.handledMu.Unlock()
+	w.handled[jobEndHandledKey(job.Namespace, job.Name)] = state
+}
+
+// forgetJobEnd drops a deleted Job from the queue and the handled set.
+func (w *jobWatcher) forgetJobEnd(obj interface{}) {
+	job, ok := obj.(*batchv1.Job)
+	if !ok {
+		// A tombstone is the delete delivery for a Job the cache had already
+		// evicted; it must clear the handled entry and forget the key too.
+		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+		if !ok {
+			return
+		}
+		job, ok = tombstone.Obj.(*batchv1.Job)
+		if !ok {
+			return
+		}
+	}
+	key := jobEndHandledKey(job.Namespace, job.Name)
+	w.handledMu.Lock()
+	delete(w.handled, key)
+	w.handledMu.Unlock()
+	w.endQueue.forget(JobEndKeyOf(job))
+	metrics.JobEndQueueLength.Set(float64(w.endQueue.length()))
+}
+
+// processJob handles one Job and returns an error when a network call failed and
+// the pass should be retried.
+func (w *jobWatcher) processJob(ctx context.Context, job *batchv1.Job) error {
 	namespace := libk8s.Namespace(job.Namespace)
 	// Watched, not synced: a SUCCEEDED Job is handled ahead of the per-namespace
 	// cache barrier (see handleSucceededJob), while the failed path below stays
 	// behind it.
 	if !w.namespaceWatched(namespace) {
-		return
+		return nil
 	}
 	taskIDStr, ok := job.Labels["agent.benjamin-borbe.de/task-id"]
 	if !ok || taskIDStr == "" {
-		return
+		return nil
 	}
 	taskID := lib.TaskIdentifier(taskIDStr)
 
 	if IsJobFailed(job) {
 		// A failed Job is classified against the pod cache — terminalPodDetail
 		// reads the namespace's PodLister — so it must not run before that
-		// namespace's caches have synced.
+		// namespace's caches have synced. Not an error: the resync re-delivers
+		// the Job once the cache syncs.
 		if !w.namespaceReady(namespace) {
-			return
+			return nil
 		}
 		reason := w.failureReason(job)
 		// The raw JobFailed condition is logged alongside the published reason:
@@ -557,15 +780,24 @@ func (w *jobWatcher) HandleJob(ctx context.Context, job *batchv1.Job) {
 			job.Namespace, job.Name, taskID, reason, condition, waiting.Reason, waiting.Message,
 		)
 		w.releaseClaim(ctx, taskID, job.Name)
-		w.handleTerminal(ctx, taskID, job, reason, true)
+		err := w.handleTerminal(ctx, taskID, job, reason, true)
 		w.releaseLogCapture(job.Name)
-		return
+		if err != nil {
+			return err
+		}
+		w.markJobEndHandled(job)
+		return nil
 	}
 	if IsJobSucceeded(job) {
-		w.handleSucceededJob(ctx, namespace, taskID, job)
+		err := w.handleSucceededJob(ctx, namespace, taskID, job)
 		w.releaseLogCapture(job.Name)
 		w.forgetNeverStarted(job.Namespace, job.Name)
+		if err != nil {
+			return err
+		}
+		w.markJobEndHandled(job)
 	}
+	return nil
 }
 
 // releaseLogCapture stops the log capture for jobName, if one is running. It is
@@ -606,7 +838,7 @@ func (w *jobWatcher) handleSucceededJob(
 	namespace libk8s.Namespace,
 	taskID lib.TaskIdentifier,
 	job *batchv1.Job,
-) {
+) error {
 	if !w.namespaceReady(namespace) {
 		glog.V(2).Infof(
 			"event=success_before_cache_sync task=%s namespace=%s job=%s",
@@ -639,10 +871,20 @@ func (w *jobWatcher) handleSucceededJob(
 			job.Status.CompletionTime.Time,
 		)
 	}
-	w.releaseSucceededJobClaim(ctx, taskID, job)
+	// Order matters: the success record and claim hold run first (they are what
+	// stops a peer or a restarted pod from running the task twice), then the
+	// current_job clear. A failed success record does not skip the clear: the
+	// task must not stay busy for ever waiting on a store write. The error is
+	// still returned so the worker retries the record with backoff.
+	recordErr := w.releaseSucceededJobClaim(ctx, taskID, job)
+	var clearErr error
 	if task, ok := w.taskStore.Load(taskID); ok {
-		w.handleSucceeded(ctx, taskID, task, job)
+		clearErr = w.handleSucceeded(ctx, taskID, task, job)
 	}
+	if recordErr != nil {
+		return recordErr
+	}
+	return clearErr
 }
 
 // handleSucceeded publishes the current_job clear for a succeeded job and evicts
@@ -664,7 +906,7 @@ func (w *jobWatcher) handleSucceeded(
 	taskID lib.TaskIdentifier,
 	task lib.Task,
 	job *batchv1.Job,
-) {
+) error {
 	if err := w.publisher.PublishClearCurrentJob(ctx, task, job.Name); err != nil {
 		// Keep the task in the store so the informer's terminal
 		// re-delivery (~5 min) retries the clear. Evicting on failure
@@ -675,7 +917,7 @@ func (w *jobWatcher) handleSucceeded(
 			job.Name,
 			err,
 		)
-		return
+		return err
 	}
 	if !w.tracksJob(task, job.Name) {
 		// Mismatch between the store's current_job and the succeeded job. Two
@@ -695,13 +937,14 @@ func (w *jobWatcher) handleSucceeded(
 				taskID,
 				err,
 			)
-			return
+			return err
 		}
 		if active {
-			return
+			return nil
 		}
 	}
 	w.taskStore.Delete(taskID)
+	return nil
 }
 
 // taskHasActiveJob reports whether any non-terminal Job exists for the task.
@@ -762,16 +1005,22 @@ func (w *jobWatcher) handleTerminal(
 	job *batchv1.Job,
 	reason string,
 	alwaysPublish bool,
-) {
+) error {
 	task, ok := w.taskStore.Load(taskID)
 	if ok {
-		w.publishSyntheticFailure(ctx, taskID, task, job, reason)
-		return
+		return w.publishSyntheticFailure(ctx, taskID, task, job, reason)
 	}
-	if alwaysPublish && w.publishStoreMissFailure(ctx, taskID, job, reason) {
-		return
+	if alwaysPublish {
+		handled, err := w.publishStoreMissFailure(ctx, taskID, job, reason)
+		if err != nil {
+			return err
+		}
+		if handled {
+			return nil
+		}
 	}
 	w.logMissingTask(taskID, job, alwaysPublish)
+	return nil
 }
 
 // storeMissPublishWindow bounds how old a failure may be and still be published
@@ -807,35 +1056,35 @@ func (w *jobWatcher) publishStoreMissFailure(
 	taskID lib.TaskIdentifier,
 	job *batchv1.Job,
 	reason string,
-) bool {
+) (bool, error) {
 	failedAt, ok := jobFailedAt(job)
 	if !ok || !w.freshStoreMissFailure(failedAt) {
-		return false
+		return false, nil
 	}
 	active, err := w.taskHasActiveJob(ctx, job.Namespace, taskID)
 	if err != nil {
 		glog.Errorf("check active job for task %s before store-miss failure: %v", taskID, err)
-		return false
+		return false, err
 	}
 	if active {
 		glog.V(2).Infof(
 			"skip store-miss failure for task %s (job %s): another job is still active",
 			taskID, job.Name,
 		)
-		return true
+		return true, nil
 	}
 	if err := w.publisher.PublishStoreMissFailure(ctx, taskFromFailedJob(taskID, job), job.Name, reason); err != nil {
 		glog.Errorf(
 			"publish synthetic failure for task %s (job %s) — task not in store: %v",
 			taskID, job.Name, err,
 		)
-		return true
+		return false, err
 	}
 	glog.V(2).Infof(
 		"published synthetic failure for task %s (job %s) — task not in store",
 		taskID, job.Name,
 	)
-	return true
+	return true, nil
 }
 
 // freshStoreMissFailure reports whether failedAt is after the watcher started
@@ -895,7 +1144,7 @@ func (w *jobWatcher) publishSyntheticFailure(
 	task lib.Task,
 	job *batchv1.Job,
 	reason string,
-) {
+) error {
 	// The pod now feeds two consumers: the never-scheduled deadline arm gate and
 	// the captured log tail. It is resolved unconditionally because the log
 	// matters MOST for the crash class — the class the old deadline-only
@@ -904,9 +1153,9 @@ func (w *jobWatcher) publishSyntheticFailure(
 	pod := w.jobPod(job)
 	if err := w.publisher.PublishFailure(ctx, task, job.Name, reason, pod); err != nil {
 		glog.Errorf("publish synthetic failure for task %s (job %s): %v", taskID, job.Name, err)
-	} else {
-		glog.V(2).Infof("published synthetic failure for task %s (job %s)", taskID, job.Name)
+		return err
 	}
+	glog.V(2).Infof("published synthetic failure for task %s (job %s)", taskID, job.Name)
 	// Same guard as the success path: a stale failure re-delivery for a previous
 	// job must not evict the entry tracking the current (re-spawned) job — unless
 	// the tracked job is itself no longer active, in which case the store entry
@@ -919,13 +1168,14 @@ func (w *jobWatcher) publishSyntheticFailure(
 				taskID,
 				err,
 			)
-			return
+			return err
 		}
 		if active {
-			return
+			return nil
 		}
 	}
 	w.taskStore.Delete(taskID)
+	return nil
 }
 
 func (w *jobWatcher) logMissingTask(

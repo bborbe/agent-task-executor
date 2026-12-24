@@ -500,16 +500,23 @@ var _ = Describe("LeaseManager per-key concurrency", func() {
 			mgr, client := newManager()
 			_, err := mgr.Claim(ctx, "claims/task/fence-past-a", "t-fence-past-a")
 			Expect(err).NotTo(HaveOccurred())
-			// Renew A once so its lease runs from t0+60.
-			advance(clock, 60*libtime.Second)
+			// Renew A once so its lease runs from the renew tick.
+			advance(clock, claim.RenewInterval)
 			Expect(mgr.Tick(ctx)).To(Succeed())
 			// Claim B later so its fence point is still in the future when A's has passed.
-			advance(clock, 60*libtime.Second)
+			advance(clock, claim.RenewInterval)
 			_, err = mgr.Claim(ctx, "claims/task/fence-past-b", "t-fence-past-b")
 			Expect(err).NotTo(HaveOccurred())
-			// At t0+300: A (lease t0+360, fence t0+300) is fence-due, B
-			// (lease t0+420, fence t0+360) is due for renewal.
-			advance(clock, 180*libtime.Second)
+			// Advance to the first tick past A's fence threshold; B was claimed
+			// later, so its fence point is still in the future and its renewal is
+			// due while A is fence-due.
+			aRenewOffset := int(claim.RenewInterval / libtime.Second)
+			bClaimOffset := aRenewOffset + int(claim.RenewInterval/libtime.Second)
+			aFenceTick := fenceTickOffset(aRenewOffset)
+			advance(
+				clock,
+				libtime.Duration(aFenceTick-bClaimOffset)*libtime.Second,
+			)
 
 			entered, release := client.hold("release", "claims/task/fence-past-a")
 			releaseDone := make(chan error, 1)
@@ -528,7 +535,9 @@ var _ = Describe("LeaseManager per-key concurrency", func() {
 				}
 			}
 			Expect(leaseUntil).NotTo(BeZero())
-			Expect(leaseUntil.Time().Equal(clock.Now().Time().Add(300*time.Second))).To(
+			Expect(leaseUntil.Time().Equal(
+				clock.Now().Time().Add(claim.LeaseDuration.Duration()),
+			)).To(
 				BeTrue(),
 				"claim B must be renewed while fence-due claim A is busy; leaseUntil=%s",
 				leaseUntil.Time(),

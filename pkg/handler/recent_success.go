@@ -10,6 +10,7 @@ import (
 	"time"
 
 	lib "github.com/bborbe/agent"
+	"github.com/bborbe/errors"
 	"github.com/golang/glog"
 
 	pkg "github.com/bborbe/agent-task-executor/pkg"
@@ -111,6 +112,66 @@ func (h *taskEventHandler) recentlySucceeded(ctx context.Context, task lib.Task)
 	)
 	metrics.TaskEventsTotal.WithLabelValues("skipped_recent_success").Inc()
 	return true
+}
+
+// LastSuccess implements pkg.SuccessLookup: the task's latest successful Job
+// across every phase, from memory and the shared success store. The zombie
+// sweeper compares the completion time with the current Job's start time, so
+// the record it needs is the latest one regardless of phase: the task snapshot's
+// trigger_scope can be stale by one spawn. A shared-store read error is returned,
+// never treated as "no success".
+func (h *taskEventHandler) LastSuccess(
+	ctx context.Context,
+	task lib.Task,
+) (pkg.SucceededJob, bool, error) {
+	memory, hasMemory := h.taskStore.LastSucceeded(task.TaskIdentifier)
+	var shared pkg.SucceededJob
+	hasShared := false
+	if store := h.successStore(); store != nil {
+		phase, at, ok, err := store.Latest(ctx, string(task.TaskIdentifier))
+		if err != nil {
+			return pkg.SucceededJob{}, false, errors.Wrapf(
+				ctx, err, "read latest success for task %s", task.TaskIdentifier,
+			)
+		}
+		if ok {
+			shared = pkg.SucceededJob{Phase: phase, CompletedAt: at.Time()}
+			hasShared = true
+		}
+	}
+	switch {
+	case hasMemory && hasShared:
+		if shared.CompletedAt.After(memory.CompletedAt) {
+			return shared, true, nil
+		}
+		return memory, true, nil
+	case hasShared:
+		return shared, true, nil
+	case hasMemory:
+		return memory, true, nil
+	}
+	return pkg.SucceededJob{}, false, nil
+}
+
+// SpawnPhase implements pkg.SuccessLookup: the phase the task's current Job was
+// spawned for, read from trigger_scope by spawnPhase. A scope recorded for
+// another ref is stale by one spawn and returns "".
+func (h *taskEventHandler) SpawnPhase(task lib.Task) string {
+	scope, ok := task.Frontmatter.String("trigger_scope")
+	if !ok || scope == "" {
+		return ""
+	}
+	scopePhase, scopeRef, found := strings.Cut(scope, ":")
+	if !found || scopePhase == "" {
+		return ""
+	}
+	// trigger_scope carries the short ref prefix (triggerScopeRefLen); the task's
+	// ref frontmatter is the full SHA, so compare the prefix.
+	ref, _ := task.Frontmatter.String("ref")
+	if scopeRef != "" && ref != "" && !strings.HasPrefix(ref, scopeRef) {
+		return ""
+	}
+	return spawnPhase(task)
 }
 
 // lastSuccess returns the task's latest successful Job at phase.

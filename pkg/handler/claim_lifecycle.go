@@ -22,6 +22,10 @@ import (
 type ClaimLifecycleEventHandler interface {
 	TaskEventHandler
 	pkg.ClaimReleaser
+	// SuccessLookup answers whether a task has a recorded successful Job for its
+	// current phase, from memory and the shared success store. The zombie
+	// sweeper consults it when a Job is already gone.
+	pkg.SuccessLookup
 	// ClaimLeaseManager returns this executor's lease manager, or nil in claim
 	// mode off, where no manager is constructed.
 	ClaimLeaseManager(ctx context.Context) (claim.LeaseManager, error)
@@ -64,14 +68,14 @@ func (h *taskEventHandler) ReleaseTaskClaimAfterSuccess(
 	taskID lib.TaskIdentifier,
 	phase string,
 	completedAt time.Time,
-) {
+) error {
 	// Recorded first, and in every claim-taking mode. The hold below covers the peer
 	// window; the record covers the restart — a fresh pod has never heard of the
 	// success, so without it the suppression is lost on every deploy. The two are
 	// written through one end point rather than a second parallel path.
-	h.recordTaskSuccess(ctx, taskID, phase, completedAt)
+	recordErr := h.recordTaskSuccess(ctx, taskID, phase, completedAt)
 	if h.claimMode == pkg.ClaimModeOff {
-		return
+		return recordErr
 	}
 	unlockClaim := h.lockClaimRelease(taskID)
 	defer unlockClaim()
@@ -82,6 +86,7 @@ func (h *taskEventHandler) ReleaseTaskClaimAfterSuccess(
 			return manager.ReleaseAfterSuccess(ctx, key, libtime.DateTime(completedAt))
 		},
 	)
+	return recordErr
 }
 
 // releaseTaskClaimLocked is ReleaseTaskClaim's body for a caller that already

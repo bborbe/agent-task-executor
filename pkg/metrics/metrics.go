@@ -51,12 +51,65 @@ var TaskContentTooLargeTotal = promauto.NewCounter(
 	},
 )
 
+// JobEndQueueLength is the number of finished Jobs waiting for or being handled
+// by the job-end workers. A rising value is the early signal that the job-end
+// handling is falling behind the rate Jobs finish.
+var JobEndQueueLength = promauto.NewGauge(prometheus.GaugeOpts{
+	Name: "executor_job_end_queue_length",
+	Help: "Number of finished Jobs waiting for or being handled by the job-end workers.",
+})
+
+// JobEndHandledDelaySeconds is the time from a Job's completion (or failure) to
+// its handling by a job-end worker. Without this an alert cannot see a handler
+// falling hours behind, because the handler stays busy and the queue keeps
+// draining one event at a time.
+var JobEndHandledDelaySeconds = promauto.NewHistogram(prometheus.HistogramOpts{
+	Name:    "executor_job_end_handled_delay_seconds",
+	Help:    "Seconds from a Job's completion (or failure) to its handling by a job-end worker.",
+	Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 14400},
+})
+
+// The closed set of outcomes a finished-Job handling pass can report.
+const (
+	JobEndResultSucceeded = "succeeded"
+	JobEndResultFailed    = "failed"
+	JobEndResultRetry     = "retry"
+	JobEndResultDropped   = "dropped"
+)
+
+// JobEndHandledTotal counts finished-Job handling passes by outcome. A dropped
+// pass is one that exhausted its retry budget; it is the alertable outcome.
+var JobEndHandledTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "executor_job_end_handled_total",
+	Help: "Total number of finished-Job handling passes, by outcome.",
+}, []string{"result"})
+
 // ReconcileRedrivenTotal counts tasks re-driven by the reconcile loop after a
 // restart dropped their in-memory deferral state (spec 005).
 var ReconcileRedrivenTotal = promauto.NewCounter(
 	prometheus.CounterOpts{
 		Name: "executor_reconcile_redriven_total",
 		Help: "Total number of tasks re-driven by the reconcile loop.",
+	},
+)
+
+// StartQueueLength is the number of tasks the event handler has accepted for
+// start and not yet picked up by a starter. A growing value while the consumer
+// keeps reading is the signature of slow claims.
+var StartQueueLength = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Name: "executor_start_queue_length",
+		Help: "Number of tasks queued for a starter.",
+	},
+)
+
+// StartQueueOldestAgeSeconds is the age in seconds of the oldest task waiting
+// in the start queue. It is the alert signal for a starter pool stuck on slow
+// claims.
+var StartQueueOldestAgeSeconds = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Name: "executor_start_queue_oldest_age_seconds",
+		Help: "Age in seconds of the oldest task queued for a starter.",
 	},
 )
 
@@ -556,6 +609,29 @@ func initReconcileRefusedGateSeries() {
 	}
 }
 
+// initViewDivergenceSeries pre-initialises the closed divergence result set:
+// `rate(...) == 0` must be able to fire on a check that never ran, and an absent
+// series would make the never-ran case indistinguishable from a healthy quiet
+// fleet.
+func initViewDivergenceSeries() {
+	for _, result := range []string{"ok", "mismatch", "absent", "read_error"} {
+		ViewDivergenceTotal.WithLabelValues(result).Add(0)
+	}
+}
+
+// initJobEndOutcomeSeries pre-initialises the closed job-end outcome set so a
+// rate() alert can see a dropped pass even before the first drop.
+func initJobEndOutcomeSeries() {
+	for _, result := range []string{
+		JobEndResultSucceeded,
+		JobEndResultFailed,
+		JobEndResultRetry,
+		JobEndResultDropped,
+	} {
+		JobEndHandledTotal.WithLabelValues(result).Add(0)
+	}
+}
+
 func init() {
 	// Only the fixed sentinel is seeded. The namespace vocabulary is unbounded, so
 	// seeding it is not possible — but a CounterVec with no series registers no
@@ -610,12 +686,7 @@ func init() {
 	} {
 		ReconcilePassesTotal.WithLabelValues(result).Add(0)
 	}
-	// Pre-initialise the closed divergence result set: `rate(...) == 0` must be
-	// able to fire on a check that never ran, and an absent series would make
-	// the never-ran case indistinguishable from a healthy quiet fleet.
-	for _, result := range []string{"ok", "mismatch", "absent", "read_error"} {
-		ViewDivergenceTotal.WithLabelValues(result).Add(0)
-	}
+	initViewDivergenceSeries()
 	initReconcileRefusedGateSeries()
 	// Pre-initialise the closed refresh result set so `rate(...) == 0` can fire on
 	// a refresh that never ran, rather than skipping silently on an absent series.
@@ -631,6 +702,7 @@ func init() {
 		RedriveAbortedTotal.WithLabelValues(reason).Add(0)
 	}
 	ClaimKeyFallbackTotal.Add(0)
+	initJobEndOutcomeSeries()
 	initClaimSchemeSeries()
 	for _, result := range []string{"parked", "failed"} {
 		ParkedLostClaimTotal.WithLabelValues(result).Add(0)
