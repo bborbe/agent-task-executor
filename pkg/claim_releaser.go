@@ -30,5 +30,5 @@ type ClaimReleaser interface {
 		taskID lib.TaskIdentifier,
 		phase string,
 		completedAt time.Time,
-	)
+	) error
 }
