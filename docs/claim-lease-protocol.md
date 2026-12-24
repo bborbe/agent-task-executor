@@ -298,10 +298,11 @@ exist, which is the defect the field is meant to catch.
   every holder that has not spawned, carries none. A reader treats absent as "no
   Job was started", never as a read failure.
 - **Not part of the recovery identity.** Lost-response recovery recognises its
-  own write by the holder matching this cluster; the marker cannot destabilise
-  that. A `MarkSpawned` write whose response was lost is covered by the same
-  read-back: when the listed claim is still this holder's with a new token, the
-  listed token and lease are adopted and the marker is recorded.
+  own write by the holder matching this cluster, a lease token different from
+  the one read before the call, and a lease still live; the marker cannot
+  destabilise that. A `MarkSpawned` write whose response was lost is covered by
+  the same read-back: when the listed claim is still this holder's with a new
+  token, the listed token and lease are adopted and the marker is recorded.
 
 ## Claim state machine
 
@@ -316,8 +317,10 @@ claimed → held → renewed / recovered / lost / fenced / released
 - `renewed`: a renew compare-and-swap succeeded and a new sha was adopted.
 - `recovered`: a write that failed on the wire — or a renew that returned `409`
   or timed out — was read back and found to be the manager's own: the listed
-  holder matches this cluster, and for a primary renew the listed token differs
-  from the held one.
+  holder matches this cluster, the listed token differs from the one read before
+  the call (or from the held one, for a renew), and the listed lease is still
+  live. A read-back with the same token or an expired lease is the claim that
+  was already there, not this call's write, and counts as `error`.
 - `renew_failed` on a `409`: a `409` on the holder's own renew is not proof of a
   takeover — a git-rest conflict while the claim still names this holder answers
   `409` too. Both the primary and the secondary renew re-read the claim before

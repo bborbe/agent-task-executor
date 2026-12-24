@@ -53,6 +53,10 @@ func (h *taskEventHandler) RecordRunFailure(
 			return err
 		}
 		if skip {
+			// The run already recorded a success, so this failure is moot. Drop
+			// any publish marker a failed earlier attempt left, so a later
+			// failure of the same task and reason still publishes its page.
+			h.clearRunFailurePublished(taskID, reason)
 			return nil
 		}
 	}
@@ -79,6 +83,12 @@ func (h *taskEventHandler) RecordRunFailure(
 			taskID,
 			reason,
 		)
+		if firstErr == nil {
+			// The record landed with no page to publish; drop any publish marker
+			// a failed earlier attempt left, so a later failure of the same task
+			// and reason still publishes its page.
+			h.clearRunFailurePublished(taskID, reason)
+		}
 		return firstErr
 	}
 	jobName := task.Frontmatter.CurrentJob()

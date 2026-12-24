@@ -1734,16 +1734,16 @@ func (m *leaseManager) claimUnchanged(ctx context.Context, listed Claim) (bool, 
 	current, err := m.readBack(ctx, targetFor(listed))
 	if err != nil {
 		countClaim("error")
-		glog.Warningf(
+		glog.V(2).Infof(
 			"claim recovery: re-read failed key=%s task=%s error=%v",
 			claimKeyOf(listed),
 			listed.TaskID,
 			err,
 		)
-		return false, err
+		return false, errors.Wrapf(ctx, err, "re-read claim %s", claimKeyOf(listed))
 	}
 	if current == nil || current.LeaseToken != listed.LeaseToken {
-		glog.Infof(
+		glog.V(2).Infof(
 			"event=claim_recovery_skipped key=%s task=%s: the claim changed since the listing, leaving it alone",
 			claimKeyOf(listed),
 			listed.TaskID,
