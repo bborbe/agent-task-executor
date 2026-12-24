@@ -1544,17 +1544,20 @@ func (m *leaseManager) Recover(ctx context.Context) error {
 		taskIDs = append(taskIDs, taskID)
 	}
 	sort.Strings(taskIDs)
+	var firstErr error
 	for _, taskID := range taskIDs {
-		m.recoverTaskGroup(ctx, byTask[taskID])
+		if err := m.recoverTaskGroup(ctx, byTask[taskID]); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	m.flushRunFailures(ctx)
-	return nil
+	return firstErr
 }
 
 // recoverTaskGroup splits one task's listed claims into groups. A repository
 // claim and a per-PR claim form one pair; any other combination is processed as
 // separate single claims in sorted key order.
-func (m *leaseManager) recoverTaskGroup(ctx context.Context, claims []Claim) {
+func (m *leaseManager) recoverTaskGroup(ctx context.Context, claims []Claim) error {
 	if len(claims) == 2 {
 		var repoClaim, prClaim *Claim
 		for i := range claims {
@@ -1566,8 +1569,7 @@ func (m *leaseManager) recoverTaskGroup(ctx context.Context, claims []Claim) {
 			}
 		}
 		if repoClaim != nil && prClaim != nil {
-			m.recoverGroup(ctx, *repoClaim, prClaim)
-			return
+			return m.recoverGroup(ctx, *repoClaim, prClaim)
 		}
 	}
 	sorted := make([]Claim, len(claims))
@@ -1575,15 +1577,19 @@ func (m *leaseManager) recoverTaskGroup(ctx context.Context, claims []Claim) {
 	sort.Slice(sorted, func(i, j int) bool {
 		return claimKeyOf(sorted[i]) < claimKeyOf(sorted[j])
 	})
+	var firstErr error
 	for i := range sorted {
-		m.recoverGroup(ctx, sorted[i], nil)
+		if err := m.recoverGroup(ctx, sorted[i], nil); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
+	return firstErr
 }
 
 // recoverGroup applies the restart rule to one claim, which is either a single
 // listed claim or the repository/per-PR pair. It holds the keys' locks for the
 // group, so recovery of one claim never races an operation on it.
-func (m *leaseManager) recoverGroup(ctx context.Context, primary Claim, secondary *Claim) {
+func (m *leaseManager) recoverGroup(ctx context.Context, primary Claim, secondary *Claim) error {
 	unlock := m.keyLocks.lock(claimKeyOf(primary), secondKeyOf(secondary))
 	defer unlock()
 	now := m.currentDateTime.Now()
@@ -1596,10 +1602,10 @@ func (m *leaseManager) recoverGroup(ctx context.Context, primary Claim, secondar
 		}
 	}
 	if fenceDue(now, leaseUntil) {
-		m.recoverFenceGroup(ctx, primary, secondary, leaseUntil)
-		return
+		return m.recoverFenceGroup(ctx, primary, secondary, leaseUntil)
 	}
 	m.recoverAdoptGroup(ctx, primary, secondary, leaseUntil, now)
+	return nil
 }
 
 // recoveredLeaseUntil is the lease a recovered claim is judged by. A lease that
@@ -1637,14 +1643,22 @@ func claimKeyOf(claim Claim) string {
 // has just started. So each claim is read again just before recovery acts on
 // it, and a claim that changed — gone, or carrying a different lease token — is
 // left alone.
+//
+// A failed re-read is returned, not swallowed: Recover returns it so
+// RecoverAtStartup retries the whole recovery, because a claim left unfenced
+// after a transient read error keeps its Job running unclaimed.
 func (m *leaseManager) recoverFenceGroup(
 	ctx context.Context,
 	primary Claim,
 	secondary *Claim,
 	leaseUntil libtime.DateTime,
-) {
-	if !m.claimsUnchanged(ctx, primary, secondary) {
-		return
+) error {
+	unchanged, err := m.claimsUnchanged(ctx, primary, secondary)
+	if err != nil {
+		return err
+	}
+	if !unchanged {
+		return nil
 	}
 	key := claimKeyOf(primary)
 	running, runErr := m.jobControl.IsJobRunning(ctx, primary.TaskID)
@@ -1672,7 +1686,7 @@ func (m *leaseManager) recoverFenceGroup(
 			m.mu.Lock()
 			m.held[key] = held
 			m.mu.Unlock()
-			return
+			return nil
 		}
 		m.noteRunFailure(primary.TaskID, RunFailureReasonFenced)
 	}
@@ -1686,6 +1700,7 @@ func (m *leaseManager) recoverFenceGroup(
 		secondToken:  secondTokenOf(secondary),
 	})
 	countClaimRemoval(key, primary.TaskID, "fenced", primary.LeaseToken)
+	return nil
 }
 
 // claimsUnchanged reports whether the listed claims a recovery walk is about to
@@ -1694,22 +1709,28 @@ func (m *leaseManager) recoverFenceGroup(
 // replaced since the listing — by this executor for a new Job, or by a peer —
 // and recovery must leave it alone.
 //
-// A read error is treated as changed: the claim is retried on the next Recover,
-// and acting on a claim whose current state could not be read is exactly what
-// this guard exists to stop.
-func (m *leaseManager) claimsUnchanged(ctx context.Context, primary Claim, secondary *Claim) bool {
-	if !m.claimUnchanged(ctx, primary) {
-		return false
+// A read error is returned, not treated as changed: acting on a claim whose
+// current state could not be read is exactly what this guard exists to stop,
+// and swallowing the error would leave the claim unfenced after a transient
+// read failure because Recover would still return nil and nothing would retry.
+func (m *leaseManager) claimsUnchanged(
+	ctx context.Context,
+	primary Claim,
+	secondary *Claim,
+) (bool, error) {
+	unchanged, err := m.claimUnchanged(ctx, primary)
+	if err != nil || !unchanged {
+		return unchanged, err
 	}
-	if secondary != nil && !m.claimUnchanged(ctx, *secondary) {
-		return false
+	if secondary != nil {
+		return m.claimUnchanged(ctx, *secondary)
 	}
-	return true
+	return true, nil
 }
 
 // claimUnchanged reads one listed claim again and reports whether it still
 // carries the lease token the listing showed.
-func (m *leaseManager) claimUnchanged(ctx context.Context, listed Claim) bool {
+func (m *leaseManager) claimUnchanged(ctx context.Context, listed Claim) (bool, error) {
 	current, err := m.readBack(ctx, targetFor(listed))
 	if err != nil {
 		countClaim("error")
@@ -1719,7 +1740,7 @@ func (m *leaseManager) claimUnchanged(ctx context.Context, listed Claim) bool {
 			listed.TaskID,
 			err,
 		)
-		return false
+		return false, err
 	}
 	if current == nil || current.LeaseToken != listed.LeaseToken {
 		glog.Infof(
@@ -1727,9 +1748,9 @@ func (m *leaseManager) claimUnchanged(ctx context.Context, listed Claim) bool {
 			claimKeyOf(listed),
 			listed.TaskID,
 		)
-		return false
+		return false, nil
 	}
-	return true
+	return true, nil
 }
 
 // targetFor rebuilds the typed address of a listed claim. A claim the listing

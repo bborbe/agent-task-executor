@@ -91,6 +91,50 @@ var _ = Describe("LeaseManager startup recovery against a stale listing", func()
 		Expect(mgr.HeldClaims()).To(BeEmpty())
 	})
 
+	// A transient re-read error must not leave the claim unfenced: the error is
+	// returned so RecoverAtStartup retries the whole recovery, and the claim is
+	// still fenced once the read succeeds.
+	It("returns a re-read error so the retry fences the claim", func() {
+		key := "claims/task/old"
+		fake.Seed("refs/"+key, "S-old", "self", "t-old", rfc3339(leaseTestT0))
+		job.SetRunning(map[string]bool{"t-old": true})
+		var mu sync.Mutex
+		gets := 0
+		failReread := true
+		fake.SetFault(func(request fakeRequest) *fakeFault {
+			if request.Method != http.MethodGet {
+				return nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			gets++
+			if gets > 1 && failReread {
+				return &fakeFault{Status: http.StatusInternalServerError}
+			}
+			return nil
+		})
+		mgr := newTestManager(
+			"self",
+			claim.NewClaimRefClient(fake.URL(), "", ""),
+			job,
+			clock,
+		)
+
+		Expect(mgr.Recover(ctx)).To(HaveOccurred())
+		Expect(job.DeleteCallCount("t-old")).To(Equal(0))
+		stored, ok := fake.Ref("refs/" + key)
+		Expect(ok).To(BeTrue())
+		Expect(stored.Sha).To(Equal("S-old"))
+
+		mu.Lock()
+		failReread = false
+		mu.Unlock()
+		Expect(mgr.Recover(ctx)).To(Succeed())
+		Expect(job.DeleteCallCount("t-old")).To(Equal(1))
+		_, ok = fake.Ref("refs/" + key)
+		Expect(ok).To(BeFalse())
+	})
+
 	// Negative control: an unchanged claim is still fenced and its Job deleted.
 	It("fences a claim that is still the one the listing showed", func() {
 		key := "claims/task/old"
