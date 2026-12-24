@@ -131,6 +131,48 @@ var _ = Describe("jobWatcher Lock release from the Job's annotations", func() {
 		Expect(releaser.claimReleaseCount()).To(Equal(0))
 	})
 
+	It("Lock: a succeeded Job with no taskStore entry releases by annotation without writing", func() {
+		job := lockJob("job-foreign-succeeded", batchv1.JobCondition{
+			Type:   batchv1.JobComplete,
+			Status: corev1.ConditionTrue,
+		})
+		job.Status.CompletionTime = &metav1.Time{Time: completedAt}
+
+		Expect(watcher.processJob(ctx, job)).To(Succeed())
+
+		calls := releaser.lockReleases()
+		Expect(calls).To(HaveLen(1))
+		Expect(calls[0].taskID).To(Equal(testTaskID))
+		Expect(calls[0].lockID).To(Equal("lock-ann"))
+		Expect(calls[0].lockValidUntil).To(Equal(lockValid.UTC()))
+		Expect(calls[0].takeStatus).To(Equal("in_progress"))
+		Expect(calls[0].takePhase).To(Equal("execution"))
+		Expect(calls[0].succeeded).To(BeTrue())
+		Expect(calls[0].completedAt).To(Equal(completedAt))
+		Expect(releaser.claimReleaseCount()).To(Equal(0))
+		Expect(releaser.successRecords()).To(BeEmpty())
+		Expect(publisher.PublishClearCurrentJobCallCount()).To(Equal(0))
+	})
+
+	It("Lock: a failed Job with no taskStore entry releases by annotation without writing", func() {
+		job := lockJob("job-foreign-failed", batchv1.JobCondition{
+			Type:   batchv1.JobFailed,
+			Status: corev1.ConditionTrue,
+			Reason: "BackoffLimitExceeded",
+		})
+
+		Expect(watcher.processJob(ctx, job)).To(Succeed())
+
+		calls := releaser.lockReleases()
+		Expect(calls).To(HaveLen(1))
+		Expect(calls[0].taskID).To(Equal(testTaskID))
+		Expect(calls[0].lockID).To(Equal("lock-ann"))
+		Expect(calls[0].succeeded).To(BeFalse())
+		Expect(releaser.claimReleaseCount()).To(Equal(0))
+		Expect(releaser.successRecords()).To(BeEmpty())
+		Expect(publisher.PublishClearCurrentJobCallCount()).To(Equal(0))
+	})
+
 	It("Lock: a succeeded Job with no CompletionTime passes a zero completedAt for immediate release", func() {
 		job := lockJob("job-succeeded-no-time", batchv1.JobCondition{
 			Type:   batchv1.JobComplete,

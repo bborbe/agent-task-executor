@@ -1099,6 +1099,27 @@ var _ = Describe("Manager", func() {
 			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1", "lock-L1"}))
 		})
 
+		It("Lock order: a pending release answered 404 (other vault) is dropped without a repeat", func() {
+			server.setRelease(http.StatusServiceUnavailable, `{}`)
+			Expect(mgr.ReleaseByID(ctx, "t-1", "lock-L1")).To(Succeed())
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1"}))
+
+			server.setRelease(http.StatusNotFound, `{}`)
+			clock.SetNow(libtime.DateTime(lockTestT0.Add(lock.PollInterval.Duration())))
+			before := snapshotLockResults()
+			Expect(mgr.Tick(ctx)).To(Succeed())
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1", "lock-L1"}))
+			expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+				"release_mismatch": 1,
+			})
+			_, ok := mgr.Held("t-1")
+			Expect(ok).To(BeFalse())
+
+			clock.SetNow(libtime.DateTime(lockTestT0.Add(2 * lock.PollInterval.Duration())))
+			Expect(mgr.Tick(ctx)).To(Succeed())
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1", "lock-L1"}))
+		})
+
 		It("Lock order: a pending release with unknown end is dropped after the retention", func() {
 			server.setRelease(http.StatusServiceUnavailable, `{}`)
 			Expect(mgr.ReleaseByID(ctx, "t-1", "lock-L1")).To(Succeed())
