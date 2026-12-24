@@ -149,6 +149,44 @@ var _ = Describe("LeaseManager run-failure recording", func() {
 		Expect(record.snapshot()).To(HaveLen(2))
 	})
 
+	It("grows the pause between failed run-failure retries and caps it", func() {
+		Expect(claim.RunFailureRetryBasePause).To(Equal(claim.TickInterval))
+		Expect(claim.RunFailureRetryMaxPause).To(Equal(10 * libtime.Minute))
+
+		_, err := mgr.Claim(ctx, tickKey, tickTask)
+		Expect(err).NotTo(HaveOccurred())
+		job.SetRunning(map[string]bool{tickTask: true})
+		fake.SetFault(func(fakeRequest) *fakeFault {
+			return &fakeFault{Status: http.StatusInternalServerError}
+		})
+		record.failFirst = 100
+		fenceOffset := fenceTickOffset(0)
+
+		tick := func(offset int) {
+			clock.SetNow(leaseTestT0.Add(libtime.Duration(offset) * libtime.Second))
+			Expect(mgr.Tick(ctx)).To(Succeed())
+		}
+		// First failure: the next attempt waits one base pause (10 s = one tick).
+		tick(fenceOffset)
+		Expect(record.snapshot()).To(HaveLen(1))
+		// Second failure: the pause doubles to 20 s, so the tick at +10 s is
+		// skipped and the one at +20 s retries.
+		tick(fenceOffset + 10)
+		Expect(record.snapshot()).To(HaveLen(2))
+		tick(fenceOffset + 20)
+		Expect(record.snapshot()).To(HaveLen(2))
+		// Third failure at +30 s: the pause is 40 s, so +40, +50 and +60 s are
+		// skipped and +70 s retries.
+		tick(fenceOffset + 30)
+		Expect(record.snapshot()).To(HaveLen(3))
+		for _, offset := range []int{40, 50, 60} {
+			tick(fenceOffset + offset)
+		}
+		Expect(record.snapshot()).To(HaveLen(3))
+		tick(fenceOffset + 70)
+		Expect(record.snapshot()).To(HaveLen(4))
+	})
+
 	It("keeps a healthy running Job alive through 15 minutes of failed renewals", func() {
 		// The stated bound: an outage starting just before a due renewal still
 		// leaves LeaseDuration - FenceMargin - FenceLead - RenewInterval of

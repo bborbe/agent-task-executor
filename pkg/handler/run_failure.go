@@ -85,24 +85,71 @@ func (h *taskEventHandler) RecordRunFailure(
 	if jobName == "" {
 		jobName = "claim-" + reason + "-" + taskID
 	}
-	if err := h.resultPublisher.PublishRunFailure(
-		ctx,
-		task,
-		jobName,
-		reason,
-	); err != nil {
-		glog.Warningf(
-			"event=run_failure_publish_failed task=%s job=%s reason=%s error=%v",
-			taskID,
+	// The page is published once per failure. A retry — the lease manager
+	// retries while the record has not landed — must not republish it: while the
+	// store is down the page write is usually down too, and each retry would
+	// write the same Failure section again.
+	if !h.runFailurePublished(taskID, reason) {
+		if err := h.resultPublisher.PublishRunFailure(
+			ctx,
+			task,
 			jobName,
 			reason,
-			err,
-		)
-		if firstErr == nil {
-			firstErr = err
+		); err != nil {
+			glog.Warningf(
+				"event=run_failure_publish_failed task=%s job=%s reason=%s error=%v",
+				taskID,
+				jobName,
+				reason,
+				err,
+			)
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			h.markRunFailurePublished(taskID, reason)
 		}
 	}
+	if firstErr == nil {
+		// The record landed; a later failure of the same task is a new run and
+		// publishes its own page.
+		h.clearRunFailurePublished(taskID, reason)
+	}
 	return firstErr
+}
+
+// runFailurePublishKey names one published failure page: a task can fail with
+// the same reason more than once across runs, and each run's page is its own.
+func runFailurePublishKey(taskID string, reason string) string {
+	return taskID + "\x00" + reason
+}
+
+// runFailurePublished reports whether this failure page has already been
+// published by this handler.
+func (h *taskEventHandler) runFailurePublished(taskID string, reason string) bool {
+	h.runFailurePublishMu.Lock()
+	defer h.runFailurePublishMu.Unlock()
+	_, ok := h.runFailurePublishedPages[runFailurePublishKey(taskID, reason)]
+	return ok
+}
+
+// markRunFailurePublished records that the failure page has been published, so
+// a retry of the same failure does not publish it again.
+func (h *taskEventHandler) markRunFailurePublished(taskID string, reason string) {
+	h.runFailurePublishMu.Lock()
+	defer h.runFailurePublishMu.Unlock()
+	if h.runFailurePublishedPages == nil {
+		h.runFailurePublishedPages = map[string]struct{}{}
+	}
+	h.runFailurePublishedPages[runFailurePublishKey(taskID, reason)] = struct{}{}
+}
+
+// clearRunFailurePublished drops the marker once the whole record has landed, so
+// a later failure of the same task publishes its own page.
+func (h *taskEventHandler) clearRunFailurePublished(taskID string, reason string) {
+	h.runFailurePublishMu.Lock()
+	defer h.runFailurePublishMu.Unlock()
+	delete(h.runFailurePublishedPages, runFailurePublishKey(taskID, reason))
 }
 
 // succeededRunDecision reports whether the recorder must skip the failure

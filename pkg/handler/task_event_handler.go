@@ -307,6 +307,11 @@ type taskEventHandler struct {
 	// condition that silences BOTH drivers at once: the event path drops the event
 	// and the reconcile floor refuses the pass.
 	viewNotReady viewNotReadyState
+	// runFailurePublishMu guards runFailurePublishedPages: the failure pages
+	// this handler already published, keyed by task and reason, so a retry of a
+	// failure whose record has not landed does not republish the page.
+	runFailurePublishMu      sync.Mutex
+	runFailurePublishedPages map[string]struct{}
 	// configProvider is the Config store the accepted-set refresh reads. It is the
 	// same provider the resolver reads; nil skips the refresh, which is the shape
 	// of every test that does not assert the metric.

@@ -1,0 +1,112 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package claim_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"sync"
+
+	libtime "github.com/bborbe/time"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"github.com/bborbe/agent-task-executor/pkg/claim"
+)
+
+// The clean-up at startup reads the listing once and walks it claim by claim.
+// On a long listing that walk takes tens of minutes, and a claim this executor
+// took for a new Job in the meantime still appears in the old listing with its
+// old lease. Recovery must read each claim again before it acts, and leave a
+// claim that changed alone.
+var _ = Describe("LeaseManager startup recovery against a stale listing", func() {
+	var (
+		ctx   context.Context
+		fake  *fakeGitRest
+		clock libtime.CurrentDateTime
+		job   *fakeJobControl
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		fake = newFakeGitRest()
+		clock = newTestClock(leaseTestT0)
+		job = newFakeJobControl(clock)
+	})
+
+	AfterEach(func() {
+		fake.Close()
+	})
+
+	It("leaves a claim taken during the clean-up alone and does not delete its Job", func() {
+		key := "claims/task/old"
+		// The claim the executor holds now for a new Job: a fresh token and a
+		// live lease. The listing below still shows the old expired claim.
+		fake.Seed(
+			"refs/"+key,
+			"S-new",
+			"self",
+			"t-old",
+			rfc3339(leaseTestT0.Add(claim.LeaseDuration)),
+		)
+		job.SetRunning(map[string]bool{"t-old": true})
+		oldListing, err := json.Marshal([]claim.ClaimRef{{
+			Ref:        "refs/" + key,
+			Sha:        "S-old",
+			Cluster:    "self",
+			TaskID:     "t-old",
+			LeaseUntil: rfc3339(leaseTestT0),
+		}})
+		Expect(err).NotTo(HaveOccurred())
+		var mu sync.Mutex
+		gets := 0
+		fake.SetFault(func(request fakeRequest) *fakeFault {
+			if request.Method != http.MethodGet {
+				return nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			gets++
+			if gets == 1 {
+				return &fakeFault{Status: http.StatusOK, Body: string(oldListing)}
+			}
+			return nil
+		})
+		mgr := newTestManager(
+			"self",
+			claim.NewClaimRefClient(fake.URL(), "", ""),
+			job,
+			clock,
+		)
+
+		Expect(mgr.Recover(ctx)).To(Succeed())
+
+		Expect(job.DeleteCallCount("t-old")).To(Equal(0))
+		stored, ok := fake.Ref("refs/" + key)
+		Expect(ok).To(BeTrue())
+		Expect(stored.Sha).To(Equal("S-new"))
+		Expect(mgr.HeldClaims()).To(BeEmpty())
+	})
+
+	// Negative control: an unchanged claim is still fenced and its Job deleted.
+	It("fences a claim that is still the one the listing showed", func() {
+		key := "claims/task/old"
+		fake.Seed("refs/"+key, "S-old", "self", "t-old", rfc3339(leaseTestT0))
+		job.SetRunning(map[string]bool{"t-old": true})
+		mgr := newTestManager(
+			"self",
+			claim.NewClaimRefClient(fake.URL(), "", ""),
+			job,
+			clock,
+		)
+
+		Expect(mgr.Recover(ctx)).To(Succeed())
+
+		Expect(job.DeleteCallCount("t-old")).To(Equal(1))
+		_, ok := fake.Ref("refs/" + key)
+		Expect(ok).To(BeFalse())
+	})
+})

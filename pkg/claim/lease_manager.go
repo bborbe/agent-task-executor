@@ -67,6 +67,13 @@ const (
 	// RunFailureReasonClaimLost is the reason a run stopped because its claim
 	// was taken over by another holder or vanished.
 	RunFailureReasonClaimLost = "claim_lost"
+	// RunFailureRetryBasePause is the pause before the first retry of a
+	// run-failure recording that did not land.
+	RunFailureRetryBasePause = 10 * libtime.Second
+	// RunFailureRetryMaxPause caps the growing pause between run-failure
+	// retries. A store outage is retried for as long as it lasts, but not on
+	// every tick: the pause doubles per failed attempt up to this cap.
+	RunFailureRetryMaxPause = 10 * libtime.Minute
 )
 
 // RunFailureRecorder is told that a run for taskID was stopped without a
@@ -74,7 +81,7 @@ const (
 // lost. The recorder records the run as failed for that run — superseding any
 // older success record — so the older success cannot be republished as this
 // run's result. It returns an error when the record did not land; the lease
-// manager retries it on every later tick until it succeeds, because the store
+// manager retries it with a growing pause until it succeeds, because the store
 // that failed is often the same one whose outage caused the fence.
 //
 //counterfeiter:generate -o ../../mocks/run_failure_recorder.go --fake-name FakeRunFailureRecorder . RunFailureRecorder
@@ -87,6 +94,28 @@ type RunFailureRecorder interface {
 type pendingRunFailure struct {
 	taskID string
 	reason string
+	// attempts is how many times the recorder has been asked for this
+	// notification and failed. It drives the growing pause between retries.
+	attempts int
+	// nextAttemptAt is the earliest instant the recorder is asked again. The zero
+	// value means now: a fresh notification is attempted on the next flush.
+	nextAttemptAt libtime.DateTime
+}
+
+// runFailureRetryPause returns the pause after attempts failed recordings: the
+// base pause doubled per attempt, capped at RunFailureRetryMaxPause.
+func runFailureRetryPause(attempts int) libtime.Duration {
+	pause := RunFailureRetryBasePause
+	for i := 1; i < attempts; i++ {
+		if pause >= RunFailureRetryMaxPause {
+			return RunFailureRetryMaxPause
+		}
+		pause *= 2
+	}
+	if pause > RunFailureRetryMaxPause {
+		return RunFailureRetryMaxPause
+	}
+	return pause
 }
 
 // ErrLeaseNotExpired is returned by Takeover when the listed claim is still
@@ -323,9 +352,16 @@ func (m *leaseManager) takePendingRunFailures() []pendingRunFailure {
 }
 
 // flushRunFailures hands the queued notifications to the recorder and keeps
-// the ones that failed for the next tick. Each attempt is bounded by
+// the ones that failed for a later attempt. Each attempt is bounded by
 // ReadBackTimeout and runs without the lease lock, so a slow recorder cannot
 // hold up a renew or a fence. The caller must not hold m.mu.
+//
+// A failed notification is retried with a growing pause (RunFailureRetryBasePause
+// doubled per attempt, capped at RunFailureRetryMaxPause) instead of on every
+// tick: a store outage can last hours, and a retry every 10 s writes the same
+// page and the same store record for the whole outage. The notification is not
+// dropped while the pause runs — it stays queued and is retried when the pause
+// ends.
 func (m *leaseManager) flushRunFailures(ctx context.Context) {
 	if m.runFailureRecorder == nil {
 		return
@@ -336,16 +372,26 @@ func (m *leaseManager) flushRunFailures(ctx context.Context) {
 	if len(failures) == 0 {
 		return
 	}
+	now := m.currentDateTime.Now()
 	remaining := make([]pendingRunFailure, 0, len(failures))
 	for _, failure := range failures {
+		if !failure.nextAttemptAt.IsZero() && now.Before(failure.nextAttemptAt) {
+			remaining = append(remaining, failure)
+			continue
+		}
 		recCtx, cancel := recoveryContext(ctx)
 		err := m.runFailureRecorder.RecordRunFailure(recCtx, failure.taskID, failure.reason)
 		cancel()
 		if err != nil {
+			failure.attempts++
+			pause := runFailureRetryPause(failure.attempts)
+			failure.nextAttemptAt = m.currentDateTime.Now().Add(pause)
 			glog.Warningf(
-				"event=run_failure_record_failed task=%s reason=%s error=%v",
+				"event=run_failure_record_failed task=%s reason=%s attempts=%d retry_in=%s error=%v",
 				failure.taskID,
 				failure.reason,
+				failure.attempts,
+				pause,
 				err,
 			)
 			remaining = append(remaining, failure)
@@ -845,7 +891,7 @@ func (m *leaseManager) createPrimary(
 			err,
 		)
 	}
-	if m.heldByUs(listed) {
+	if m.recoveredOwnClaim(listed, "") {
 		return listed, true, nil
 	}
 	countClaim("error")
@@ -1249,7 +1295,9 @@ func (m *leaseManager) TakeoverPair(
 	if err := takeoverRefusal(now, listed, primary); err != nil {
 		return nil, err
 	}
-	primaryClaim, recoveredPrimary, err := m.acquireForTakeover(ctx, primaryTarget, taskID)
+	primaryClaim, recoveredPrimary, err := m.acquireForTakeover(
+		ctx, primaryTarget, taskID, listed.LeaseToken,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -1380,10 +1428,16 @@ func takeoverRefusal(now libtime.DateTime, listed *Claim, primary string) error 
 // conflict may still have landed — the response is what was lost, not the
 // write — and reading it back is what keeps a taken-over claim from being
 // reported as an error and re-run.
+//
+// priorToken is the lease token of the claim read before the acquire. A
+// read-back with that same token is the claim that was already there, not the
+// write this call made: the server issues a fresh token on every write, so an
+// unchanged token means the acquire did not land.
 func (m *leaseManager) acquireForTakeover(
 	ctx context.Context,
 	target ClaimTarget,
 	taskID string,
+	priorToken string,
 ) (*Claim, bool, error) {
 	claim, err := m.claimClient.Acquire(
 		ctx,
@@ -1400,12 +1454,41 @@ func (m *leaseManager) acquireForTakeover(
 		return nil, false, ErrLeaseConflict
 	}
 	recovered, readErr := m.readBackRecovery(ctx, target)
-	if readErr != nil || !m.heldByUs(recovered) {
+	if readErr != nil || !m.recoveredOwnClaim(recovered, priorToken) {
 		countClaim("error")
 		return nil, false, err
 	}
 	countClaim("recovered")
 	return recovered, true, nil
+}
+
+// recoveredOwnClaim reports whether a claim read back after a failed acquire is
+// the write this call made, rather than a claim that was already there.
+//
+// heldByUs compares the holder only, and this cluster's holder name is shared
+// by every executor and every earlier pod of the cluster: an expired claim left
+// by this cluster reads as ours. Two things separate the write that landed from
+// the claim the caller already knew about:
+//
+//   - the lease token: the server issues a fresh token on every write, so a
+//     read-back carrying priorToken is the old claim, unchanged;
+//   - the lease: a write that just landed carries a fresh lease, while an old
+//     claim is at or past its lease end. An unreadable lease is never ours.
+//
+// A read-back that fails any of these tests is treated as not recovered, so the
+// caller reports the original error and no Job starts on a claim this call did
+// not create.
+func (m *leaseManager) recoveredOwnClaim(claim *Claim, priorToken string) bool {
+	if !m.heldByUs(claim) {
+		return false
+	}
+	if claim.LeaseToken == priorToken {
+		return false
+	}
+	if claim.LeaseUnreadable {
+		return false
+	}
+	return claim.LeaseUntil.After(m.currentDateTime.Now())
 }
 
 // HeldClaims returns a copy of the held claims sorted by key.
@@ -1546,12 +1629,23 @@ func claimKeyOf(claim Claim) string {
 // recoverFenceGroup stops the Job of a claim too close to its lease end and
 // drops both refs. A failed Job deletion leaves the whole claim in pending
 // deletion.
+//
+// The listed claim is a snapshot: Recover reads the listing once and walks it
+// claim by claim, and on a long listing that walk takes tens of minutes. A
+// claim this executor took for a new Job in the meantime still appears in the
+// old listing with its old lease, and deleting that Job would kill a run that
+// has just started. So each claim is read again just before recovery acts on
+// it, and a claim that changed — gone, or carrying a different lease token — is
+// left alone.
 func (m *leaseManager) recoverFenceGroup(
 	ctx context.Context,
 	primary Claim,
 	secondary *Claim,
 	leaseUntil libtime.DateTime,
 ) {
+	if !m.claimsUnchanged(ctx, primary, secondary) {
+		return
+	}
 	key := claimKeyOf(primary)
 	running, runErr := m.jobControl.IsJobRunning(ctx, primary.TaskID)
 	if runErr != nil {
@@ -1592,6 +1686,50 @@ func (m *leaseManager) recoverFenceGroup(
 		secondToken:  secondTokenOf(secondary),
 	})
 	countClaimRemoval(key, primary.TaskID, "fenced", primary.LeaseToken)
+}
+
+// claimsUnchanged reports whether the listed claims a recovery walk is about to
+// act on are still the ones the listing showed: present, and with the same
+// lease token. A claim that is gone or carries a different token has been
+// replaced since the listing — by this executor for a new Job, or by a peer —
+// and recovery must leave it alone.
+//
+// A read error is treated as changed: the claim is retried on the next Recover,
+// and acting on a claim whose current state could not be read is exactly what
+// this guard exists to stop.
+func (m *leaseManager) claimsUnchanged(ctx context.Context, primary Claim, secondary *Claim) bool {
+	if !m.claimUnchanged(ctx, primary) {
+		return false
+	}
+	if secondary != nil && !m.claimUnchanged(ctx, *secondary) {
+		return false
+	}
+	return true
+}
+
+// claimUnchanged reads one listed claim again and reports whether it still
+// carries the lease token the listing showed.
+func (m *leaseManager) claimUnchanged(ctx context.Context, listed Claim) bool {
+	current, err := m.readBack(ctx, targetFor(listed))
+	if err != nil {
+		countClaim("error")
+		glog.Warningf(
+			"claim recovery: re-read failed key=%s task=%s error=%v",
+			claimKeyOf(listed),
+			listed.TaskID,
+			err,
+		)
+		return false
+	}
+	if current == nil || current.LeaseToken != listed.LeaseToken {
+		glog.Infof(
+			"event=claim_recovery_skipped key=%s task=%s: the claim changed since the listing, leaving it alone",
+			claimKeyOf(listed),
+			listed.TaskID,
+		)
+		return false
+	}
+	return true
 }
 
 // targetFor rebuilds the typed address of a listed claim. A claim the listing
