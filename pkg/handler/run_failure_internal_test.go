@@ -416,6 +416,205 @@ func TestRecordRunFailureLookupErrorSupersedesOlderSuccessAfterRecovery(t *testi
 	}
 }
 
+// TestRecordRunFailurePublishesThePageOnceWhileTheStoreFails pins the retry
+// shape: the lease manager retries while the record has not landed, and each
+// retry must not republish the task page. Once the record lands, a later
+// failure of the same task publishes its own page.
+func TestRecordRunFailurePublishesThePageOnceWhileTheStoreFails(t *testing.T) {
+	h, publisher, store, task, _ := fencedRunFixture(t)
+	store.recordFailureE = stderrors.New("git-rest unavailable")
+	ctx := context.Background()
+
+	for attempt := 1; attempt <= 3; attempt++ {
+		if err := h.RecordRunFailure(
+			ctx,
+			string(task.TaskIdentifier),
+			claim.RunFailureReasonFenced,
+		); err == nil {
+			t.Fatalf("attempt %d: RecordRunFailure = nil; want error so the lease manager retries", attempt)
+		}
+	}
+	if len(publisher.runFailures) != 1 {
+		t.Fatalf(
+			"run failure publishes while the store fails = %d; want 1 (published once, not per retry)",
+			len(publisher.runFailures),
+		)
+	}
+
+	store.mu.Lock()
+	store.recordFailureE = nil
+	store.mu.Unlock()
+	if err := h.RecordRunFailure(
+		ctx,
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err != nil {
+		t.Fatalf("retry after recovery returned %v; want nil", err)
+	}
+	if len(publisher.runFailures) != 1 {
+		t.Fatalf(
+			"run failure publishes after the record landed = %d; want still 1",
+			len(publisher.runFailures),
+		)
+	}
+	if err := h.RecordRunFailure(
+		ctx,
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err != nil {
+		t.Fatalf("later failure returned %v; want nil", err)
+	}
+	if len(publisher.runFailures) != 2 {
+		t.Fatalf(
+			"run failure publishes for a later failure = %d; want 2",
+			len(publisher.runFailures),
+		)
+	}
+}
+
+// TestRecordRunFailureClearsThePublishMarkerOnTheSkipPath pins the marker
+// cleanup: a failure whose page was published but whose record did not land
+// must not suppress a later failure of the same task and reason when the retry
+// takes the skip path because the run recorded a success meanwhile.
+func TestRecordRunFailureClearsThePublishMarkerOnTheSkipPath(t *testing.T) {
+	h, publisher, store, task, now := fencedRunFixture(t)
+	store.recordFailureE = stderrors.New("git-rest unavailable")
+	ctx := context.Background()
+	if err := h.RecordRunFailure(
+		ctx,
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err == nil {
+		t.Fatal("RecordRunFailure = nil; want error so the lease manager retries")
+	}
+	if len(publisher.runFailures) != 1 {
+		t.Fatalf("run failure publishes = %d; want 1", len(publisher.runFailures))
+	}
+	// This run's success lands; the retry takes the skip path.
+	store.mu.Lock()
+	store.success["task-fenced/execution"] = libtime.DateTime(now.Add(time.Minute))
+	store.recordFailureE = nil
+	store.mu.Unlock()
+	if err := h.RecordRunFailure(
+		ctx,
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err != nil {
+		t.Fatalf("retry returned %v; want nil", err)
+	}
+	if len(publisher.runFailures) != 1 {
+		t.Fatalf("run failure publishes after the skip path = %d; want 1", len(publisher.runFailures))
+	}
+	// A later failure of the same task and reason publishes its own page.
+	store.mu.Lock()
+	store.success = map[string]libtime.DateTime{}
+	store.failure = map[string]libtime.DateTime{}
+	store.mu.Unlock()
+	if err := h.RecordRunFailure(
+		ctx,
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err != nil {
+		t.Fatalf("later failure returned %v; want nil", err)
+	}
+	if len(publisher.runFailures) != 2 {
+		t.Fatalf("run failure publishes for a later failure = %d; want 2", len(publisher.runFailures))
+	}
+}
+
+// TestRecordRunFailureClearsThePublishMarkerWhenTheTaskLeavesTheView pins the
+// other early return: the retry finds the task gone from the view, the record
+// lands with no page to publish, and the marker must not suppress a later
+// failure of the same task and reason.
+func TestRecordRunFailureClearsThePublishMarkerWhenTheTaskLeavesTheView(t *testing.T) {
+	h, publisher, store, task, _ := fencedRunFixture(t)
+	store.recordFailureE = stderrors.New("git-rest unavailable")
+	ctx := context.Background()
+	if err := h.RecordRunFailure(
+		ctx,
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err == nil {
+		t.Fatal("RecordRunFailure = nil; want error so the lease manager retries")
+	}
+	if len(publisher.runFailures) != 1 {
+		t.Fatalf("run failure publishes = %d; want 1", len(publisher.runFailures))
+	}
+	// The task leaves the view before the retry.
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{}}
+	store.mu.Lock()
+	store.recordFailureE = nil
+	store.mu.Unlock()
+	if err := h.RecordRunFailure(
+		ctx,
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err != nil {
+		t.Fatalf("retry returned %v; want nil", err)
+	}
+	if len(publisher.runFailures) != 1 {
+		t.Fatalf("run failure publishes after the missing-task retry = %d; want 1", len(publisher.runFailures))
+	}
+	// A later failure of the same task and reason publishes its own page.
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{
+		task.TaskIdentifier: task,
+	}}
+	store.mu.Lock()
+	store.success = map[string]libtime.DateTime{}
+	store.failure = map[string]libtime.DateTime{}
+	store.mu.Unlock()
+	if err := h.RecordRunFailure(
+		ctx,
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err != nil {
+		t.Fatalf("later failure returned %v; want nil", err)
+	}
+	if len(publisher.runFailures) != 2 {
+		t.Fatalf("run failure publishes for a later failure = %d; want 2", len(publisher.runFailures))
+	}
+}
+
+// TestRecordRunFailureRetriesAPublishThatFailed pins the publish retry: a
+// failed page write is retried on the next call, published once when it lands,
+// and a later failure of the same task publishes its own page.
+func TestRecordRunFailureRetriesAPublishThatFailed(t *testing.T) {
+	h, publisher, _, task, _ := fencedRunFixture(t)
+	publisher.failRunFailure = true
+	ctx := context.Background()
+	if err := h.RecordRunFailure(
+		ctx,
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err == nil {
+		t.Fatal("RecordRunFailure = nil; want error on a failed publish")
+	}
+	if len(publisher.runFailures) != 0 {
+		t.Fatalf("run failure publishes = %d; want 0 when the publish failed", len(publisher.runFailures))
+	}
+	publisher.failRunFailure = false
+	if err := h.RecordRunFailure(
+		ctx,
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err != nil {
+		t.Fatalf("retry returned %v; want nil", err)
+	}
+	if len(publisher.runFailures) != 1 {
+		t.Fatalf("run failure publishes after the retry = %d; want 1", len(publisher.runFailures))
+	}
+	if err := h.RecordRunFailure(
+		ctx,
+		string(task.TaskIdentifier),
+		claim.RunFailureReasonFenced,
+	); err != nil {
+		t.Fatalf("later failure returned %v; want nil", err)
+	}
+	if len(publisher.runFailures) != 2 {
+		t.Fatalf("run failure publishes for a later failure = %d; want 2", len(publisher.runFailures))
+	}
+}
+
 func TestRecordRunFailureRecordsFailureWhenTaskMissingFromView(t *testing.T) {
 	h, publisher, store, _, _ := fencedRunFixture(t)
 	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{}}
