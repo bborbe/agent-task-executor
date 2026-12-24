@@ -294,7 +294,7 @@ func (h *taskEventHandler) spawnWithReservation(
 	sessionID := uuid.NewString()
 	spawnAt := h.currentDateTime.Now().Time()
 
-	jobName, spawned, err := h.createJobWithLock(ctx, task, config, claim, sessionID, spawnAt)
+	jobName, spawned, err := h.createJobWithLock(ctx, task, config, claim, sessionID)
 	if jobName != "" {
 		h.markSpawnReservationSpawned(task.TaskIdentifier, jobName)
 	}
@@ -324,7 +324,6 @@ func (h *taskEventHandler) createJobWithLock(
 	config *pkg.AgentConfiguration,
 	claim *deferredClaim,
 	sessionID string,
-	spawnAt time.Time,
 ) (string, bool, error) {
 	if config != nil {
 		defer h.lockAssigneeSpawn(config.Assignee)()
@@ -346,7 +345,7 @@ func (h *taskEventHandler) createJobWithLock(
 		return "", false, nil
 	}
 
-	return h.createJob(ctx, task, config, sessionID, spawnAt)
+	return h.createJob(ctx, task, config, sessionID)
 }
 
 // createJob creates the K8s Job for a task whose claim is already held. The
@@ -358,7 +357,6 @@ func (h *taskEventHandler) createJob(
 	task lib.Task,
 	config *pkg.AgentConfiguration,
 	sessionID string,
-	spawnAt time.Time,
 ) (string, bool, error) {
 	// The Job deadline is capped by the window that admitted the task, so a task
 	// with its own window is not cut off at the agent's window close.
