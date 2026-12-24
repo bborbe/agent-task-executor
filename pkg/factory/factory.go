@@ -360,6 +360,40 @@ func newTaskOffsetManager(
 	)
 }
 
+// TaskViewClientID is the Kafka client id of the task-view reader's own client.
+// It names the reader's connection at the broker, apart from the live
+// task-event consumer's.
+const TaskViewClientID = "agent-task-executor-task-view"
+
+// CreateTaskViewClient creates the Kafka client the task-view reader uses.
+//
+// The reader gets a client of its own, not the shared one the live consumer
+// uses, so it holds its own connection to the broker. Kafka answers the requests
+// on a connection in request order, and the live consumer sits at the head of
+// the topic where every fetch is a 500 ms long-poll (Consumer.MaxWaitTime): on a
+// shared connection that long-poll holds the reader's fetch responses behind it.
+// Measured on nuke prod 2026-12-23 (v0.74.1, pods started 23:41:11Z): the reader
+// replayed 1.1-1.2 GB of task history at 1.05 MB/s (17 m 20 s) on the two
+// executors whose live consumer was at the head, and at 36 MB/s (33 s) on the
+// one whose live consumer had a backlog to read and so never long-polled.
+func CreateTaskViewClient(
+	ctx context.Context,
+	brokers libkafka.Brokers,
+) (libkafka.SaramaClient, error) {
+	return libkafka.CreateSaramaClient(ctx, brokers, taskViewClientOptions()...)
+}
+
+// taskViewClientOptions is the option set the task-view client is built with.
+// It is a named function so a test can assert the client id reaches the config
+// without a live broker.
+func taskViewClientOptions() []libkafka.SaramaConfigOptions {
+	return []libkafka.SaramaConfigOptions{
+		func(config *sarama.Config) {
+			config.ClientID = TaskViewClientID
+		},
+	}
+}
+
 // CreateTaskView returns the in-memory task view and the run.Func that captures
 // the topic's high-water marks and then replays the compacted task event topic
 // from the oldest offset on every partition. The reader is a non-group simple
