@@ -86,6 +86,12 @@ type SuccessStore interface {
 	// at another phase is not returned: the caller's guard is scoped by phase,
 	// and a success at a phase the task has left says nothing about this one.
 	Lookup(ctx context.Context, taskID string, phase string) (libtime.DateTime, bool, error)
+	// Latest returns the latest live success record for taskID across every
+	// phase, with the phase it was recorded at. The zombie sweeper uses it for a
+	// Job that is already gone: it compares the completion time with the Job's
+	// start time instead of trusting the task snapshot's trigger_scope, which can
+	// be stale by one spawn.
+	Latest(ctx context.Context, taskID string) (string, libtime.DateTime, bool, error)
 	// Snapshot returns every live record as taskID → phase component →
 	// completion time, from ONE list call over the whole prefix. The reconcile
 	// pass answers every candidate's guard from it; Lookup issues one list per
@@ -301,6 +307,49 @@ func (s *successStore) Lookup(
 		return libtime.DateTime{}, false, nil
 	}
 	return latest, true, nil
+}
+
+// Latest returns the latest live success record for taskID across every phase.
+func (s *successStore) Latest(
+	ctx context.Context,
+	taskID string,
+) (string, libtime.DateTime, bool, error) {
+	if err := validateClaimComponent(ctx, "task id", taskID); err != nil {
+		return "", libtime.DateTime{}, false, err
+	}
+	refs, err := redriveListForTask(ctx, s.refClient, SuccessRecordPrefix, taskID)
+	if err != nil {
+		return "", libtime.DateTime{}, false, err
+	}
+	now := s.currentDateTime.Now()
+	var latestPhase string
+	var latest libtime.DateTime
+	found := false
+	for _, ref := range refs {
+		refTaskID, refPhase, at, ok := parseSuccessRef(ref.Ref)
+		if !ok || refTaskID != taskID {
+			continue
+		}
+		if successRefExpired(ctx, now, ref) {
+			continue
+		}
+		if !found || at.Time().After(latest.Time()) {
+			latestPhase = refPhase
+			latest = at
+			found = true
+		}
+	}
+	if !found {
+		return "", libtime.DateTime{}, false, nil
+	}
+	failureAt, hasFailure, err := s.latestFailure(ctx, taskID)
+	if err != nil {
+		return "", libtime.DateTime{}, false, err
+	}
+	if hasFailure && !latest.Time().After(failureAt.Time()) {
+		return "", libtime.DateTime{}, false, nil
+	}
+	return latestPhase, latest, true, nil
 }
 
 // latestFailure returns the latest live run-failure instant recorded for

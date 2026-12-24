@@ -521,4 +521,38 @@ var _ = Describe("the shared success record", func() {
 		Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
 		Expect(fakeResultPublisher.PublishParkSucceededCallCount()).To(Equal(0))
 	})
+
+	Describe("SuccessLookup", func() {
+		It("returns the latest shared success across phases", func() {
+			store := &mocks.FakeSuccessStore{}
+			store.LatestReturns("execution", libtime.DateTime(now.Add(-time.Minute)), true, nil)
+			h := newHandlerWithStore(store)
+
+			succeeded, ok, err := h.LastSuccess(ctx, eligibleTask(domain.TaskPhaseExecution))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ok).To(BeTrue())
+			Expect(succeeded.Phase).To(Equal("execution"))
+		})
+
+		It("returns the shared-store read error instead of no success", func() {
+			store := &mocks.FakeSuccessStore{}
+			store.LatestReturns("", libtime.DateTime{}, false, stderrors.New("store down"))
+			h := newHandlerWithStore(store)
+
+			_, ok, err := h.LastSuccess(ctx, eligibleTask(domain.TaskPhaseExecution))
+			Expect(err).To(HaveOccurred())
+			Expect(ok).To(BeFalse())
+		})
+
+		It("SpawnPhase returns the scope phase for the current ref and empty for another ref", func() {
+			h := newHandlerWithStore(&mocks.FakeSuccessStore{})
+			task := eligibleTask(domain.TaskPhaseExecution)
+			// trigger_scope carries the short ref prefix; ref is the full SHA.
+			task.Frontmatter["ref"] = "abc12345deadbeef000000000000000000000000"
+			task.Frontmatter["trigger_scope"] = "planning:abc12345"
+			Expect(h.SpawnPhase(task)).To(Equal("planning"))
+			task.Frontmatter["ref"] = "ffffffffdeadbeef000000000000000000000000"
+			Expect(h.SpawnPhase(task)).To(Equal(""))
+		})
+	})
 })

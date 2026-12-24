@@ -45,6 +45,12 @@ func (s *countingSuccessStore) Lookup(
 	return libtime.DateTime{}, false, nil
 }
 
+func (s *countingSuccessStore) Latest(
+	context.Context, string,
+) (string, libtime.DateTime, bool, error) {
+	return "", libtime.DateTime{}, false, nil
+}
+
 func (s *countingSuccessStore) Snapshot(
 	ctx context.Context,
 ) (map[string]map[string]libtime.DateTime, error) {

@@ -13,9 +13,20 @@ import (
 )
 
 type FakeJobWatcher struct {
-	EnqueueJobEndStub          func(*v1.Job)
-	enqueueJobEndMutex         sync.RWMutex
-	enqueueJobEndArgsForCall   []FakeJobWatcherEnqueueJobEndArgs
+	EnqueueJobEndStub        func(*v1.Job)
+	enqueueJobEndMutex       sync.RWMutex
+	enqueueJobEndArgsForCall []FakeJobWatcherEnqueueJobEndArgs
+	GetJobStub               func(context.Context, k8s.Namespace, string) (*v1.Job, error)
+	getJobMutex              sync.RWMutex
+	getJobArgsForCall        []FakeJobWatcherGetJobArgs
+	getJobReturns            struct {
+		result1 *v1.Job
+		result2 error
+	}
+	getJobReturnsOnCall map[int]struct {
+		result1 *v1.Job
+		result2 error
+	}
 	HandleJobStub              func(context.Context, *v1.Job)
 	handleJobMutex             sync.RWMutex
 	handleJobArgsForCall       []FakeJobWatcherHandleJobArgs
@@ -57,6 +68,13 @@ type FakeJobWatcher struct {
 // FakeJobWatcherEnqueueJobEndArgs holds the arguments of one call to EnqueueJobEnd.
 type FakeJobWatcherEnqueueJobEndArgs struct {
 	Arg1 *v1.Job
+}
+
+// FakeJobWatcherGetJobArgs holds the arguments of one call to GetJob.
+type FakeJobWatcherGetJobArgs struct {
+	Arg1 context.Context
+	Arg2 k8s.Namespace
+	Arg3 string
 }
 
 // FakeJobWatcherHandleJobArgs holds the arguments of one call to HandleJob.
@@ -123,6 +141,76 @@ func (fake *FakeJobWatcher) EnqueueJobEndArgs() []FakeJobWatcherEnqueueJobEndArg
 	args := make([]FakeJobWatcherEnqueueJobEndArgs, len(fake.enqueueJobEndArgsForCall))
 	copy(args, fake.enqueueJobEndArgsForCall)
 	return args
+}
+
+func (fake *FakeJobWatcher) GetJob(arg1 context.Context, arg2 k8s.Namespace, arg3 string) (*v1.Job, error) {
+	fake.getJobMutex.Lock()
+	ret, specificReturn := fake.getJobReturnsOnCall[len(fake.getJobArgsForCall)]
+	fake.getJobArgsForCall = append(fake.getJobArgsForCall, FakeJobWatcherGetJobArgs{arg1, arg2, arg3})
+	stub := fake.GetJobStub
+	fakeReturns := fake.getJobReturns
+	fake.recordInvocation("GetJob", []interface{}{arg1, arg2, arg3})
+	fake.getJobMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeJobWatcher) GetJobCallCount() int {
+	fake.getJobMutex.RLock()
+	defer fake.getJobMutex.RUnlock()
+	return len(fake.getJobArgsForCall)
+}
+
+func (fake *FakeJobWatcher) GetJobCalls(stub func(context.Context, k8s.Namespace, string) (*v1.Job, error)) {
+	fake.getJobMutex.Lock()
+	defer fake.getJobMutex.Unlock()
+	fake.GetJobStub = stub
+}
+
+func (fake *FakeJobWatcher) GetJobArgsForCall(i int) (context.Context, k8s.Namespace, string) {
+	fake.getJobMutex.RLock()
+	defer fake.getJobMutex.RUnlock()
+	argsForCall := fake.getJobArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeJobWatcher) GetJobArgs() []FakeJobWatcherGetJobArgs {
+	fake.getJobMutex.RLock()
+	defer fake.getJobMutex.RUnlock()
+	args := make([]FakeJobWatcherGetJobArgs, len(fake.getJobArgsForCall))
+	copy(args, fake.getJobArgsForCall)
+	return args
+}
+
+func (fake *FakeJobWatcher) GetJobReturns(result1 *v1.Job, result2 error) {
+	fake.getJobMutex.Lock()
+	defer fake.getJobMutex.Unlock()
+	fake.GetJobStub = nil
+	fake.getJobReturns = struct {
+		result1 *v1.Job
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeJobWatcher) GetJobReturnsOnCall(i int, result1 *v1.Job, result2 error) {
+	fake.getJobMutex.Lock()
+	defer fake.getJobMutex.Unlock()
+	fake.GetJobStub = nil
+	if fake.getJobReturnsOnCall == nil {
+		fake.getJobReturnsOnCall = make(map[int]struct {
+			result1 *v1.Job
+			result2 error
+		})
+	}
+	fake.getJobReturnsOnCall[i] = struct {
+		result1 *v1.Job
+		result2 error
+	}{result1, result2}
 }
 
 func (fake *FakeJobWatcher) HandleJob(arg1 context.Context, arg2 *v1.Job) {
