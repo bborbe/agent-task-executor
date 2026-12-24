@@ -231,7 +231,9 @@ func (a *application) validateClaimTransport(
 	ctx context.Context,
 	claimMode pkg.ClaimMode,
 ) error {
-	if !claimMode.TakesClaim() {
+	if a.LockEnabled || !claimMode.TakesClaim() {
+		// Lock mode does not use the claim transport; validateLockTransport
+		// checks the settings the lock path needs instead.
 		return nil
 	}
 	if a.GitRestURL == "" {
@@ -568,6 +570,27 @@ func (a *application) createClaimWiring(
 ) (claimWiring, error) {
 	if !claimMode.TakesClaim() {
 		return claimWiring{}, nil
+	}
+	if a.LockEnabled {
+		// Lock mode needs no claim ref or claim client factories; the vault-api
+		// index client stays because the terminal gate and view-divergence checks
+		// use it in every mode. No git-rest secret is read in lock mode.
+		vaultAPIGatewaySecretValue, err := pkg.ReadVaultAPIGatewaySecret(
+			ctx,
+			kubeClient,
+			a.Namespace,
+			a.VaultAPIGatewaySecret,
+		)
+		if err != nil {
+			return claimWiring{}, errors.Wrapf(ctx, err, "read vault-api gateway secret")
+		}
+		return claimWiring{
+			vaultAPIIndexClient: claim.NewVaultAPIIndexClient(
+				a.VaultAPIURL,
+				vaultAPIGatewaySecretValue,
+				"agent-task-executor",
+			),
+		}, nil
 	}
 	gitRestGatewaySecretValue, err := pkg.ReadGitRestGatewaySecret(
 		ctx,

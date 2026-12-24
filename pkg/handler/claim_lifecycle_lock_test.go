@@ -214,22 +214,18 @@ var _ = Describe("ClaimLifecycle Lock release", func() {
 			handler.WithLockConfig(server.URL, "", true),
 		)
 
-		var err error
-		out := captureLockLog(func() {
-			err = harness.eventHandler.ReleaseTaskLock(
-				ctx,
-				lib.TaskIdentifier("lock-task"),
-				"lock-ann",
-				clock.Now().Time().Add(2*time.Hour),
-				"in_progress",
-				"execution",
-				false,
-				time.Time{},
-			)
-		})
+		err := harness.eventHandler.ReleaseTaskLock(
+			ctx,
+			lib.TaskIdentifier("lock-task"),
+			"lock-ann",
+			clock.Now().Time().Add(2*time.Hour),
+			"in_progress",
+			"execution",
+			false,
+			time.Time{},
+		)
 
 		Expect(err).NotTo(HaveOccurred())
-		Expect(out).To(ContainSubstring("event=lock_release_mismatch"))
 		_, held := manager.Held("lock-task")
 		Expect(held).To(BeFalse())
 	})

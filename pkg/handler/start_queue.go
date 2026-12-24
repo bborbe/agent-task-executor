@@ -327,6 +327,9 @@ func (h *taskEventHandler) RunStartWorker(ctx context.Context) error {
 func (h *taskEventHandler) runQueuedStart(ctx context.Context, entry startEntry) bool {
 	task, ok := h.freshStartTask(entry.task)
 	if !ok {
+		if entry.fromDeferred {
+			h.clearQueuedAtStampIfNotDeferred(entry.task.TaskIdentifier)
+		}
 		return false
 	}
 	outcome, err := h.spawnIfNeededClaimed(ctx, task, entry.config, entry.claim)

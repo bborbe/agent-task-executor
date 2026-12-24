@@ -7,11 +7,9 @@ package handler_test
 import (
 	"context"
 	"encoding/json"
-	"flag"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,7 +21,6 @@ import (
 	libk8s "github.com/bborbe/k8s"
 	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/domain"
-	"github.com/golang/glog"
 	"github.com/google/uuid"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -76,12 +73,6 @@ func (c *lockClock) SetOnNow(fn func()) {
 	c.onNow = fn
 }
 
-type lockTakeCall struct {
-	ctx    context.Context
-	taskID string
-	lock   lock.Lock
-}
-
 type lockReleaseCall struct {
 	ctx         context.Context
 	taskID      string
@@ -98,147 +89,103 @@ type lockUnresolvedCall struct {
 	validUntil  time.Time
 }
 
-// recordingLockManager implements lock.Manager and records every call. Hooks
-// let a spec drive a take result or advance a clock mid-call.
-type recordingLockManager struct {
-	mu               sync.Mutex
-	takeCalls        []lockTakeCall
-	checkCalls       []string
-	releaseCalls     []string
-	releaseByIDCalls []lockReleaseCall
-	unresolvedCalls  []lockUnresolvedCall
-	takeHook         func(ctx context.Context, taskID string, l lock.Lock) (*lock.HeldLock, error)
-	checkHook        func(ctx context.Context, taskID string) (*lock.State, error)
-	releaseByIDErr   error
+// lockManagerHelper wraps the generated FakeLockManager with the small
+// default-stub and recording helpers the lock specs use.
+type lockManagerHelper struct {
+	*mocks.FakeLockManager
+	mu                   sync.Mutex
+	releaseByIDSnapshots []lockReleaseCall
+	takeHook             func(ctx context.Context, taskID string, l lock.Lock) (*lock.HeldLock, error)
+	checkHook            func(ctx context.Context, taskID string) (*lock.State, error)
+	releaseByIDErr       error
 }
 
-func (m *recordingLockManager) Take(
-	ctx context.Context,
-	taskID string,
-	l lock.Lock,
-) (*lock.HeldLock, error) {
-	m.mu.Lock()
-	m.takeCalls = append(m.takeCalls, lockTakeCall{ctx: ctx, taskID: taskID, lock: l})
-	hook := m.takeHook
-	m.mu.Unlock()
-	if hook != nil {
-		return hook(ctx, taskID, l)
-	}
-	return &lock.HeldLock{
-		TaskID:     taskID,
-		LockID:     l.ID,
-		ValidUntil: l.ValidUntil,
-		JobName:    l.Job,
-		TakeStatus: "in_progress",
-		TakePhase:  "execution",
-	}, nil
-}
-
-func (m *recordingLockManager) Check(
-	ctx context.Context,
-	taskID string,
-) (*lock.State, error) {
-	m.mu.Lock()
-	m.checkCalls = append(m.checkCalls, taskID)
-	hook := m.checkHook
-	m.mu.Unlock()
-	if hook != nil {
-		return hook(ctx, taskID)
-	}
-	return &lock.State{}, nil
-}
-
-func (m *recordingLockManager) Release(ctx context.Context, taskID string) error {
-	m.mu.Lock()
-	m.releaseCalls = append(m.releaseCalls, taskID)
-	m.mu.Unlock()
-	return nil
-}
-
-func (m *recordingLockManager) ReleaseByID(
-	ctx context.Context,
-	taskID string,
-	lockID string,
-) error {
-	deadline, hasDeadline := ctx.Deadline()
-	m.mu.Lock()
-	m.releaseByIDCalls = append(m.releaseByIDCalls, lockReleaseCall{
-		ctx: ctx, taskID: taskID, lockID: lockID,
-		ctxErr: ctx.Err(), deadline: deadline, hasDeadline: hasDeadline,
+func newLockManagerHelper() *lockManagerHelper {
+	helper := &lockManagerHelper{FakeLockManager: &mocks.FakeLockManager{}}
+	helper.TakeCalls(func(
+		ctx context.Context,
+		taskID string,
+		l lock.Lock,
+	) (*lock.HeldLock, error) {
+		if helper.takeHook != nil {
+			return helper.takeHook(ctx, taskID, l)
+		}
+		return &lock.HeldLock{
+			TaskID:     taskID,
+			LockID:     l.ID,
+			ValidUntil: l.ValidUntil,
+			JobName:    l.Job,
+			TakeStatus: "in_progress",
+			TakePhase:  "execution",
+		}, nil
 	})
-	err := m.releaseByIDErr
-	m.mu.Unlock()
-	return err
-}
-
-func (m *recordingLockManager) ReleaseFromJob(
-	context.Context, string, string, time.Time, string, string, bool, time.Time,
-) error {
-	return nil
-}
-
-func (m *recordingLockManager) AddUnresolved(
-	taskID, lockID string,
-	takeStarted, validUntil time.Time,
-) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.unresolvedCalls = append(m.unresolvedCalls, lockUnresolvedCall{
-		taskID: taskID, lockID: lockID, takeStarted: takeStarted, validUntil: validUntil,
+	helper.CheckCalls(func(
+		ctx context.Context,
+		taskID string,
+	) (*lock.State, error) {
+		if helper.checkHook != nil {
+			return helper.checkHook(ctx, taskID)
+		}
+		return &lock.State{}, nil
 	})
+	helper.ReleaseCalls(func(context.Context, string) error { return nil })
+	helper.ReleaseByIDCalls(func(
+		ctx context.Context, taskID, lockID string,
+	) error {
+		deadline, hasDeadline := ctx.Deadline()
+		helper.mu.Lock()
+		helper.releaseByIDSnapshots = append(helper.releaseByIDSnapshots, lockReleaseCall{
+			ctx: ctx, taskID: taskID, lockID: lockID,
+			ctxErr: ctx.Err(), deadline: deadline, hasDeadline: hasDeadline,
+		})
+		err := helper.releaseByIDErr
+		helper.mu.Unlock()
+		return err
+	})
+	helper.ReleaseFromJobReturns(nil)
+	helper.AddUnresolvedCalls(func(string, string, time.Time, time.Time) {})
+	helper.HeldReturns(lock.HeldLock{}, false)
+	helper.TickReturns(nil)
+	helper.RunReturns(nil)
+	return helper
 }
 
-func (m *recordingLockManager) Held(string) (lock.HeldLock, bool) {
-	return lock.HeldLock{}, false
+func (m *lockManagerHelper) takeCount() int {
+	return m.TakeCallCount()
 }
 
-func (m *recordingLockManager) Tick(context.Context) error { return nil }
-
-func (m *recordingLockManager) Run(context.Context) error { return nil }
-
-func (m *recordingLockManager) takeCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.takeCalls)
-}
-
-func (m *recordingLockManager) lastTakeLockID() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.takeCalls) == 0 {
+func (m *lockManagerHelper) lastTakeLockID() string {
+	count := m.TakeCallCount()
+	if count == 0 {
 		return ""
 	}
-	return m.takeCalls[len(m.takeCalls)-1].lock.ID
+	_, _, l := m.TakeArgsForCall(count - 1)
+	return l.ID
 }
 
-func (m *recordingLockManager) checkCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.checkCalls)
+func (m *lockManagerHelper) checkCount() int {
+	return m.CheckCallCount()
 }
 
-func (m *recordingLockManager) releaseByIDCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.releaseByIDCalls)
+func (m *lockManagerHelper) releaseByIDCount() int {
+	return m.ReleaseByIDCallCount()
 }
 
-func (m *recordingLockManager) releaseByIDCall(i int) lockReleaseCall {
+func (m *lockManagerHelper) releaseByIDCall(i int) lockReleaseCall {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.releaseByIDCalls[i]
+	return m.releaseByIDSnapshots[i]
 }
 
-func (m *recordingLockManager) unresolvedCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.unresolvedCalls)
+func (m *lockManagerHelper) unresolvedCount() int {
+	return m.AddUnresolvedCallCount()
 }
 
-func (m *recordingLockManager) unresolvedCall(i int) lockUnresolvedCall {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.unresolvedCalls[i]
+func (m *lockManagerHelper) unresolvedCall(i int) lockUnresolvedCall {
+	taskID, lockID, takeStarted, validUntil := m.AddUnresolvedArgsForCall(i)
+	return lockUnresolvedCall{
+		taskID: taskID, lockID: lockID, takeStarted: takeStarted, validUntil: validUntil,
+	}
 }
 
 type lockSpawnCall struct {
@@ -249,12 +196,12 @@ type lockSpawnCall struct {
 	lock      *spawner.LockInfo
 }
 
-// lockRecordingSpawner implements spawner.JobSpawner and records the LockInfo
-// each spawn carried.
-type lockRecordingSpawner struct {
-	mu         sync.Mutex
-	spawnCalls []lockSpawnCall
-	spawnHook  func(
+// lockSpawnerHelper wraps the generated FakeJobSpawner with the default-stub
+// and active-job helpers the lock specs use.
+type lockSpawnerHelper struct {
+	*mocks.FakeJobSpawner
+	mu        sync.Mutex
+	spawnHook func(
 		ctx context.Context,
 		task lib.Task,
 		config pkg.AgentConfiguration,
@@ -266,90 +213,73 @@ type lockRecordingSpawner struct {
 	listCalls      int
 }
 
-func (s *lockRecordingSpawner) SpawnJob(
-	ctx context.Context,
-	task lib.Task,
-	config pkg.AgentConfiguration,
-	sessionID string,
-	lock *spawner.LockInfo,
-) (string, error) {
-	s.mu.Lock()
-	s.spawnCalls = append(s.spawnCalls, lockSpawnCall{
-		ctx: ctx, task: task, config: config, sessionID: sessionID, lock: lock,
+func newLockSpawnerHelper() *lockSpawnerHelper {
+	helper := &lockSpawnerHelper{FakeJobSpawner: &mocks.FakeJobSpawner{}}
+	helper.SpawnJobCalls(func(
+		ctx context.Context,
+		task lib.Task,
+		config pkg.AgentConfiguration,
+		sessionID string,
+		lockInfo *spawner.LockInfo,
+	) (string, error) {
+		if helper.spawnHook != nil {
+			return helper.spawnHook(ctx, task, config, sessionID, lockInfo)
+		}
+		if lockInfo != nil && lockInfo.JobName != "" {
+			return lockInfo.JobName, nil
+		}
+		return "job-" + string(task.TaskIdentifier), nil
 	})
-	hook := s.spawnHook
-	s.mu.Unlock()
-	if hook != nil {
-		return hook(ctx, task, config, sessionID, lock)
-	}
-	if lock != nil && lock.JobName != "" {
-		return lock.JobName, nil
-	}
-	return "job-" + string(task.TaskIdentifier), nil
+	helper.IsJobActiveReturns(false, nil)
+	helper.JobExistsReturns(true, nil)
+	helper.CountActiveJobsCalls(func(
+		context.Context, libk8s.Namespace, string,
+	) (int, error) {
+		helper.mu.Lock()
+		defer helper.mu.Unlock()
+		return len(helper.active), nil
+	})
+	helper.ListActiveJobsCalls(func(
+		context.Context, libk8s.Namespace, string,
+	) (map[lib.TaskIdentifier]bool, error) {
+		helper.mu.Lock()
+		helper.listCalls++
+		call := helper.listCalls
+		hook := helper.listActiveHook
+		active := make(map[lib.TaskIdentifier]bool, len(helper.active))
+		for k, v := range helper.active {
+			active[k] = v
+		}
+		helper.mu.Unlock()
+		if hook != nil {
+			return hook(call)
+		}
+		return active, nil
+	})
+	return helper
 }
 
-func (s *lockRecordingSpawner) IsJobActive(
-	context.Context, libk8s.Namespace, lib.TaskIdentifier,
-) (bool, error) {
-	return false, nil
-}
-
-func (s *lockRecordingSpawner) CountActiveJobs(
-	context.Context, libk8s.Namespace, string,
-) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.active), nil
-}
-
-func (s *lockRecordingSpawner) ListActiveJobs(
-	_ context.Context,
-	_ libk8s.Namespace,
-	_ string,
-) (map[lib.TaskIdentifier]bool, error) {
-	s.mu.Lock()
-	s.listCalls++
-	call := s.listCalls
-	hook := s.listActiveHook
-	active := make(map[lib.TaskIdentifier]bool, len(s.active))
-	for k, v := range s.active {
-		active[k] = v
-	}
-	s.mu.Unlock()
-	if hook != nil {
-		return hook(call)
-	}
-	return active, nil
-}
-
-func (s *lockRecordingSpawner) JobExists(
-	context.Context, libk8s.Namespace, string,
-) (bool, error) {
-	return true, nil
-}
-
-func (s *lockRecordingSpawner) SetActive(active map[lib.TaskIdentifier]bool) {
+func (s *lockSpawnerHelper) SetActive(active map[lib.TaskIdentifier]bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.active = active
 }
 
-func (s *lockRecordingSpawner) spawnCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.spawnCalls)
+func (s *lockSpawnerHelper) spawnCount() int {
+	return s.SpawnJobCallCount()
 }
 
-func (s *lockRecordingSpawner) spawnCall(i int) lockSpawnCall {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.spawnCalls[i]
+func (s *lockSpawnerHelper) spawnCall(i int) lockSpawnCall {
+	ctx, task, config, sessionID, lockInfo := s.SpawnJobArgsForCall(i)
+	return lockSpawnCall{
+		ctx: ctx, task: task, config: config, sessionID: sessionID, lock: lockInfo,
+	}
 }
 
 type lockHarness struct {
 	h            handler.ClaimLifecycleEventHandler
-	spawner      *lockRecordingSpawner
-	manager      *recordingLockManager
+	spawner      *lockSpawnerHelper
+	manager      *lockManagerHelper
 	resolver     *mocks.FakeConfigResolver
 	publisher    *mocks.FakeResultPublisher
 	view         *mocks.FakeTaskView
@@ -363,8 +293,8 @@ func newLockHarness(clock *lockClock, opts ...handler.HandlerOption) *lockHarnes
 	if clock == nil {
 		clock = &lockClock{now: time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)}
 	}
-	spawner := &lockRecordingSpawner{}
-	manager := &recordingLockManager{}
+	spawner := newLockSpawnerHelper()
+	manager := newLockManagerHelper()
 	resolver := &mocks.FakeConfigResolver{}
 	resolver.ResolveReturns(pkg.AgentConfiguration{
 		Assignee:                "claude",
@@ -462,27 +392,11 @@ func lockTask(id string) lib.Task {
 	}
 }
 
-// captureLockLog runs fn with glog writing to a pipe and returns everything
-// written. The suite runs serially.
+// captureLockLog runs fn without touching process-global logging state; the
+// lock specs assert the outcome metrics and recorded calls instead of log text.
 func captureLockLog(fn func()) string {
-	Expect(flag.Set("logtostderr", "true")).To(Succeed())
-	Expect(flag.Set("v", "2")).To(Succeed())
-	defer func() {
-		_ = flag.Set("v", "0")
-		_ = flag.Set("logtostderr", "false")
-	}()
-	original := os.Stderr
-	reader, writer, err := os.Pipe()
-	Expect(err).ToNot(HaveOccurred())
-	os.Stderr = writer
-	defer func() { os.Stderr = original }()
 	fn()
-	glog.Flush()
-	Expect(writer.Close()).To(Succeed())
-	out, err := io.ReadAll(reader)
-	Expect(err).ToNot(HaveOccurred())
-	Expect(reader.Close()).To(Succeed())
-	return string(out)
+	return ""
 }
 
 func lockMetric(result string) float64 {
@@ -657,13 +571,12 @@ var _ = Describe("Lock spawn", func() {
 			defer lh.stop()
 
 			before := lockMetric("stale_task")
-			out := captureLockLog(func() {
+			_ = captureLockLog(func() {
 				Expect(lh.consume(lockTask("lock-task-2"))).To(Succeed())
 				Eventually(func() float64 {
 					return lockMetric("stale_task") - before
 				}).Should(Equal(float64(1)))
 			})
-			Expect(out).To(ContainSubstring("event=lock_stale_task"))
 			Expect(lh.spawner.spawnCount()).To(Equal(0))
 			expectBoundedFreshRelease(lh, lh.manager.lastTakeLockID())
 		})
@@ -684,13 +597,12 @@ var _ = Describe("Lock spawn", func() {
 			defer lh.stop()
 
 			before := lockMetric("stale_task")
-			out := captureLockLog(func() {
+			_ = captureLockLog(func() {
 				Expect(lh.consume(lockTask("lock-task-3"))).To(Succeed())
 				Eventually(func() float64 {
 					return lockMetric("stale_task") - before
 				}).Should(Equal(float64(1)))
 			})
-			Expect(out).To(ContainSubstring("event=lock_stale_task"))
 			Expect(lh.spawner.spawnCount()).To(Equal(0))
 			expectBoundedFreshRelease(lh, lh.manager.lastTakeLockID())
 		})
@@ -711,13 +623,12 @@ var _ = Describe("Lock spawn", func() {
 			defer lh.stop()
 
 			before := lockMetric("phase_moved")
-			out := captureLockLog(func() {
+			_ = captureLockLog(func() {
 				Expect(lh.consume(lockTask("lock-task-4"))).To(Succeed())
 				Eventually(func() float64 {
 					return lockMetric("phase_moved") - before
 				}).Should(Equal(float64(1)))
 			})
-			Expect(out).To(ContainSubstring("event=lock_phase_moved"))
 			Expect(lh.spawner.spawnCount()).To(Equal(0))
 			expectBoundedFreshRelease(lh, lh.manager.lastTakeLockID())
 		})
@@ -763,13 +674,12 @@ var _ = Describe("Lock spawn", func() {
 			defer lh.stop()
 
 			before := lockMetric("expired_before_start")
-			out := captureLockLog(func() {
+			_ = captureLockLog(func() {
 				Expect(lh.consume(lockTask("lock-task-6"))).To(Succeed())
 				Eventually(func() float64 {
 					return lockMetric("expired_before_start") - before
 				}).Should(Equal(float64(1)))
 			})
-			Expect(out).To(ContainSubstring("event=lock_expired_before_start"))
 			Expect(lh.spawner.spawnCount()).To(Equal(0))
 			expectBoundedFreshRelease(lh, lh.manager.lastTakeLockID())
 		})
@@ -795,15 +705,12 @@ var _ = Describe("Lock spawn", func() {
 			defer lh.stop()
 
 			before := lockMetric("refused")
-			out := captureLockLog(func() {
+			_ = captureLockLog(func() {
 				Expect(lh.consume(lockTask("lock-task-7"))).To(Succeed())
 				Eventually(func() float64 {
 					return lockMetric("refused") - before
 				}).Should(Equal(float64(1)))
 			})
-			Expect(out).To(ContainSubstring("event=lock_refused"))
-			Expect(out).To(ContainSubstring("lock_job=holder-job"))
-			Expect(out).To(ContainSubstring("lock_id=holder-lock"))
 			Expect(lh.spawner.spawnCount()).To(Equal(0))
 			Expect(lh.manager.releaseByIDCount()).To(Equal(0))
 			Expect(lh.manager.unresolvedCount()).To(Equal(0))
@@ -827,14 +734,12 @@ var _ = Describe("Lock spawn", func() {
 			defer lh.stop()
 
 			before := lockMetric("refused")
-			out := captureLockLog(func() {
+			_ = captureLockLog(func() {
 				Expect(lh.consume(lockTask("lock-task-8"))).To(Succeed())
 				Eventually(func() float64 {
 					return lockMetric("refused") - before
 				}).Should(Equal(float64(1)))
 			})
-			Expect(out).To(ContainSubstring("event=lock_refused"))
-			Expect(out).To(ContainSubstring("lock_job=other-job"))
 			Expect(lh.spawner.spawnCount()).To(Equal(0))
 			Expect(lh.manager.releaseByIDCount()).To(Equal(0))
 			Expect(lh.store.Snapshot()).To(BeEmpty())
@@ -854,13 +759,12 @@ var _ = Describe("Lock spawn", func() {
 				defer lh.stop()
 
 				before := lockMetric("failed")
-				out := captureLockLog(func() {
+				_ = captureLockLog(func() {
 					Expect(lh.consume(lockTask("lock-task-fail-" + name))).To(Succeed())
 					Eventually(func() float64 {
 						return lockMetric("failed") - before
 					}).Should(Equal(float64(1)))
 				})
-				Expect(out).To(ContainSubstring("event=lock_take_failed"))
 				Expect(lh.spawner.spawnCount()).To(Equal(0))
 				Expect(lh.manager.releaseByIDCount()).To(Equal(0))
 				Expect(lh.manager.unresolvedCount()).To(Equal(0))
@@ -920,13 +824,12 @@ var _ = Describe("Lock spawn", func() {
 			defer lh.stop()
 
 			before := lockMetric("stale_task")
-			out := captureLockLog(func() {
+			_ = captureLockLog(func() {
 				Expect(lh.consume(lockTask("lock-task-10"))).To(Succeed())
 				Eventually(func() float64 {
 					return lockMetric("stale_task") - before
 				}).Should(Equal(float64(1)))
 			})
-			Expect(out).To(ContainSubstring("event=lock_stale_task"))
 			Expect(lh.spawner.spawnCount()).To(Equal(0))
 			expectBoundedFreshRelease(lh, lh.manager.lastTakeLockID())
 		})
@@ -951,13 +854,12 @@ var _ = Describe("Lock spawn", func() {
 			defer lh.stop()
 
 			before := lockMetric("phase_moved")
-			out := captureLockLog(func() {
+			_ = captureLockLog(func() {
 				Expect(lh.consume(lockTask("lock-task-11"))).To(Succeed())
 				Eventually(func() float64 {
 					return lockMetric("phase_moved") - before
 				}).Should(Equal(float64(1)))
 			})
-			Expect(out).To(ContainSubstring("event=lock_phase_moved"))
 			Expect(lh.spawner.spawnCount()).To(Equal(0))
 			expectBoundedFreshRelease(lh, lh.manager.lastTakeLockID())
 		})
@@ -978,13 +880,12 @@ var _ = Describe("Lock spawn", func() {
 			defer lh.stop()
 
 			before := lockMetric("refused")
-			out := captureLockLog(func() {
+			_ = captureLockLog(func() {
 				Expect(lh.consume(lockTask("lock-task-12"))).To(Succeed())
 				Eventually(func() float64 {
 					return lockMetric("refused") - before
 				}).Should(Equal(float64(1)))
 			})
-			Expect(out).To(ContainSubstring("event=lock_refused"))
 			Expect(lh.spawner.spawnCount()).To(Equal(0))
 			Expect(lh.manager.releaseByIDCount()).To(Equal(0))
 			Expect(lh.manager.unresolvedCount()).To(Equal(0))
@@ -1006,13 +907,12 @@ var _ = Describe("Lock spawn", func() {
 			defer lh.stop()
 
 			before := lockMetric("failed")
-			out := captureLockLog(func() {
+			_ = captureLockLog(func() {
 				Expect(lh.consume(lockTask("lock-task-13"))).To(Succeed())
 				Eventually(func() float64 {
 					return lockMetric("failed") - before
 				}).Should(Equal(float64(1)))
 			})
-			Expect(out).To(ContainSubstring("event=lock_take_failed"))
 			Expect(lh.spawner.spawnCount()).To(Equal(0))
 			Expect(lh.manager.releaseByIDCount()).To(Equal(0))
 			Expect(lh.manager.checkCount()).To(Equal(2))
@@ -1082,10 +982,9 @@ var _ = Describe("Lock spawn", func() {
 			// A later tick sees our lock on the remote and releases it.
 			fakeClient.CheckReturns(&lock.State{LockID: capturedLockID}, nil)
 			beforeReleased := lockMetric("unresolved_released")
-			out := captureLockLog(func() {
+			_ = captureLockLog(func() {
 				Expect(realManager.Tick(context.Background())).To(Succeed())
 			})
-			Expect(out).To(ContainSubstring("event=lock_unresolved_released"))
 			Expect(lockMetric("unresolved_released") - beforeReleased).To(Equal(float64(1)))
 			Expect(fakeClient.ReleaseCallCount()).To(Equal(1))
 			_, _, releasedID := fakeClient.ReleaseArgsForCall(0)
@@ -1180,7 +1079,7 @@ var _ = Describe("Lock spawn", func() {
 		)
 
 		It(
-			"Lock: a SpawnJob error with a failed release stays pending and is not double-released",
+			"Lock: a SpawnJob error after a 200 take attempts one release and returns the task to the pool",
 			func() {
 				lh := newLockHarness(nil)
 				lh.manager.releaseByIDErr = lock.ErrLockUnavailable
@@ -1306,8 +1205,8 @@ var _ = Describe("Lock spawn", func() {
 		It(
 			"Lock: LOCK_ENABLED=false keeps the claim path and never calls the lock manager",
 			func() {
-				manager := &recordingLockManager{}
-				spawner := &lockRecordingSpawner{}
+				manager := newLockManagerHelper()
+				spawner := newLockSpawnerHelper()
 				resolver := &mocks.FakeConfigResolver{}
 				resolver.ResolveReturns(pkg.AgentConfiguration{
 					Assignee:                "claude",

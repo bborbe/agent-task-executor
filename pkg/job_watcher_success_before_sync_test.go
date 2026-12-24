@@ -99,9 +99,10 @@ var _ = Describe("jobWatcher succeeded Job before the namespace caches sync", fu
 	})
 })
 
-// recordingClaimReleaser records the shared success writes the watcher delegates
-// to the ClaimReleaser. The deployed implementation records the success and holds
-// the claim; this test only reads the record.
+// recordingClaimReleaser records the shared success writes and task-file lock
+// releases the watcher delegates to the ClaimReleaser. The deployed
+// implementation records the success and holds the claim (or releases the lock
+// in lock mode); this test only reads the records.
 //
 // Hand-rolled rather than counterfeiter's FakeClaimReleaser: this is an internal
 // test (package pkg) and it drives unexported watcher state, while mocks/ carries

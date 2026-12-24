@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IBM/sarama"
 	lib "github.com/bborbe/agent"
 	libk8s "github.com/bborbe/k8s"
 	libtime "github.com/bborbe/time"
@@ -613,5 +614,68 @@ func TestLockPanicAfterJobCreateKeepsLock(t *testing.T) {
 	if manager.releaseByIDCount() != 0 {
 		t.Fatalf("release calls = %d, want 0: the lock release is disarmed once the Job exists",
 			manager.releaseByIDCount())
+	}
+}
+
+type terminalTaskView struct{ task lib.Task }
+
+func (v terminalTaskView) CaptureHighWaterMarks(context.Context) error { return nil }
+func (v terminalTaskView) ConsumeMessage(context.Context, *sarama.ConsumerMessage) error {
+	return nil
+}
+func (v terminalTaskView) Ready() bool          { return true }
+func (v terminalTaskView) Snapshot() []lib.Task { return nil }
+func (v terminalTaskView) Get(lib.TaskIdentifier) (lib.Task, bool) {
+	return v.task, true
+}
+func (v terminalTaskView) Evict(lib.TaskIdentifier) {}
+
+func TestLockDeferredQueuedSkipClearsQueuedAtStamp(t *testing.T) {
+	manager := &internalLockManager{}
+	jobSpawner := &internalLockSpawner{}
+	task := internalLockTask("tid-deferred-skip")
+	terminal := task
+	terminal.Frontmatter["status"] = "completed"
+	clock := libtime.NewCurrentDateTime()
+	clock.SetNow(libtime.DateTime(time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)))
+	built := NewTaskEventHandler(
+		jobSpawner,
+		"dev",
+		"prod",
+		"self",
+		true,
+		true,
+		nil,
+		stubResultPublisher{},
+		pkg.NewTaskStore(),
+		clock,
+		terminalTaskView{task: terminal},
+		"v",
+		DefaultReconcilePassTimeout,
+		DefaultReconcileInterval,
+		pkg.ClaimModeOff,
+		nil,
+		WithLockManager(manager),
+		WithLockConfig("http://vault-api", "vault-api-gateway", true),
+	)
+	h, ok := built.(*taskEventHandler)
+	if !ok {
+		t.Fatal("expected *taskEventHandler")
+	}
+	h.queuedAtStamps[task.TaskIdentifier] = "2026-12-24T11:00:00Z"
+	h.startQueue.enqueueDeferred(task, internalLockConfig(), nil)
+	entry, ok := h.startQueue.next(context.Background())
+	if !ok {
+		t.Fatal("expected a queued entry")
+	}
+
+	if h.runQueuedStart(context.Background(), entry) {
+		t.Fatal("expected the terminal task to be skipped")
+	}
+	if _, exists := h.queuedAtStamps[task.TaskIdentifier]; exists {
+		t.Fatal("queued_at stamp must be cleared when the deferred start is skipped")
+	}
+	if manager.takeCount() != 0 || jobSpawner.spawned() != 0 {
+		t.Fatalf("takes=%d spawns=%d, want 0 and 0", manager.takeCount(), jobSpawner.spawned())
 	}
 }

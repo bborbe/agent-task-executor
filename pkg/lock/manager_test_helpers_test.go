@@ -130,7 +130,7 @@ func newFakeLockHTTPServer() *fakeLockHTTPServer {
 	server := &fakeLockHTTPServer{
 		takeDefault: lockHTTPResponse{
 			status: http.StatusOK,
-			body:   `{"task_id":"t","status":"in_progress","phase":"execution"}`,
+			body:   `{"task_id":"t","lock_id":"lock-1","status":"in_progress","phase":"execution"}`,
 		},
 		checkDefault: lockHTTPResponse{
 			status: http.StatusOK,

@@ -418,10 +418,14 @@ func (m *manager) markReleasePendingLocked(
 	matching bool,
 	record *heldLockRecord,
 ) {
+	pendingValidUntil := validUntil
+	if pendingValidUntil.IsZero() {
+		pendingValidUntil = m.currentDateTime.Now().Time().Add(releasedZeroRetention)
+	}
 	m.pending[lockID] = &pendingRelease{
 		taskID:     taskID,
 		lockID:     lockID,
-		validUntil: validUntil,
+		validUntil: pendingValidUntil,
 	}
 	if matching && record != nil {
 		record.releasePending = true

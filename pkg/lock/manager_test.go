@@ -1098,5 +1098,25 @@ var _ = Describe("Manager", func() {
 			Expect(mgr.ReleaseByID(ctx, "t-1", "lock-L1")).To(Succeed())
 			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1", "lock-L1"}))
 		})
+
+		It("Lock order: a pending release with unknown end is dropped after the retention", func() {
+			server.setRelease(http.StatusServiceUnavailable, `{}`)
+			Expect(mgr.ReleaseByID(ctx, "t-1", "lock-L1")).To(Succeed())
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1"}))
+
+			clock.SetNow(libtime.DateTime(lockTestT0.Add(59 * time.Minute)))
+			Expect(mgr.Tick(ctx)).To(Succeed())
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1", "lock-L1"}))
+
+			clock.SetNow(libtime.DateTime(lockTestT0.Add(61 * time.Minute)))
+			before := snapshotLockResults()
+			Expect(mgr.Tick(ctx)).To(Succeed())
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-L1", "lock-L1"}))
+			_, ok := mgr.Held("t-1")
+			Expect(ok).To(BeFalse())
+			expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+				"expired": 1,
+			})
+		})
 	})
 })

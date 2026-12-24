@@ -120,7 +120,7 @@ Verified facts (do not re-derive):
 - `ROOTDIR=/workspace make precommit` — exits 0.
 - `go test ./pkg/ -v -args -ginkgo.focus='Lock' > /tmp/lockwatcher.out 2>&1; grep -q 'SUCCESS!' /tmp/lockwatcher.out && grep -q 'Ran [1-9]' /tmp/lockwatcher.out`
 - `go test ./pkg/handler/ -v -args -ginkgo.focus='Lock' > /tmp/locklifecycle.out 2>&1; grep -q 'SUCCESS!' /tmp/locklifecycle.out && grep -q 'Ran [1-9]' /tmp/locklifecycle.out`
-- `go test ./pkg/claim/ -v -args -ginkgo.focus='Claim' > /tmp/lockclaim.out 2>&1; grep -q 'SUCCESS!' /tmp/lockclaim.out && grep -q 'Ran [1-9]' /tmp/lockclaim.out` — the existing claim-ref suites pass unchanged.
+- `go test ./pkg/claim/ -v > /tmp/lockclaim.out 2>&1; grep -q 'SUCCESS!' /tmp/lockclaim.out && grep -q 'Ran [1-9]' /tmp/lockclaim.out` — the existing claim-ref suites pass unchanged.
 - `grep -rn 'agent.benjamin-borbe.de/lock-id' pkg/` — the job watcher (or a shared constant it uses) names the lock annotation.
 - `grep -n 'ReleaseTaskLock' pkg/claim_releaser.go` — the seam exists.
 - `grep -n 'ReleaseTaskLock' pkg/handler/claim_lifecycle.go` — the lock-mode implementation exists.

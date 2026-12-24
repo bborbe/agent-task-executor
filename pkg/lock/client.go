@@ -139,8 +139,20 @@ func lockPath(taskID string) string {
 	return "/api/v1/tasks/" + url.PathEscape(taskID) + "/lock"
 }
 
+// validateLockTaskID refuses task ids that url.PathEscape leaves as a path
+// segment resolving elsewhere ("." and "..").
+func validateLockTaskID(ctx context.Context, taskID string) error {
+	if taskID == "." || taskID == ".." {
+		return errors.Wrapf(ctx, ErrLockBadRequest, "invalid task id %q", taskID)
+	}
+	return nil
+}
+
 // Take takes the task-file lock.
 func (c *lockClient) Take(ctx context.Context, taskID string, lock Lock) (*State, error) {
+	if err := validateLockTaskID(ctx, taskID); err != nil {
+		return nil, err
+	}
 	keys := lock.Keys
 	if keys == nil {
 		keys = []string{}
@@ -158,7 +170,17 @@ func (c *lockClient) Take(ctx context.Context, taskID string, lock Lock) (*State
 	}
 	switch status {
 	case http.StatusOK:
-		return decodeState(ctx, raw)
+		state, err := decodeState(ctx, raw)
+		if err != nil {
+			return nil, err
+		}
+		if state.LockID == "" {
+			return nil, errors.Wrapf(
+				ctx, ErrLockUnavailable,
+				"take lock task %s answered 200 without lock_id", taskID,
+			)
+		}
+		return state, nil
 	case http.StatusConflict:
 		return nil, decodeTakeConflict(ctx, raw)
 	case http.StatusUnprocessableEntity, http.StatusBadRequest:
@@ -178,6 +200,9 @@ func (c *lockClient) Take(ctx context.Context, taskID string, lock Lock) (*State
 
 // Check reads the task file's lock and task state.
 func (c *lockClient) Check(ctx context.Context, taskID string) (*State, error) {
+	if err := validateLockTaskID(ctx, taskID); err != nil {
+		return nil, err
+	}
 	status, raw, err := c.doRequest(ctx, http.MethodGet, lockPath(taskID), nil, CheckTimeout)
 	if err != nil {
 		return nil, err
@@ -202,10 +227,13 @@ func (c *lockClient) Check(ctx context.Context, taskID string) (*State, error) {
 
 // Release releases the task-file lock by id.
 func (c *lockClient) Release(ctx context.Context, taskID string, lockID string) error {
+	if err := validateLockTaskID(ctx, taskID); err != nil {
+		return err
+	}
 	path := lockPath(taskID) + "?lock_id=" + url.QueryEscape(lockID)
 	status, raw, err := c.doRequest(ctx, http.MethodDelete, path, nil, TakeTimeout)
 	if err != nil {
-		return err
+		return errors.Wrapf(ctx, err, "release lock task %s lock_id %s", taskID, lockID)
 	}
 	switch status {
 	case http.StatusOK:

@@ -142,7 +142,7 @@ var _ = Describe("Client", func() {
 		})
 
 		It("escapes the task id in the path", func() {
-			server.set(http.StatusOK, `{"task_id":"task/one"}`)
+			server.set(http.StatusOK, `{"task_id":"task/one","lock_id":"lock-1"}`)
 			_, err := client.Take(ctx, "task/one", lock.Lock{ID: "lock-1", ValidUntil: valid})
 			Expect(err).NotTo(HaveOccurred())
 			_, path, _, _, _ := server.request()
@@ -243,7 +243,7 @@ var _ = Describe("Client", func() {
 
 		It("sends no gateway headers when the secret is empty", func() {
 			client = lock.NewClient(server.URL, "", "")
-			server.set(http.StatusOK, `{"task_id":"t-1"}`)
+			server.set(http.StatusOK, `{"task_id":"t-1","lock_id":"lock-1"}`)
 			_, err := client.Take(ctx, "t-1", lock.Lock{ID: "lock-1", ValidUntil: valid})
 			Expect(err).NotTo(HaveOccurred())
 			_, _, _, header, _ := server.request()
@@ -367,6 +367,39 @@ var _ = Describe("Client", func() {
 			err := client.Release(ctx, "t-1", "lock-1")
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).NotTo(ContainSubstring(gatewaySecret))
+		})
+	})
+
+	Context("Lock response and id validation", func() {
+		It("Lock: a 200 take without lock_id is ErrLockUnavailable so the resolution check runs", func() {
+			server.set(http.StatusOK, `{"task_id":"t","status":"in_progress","phase":"execution"}`)
+
+			_, err := client.Take(ctx, "t-1", lock.Lock{ID: "lock-1", ValidUntil: valid})
+
+			Expect(stderrors.Is(err, lock.ErrLockUnavailable)).To(BeTrue())
+		})
+
+		It("Lock: a 200 check without a lock stays valid", func() {
+			server.set(http.StatusOK, `{"task_id":"t","status":"in_progress","phase":"execution"}`)
+
+			state, err := client.Check(ctx, "t-1")
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.LockID).To(BeEmpty())
+		})
+
+		It("Lock: refuses a task id of . or .. without calling the server", func() {
+			for _, taskID := range []string{".", ".."} {
+				_, err := client.Take(ctx, taskID, lock.Lock{ID: "lock-1", ValidUntil: valid})
+				Expect(stderrors.Is(err, lock.ErrLockBadRequest)).To(BeTrue())
+				_, err = client.Check(ctx, taskID)
+				Expect(stderrors.Is(err, lock.ErrLockBadRequest)).To(BeTrue())
+				err = client.Release(ctx, taskID, "lock-1")
+				Expect(stderrors.Is(err, lock.ErrLockBadRequest)).To(BeTrue())
+			}
+			method, path, _, _, _ := server.request()
+			Expect(method).To(BeEmpty())
+			Expect(path).To(BeEmpty())
 		})
 	})
 
