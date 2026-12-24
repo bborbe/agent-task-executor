@@ -165,8 +165,10 @@ func (h *taskEventHandler) SpawnPhase(task lib.Task) string {
 	if !found || scopePhase == "" {
 		return ""
 	}
+	// trigger_scope carries the short ref prefix (triggerScopeRefLen); the task's
+	// ref frontmatter is the full SHA, so compare the prefix.
 	ref, _ := task.Frontmatter.String("ref")
-	if scopeRef != "" && ref != "" && scopeRef != ref {
+	if scopeRef != "" && ref != "" && !strings.HasPrefix(ref, scopeRef) {
 		return ""
 	}
 	return spawnPhase(task)

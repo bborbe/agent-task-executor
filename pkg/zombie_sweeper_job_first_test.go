@@ -240,8 +240,8 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 
 	It("does not call a gone Job lost when the task advanced past the spawned phase with a result", func() {
 		successLookup.SpawnPhaseReturns("planning")
-		task.Frontmatter["ref"] = "abc123"
-		task.Frontmatter["trigger_scope"] = "planning:abc123"
+		task.Frontmatter["ref"] = "abc12345deadbeef000000000000000000000000"
+		task.Frontmatter["trigger_scope"] = "planning:abc12345"
 		task.Frontmatter["phase"] = "done"
 		task.Frontmatter["last_result_status"] = "done"
 		taskStore.Store(taskID, task)
@@ -255,8 +255,8 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 
 	It("still calls a gone Job lost when last_result_status comes with a scope from another ref", func() {
 		successLookup.SpawnPhaseReturns("")
-		task.Frontmatter["ref"] = "newref"
-		task.Frontmatter["trigger_scope"] = "planning:oldref"
+		task.Frontmatter["ref"] = "ffffffffdeadbeef000000000000000000000000"
+		task.Frontmatter["trigger_scope"] = "planning:abc12345"
 		task.Frontmatter["phase"] = "done"
 		task.Frontmatter["last_result_status"] = "done"
 		taskStore.Store(taskID, task)
@@ -272,8 +272,8 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 		// Same phase as the spawn (trigger_scope): the status belongs to an
 		// earlier run, not to this Job.
 		successLookup.SpawnPhaseReturns("planning")
-		task.Frontmatter["ref"] = "abc123"
-		task.Frontmatter["trigger_scope"] = "planning:abc123"
+		task.Frontmatter["ref"] = "abc12345deadbeef000000000000000000000000"
+		task.Frontmatter["trigger_scope"] = "planning:abc12345"
 		task.Frontmatter["phase"] = "planning"
 		task.Frontmatter["last_result_status"] = "done"
 		taskStore.Store(taskID, task)
