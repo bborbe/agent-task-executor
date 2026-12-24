@@ -36,6 +36,11 @@ var (
 	ErrClaimHeld = stderrors.New("claim held")
 	// ErrClaimFree is returned by Read when nothing holds the claim.
 	ErrClaimFree = stderrors.New("claim free")
+	// ErrLeaseUnreadable is returned by Read when the stored lease_until is not
+	// RFC3339. The single-claim route cannot represent such a claim, so a caller
+	// that must still fence it (startup recovery) falls back to the listing,
+	// which returns it with LeaseUnreadable set.
+	ErrLeaseUnreadable = stderrors.New("lease unreadable")
 	// ErrLeaseLost is returned by Renew when the token is no longer current.
 	// The caller must re-acquire rather than retry the renew.
 	ErrLeaseLost = stderrors.New("lease lost")
@@ -720,7 +725,13 @@ func claimFromResponse(
 		// different: a restarting executor must still SEE a claim whose lease
 		// nobody can read, because fencing it is the only way to clear it.
 		if strictLease {
-			return nil, errors.Wrapf(ctx, err, "parse lease_until %q", parsed.LeaseUntil)
+			return nil, errors.Wrapf(
+				ctx,
+				ErrLeaseUnreadable,
+				"parse lease_until %q: %v",
+				parsed.LeaseUntil,
+				err,
+			)
 		}
 		result.LeaseUnreadable = true
 		return result, nil
