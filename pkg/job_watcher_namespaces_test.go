@@ -760,27 +760,46 @@ func assertTerminalPodDetailFollowsJobNamespace(t *testing.T, w *jobWatcher) {
 
 func assertResolveTaskNamespace(t *testing.T, ctx context.Context) {
 	t.Helper()
-	cfgs := []agentv1.Config{
+	cfgStore := NewEventHandlerConfig()
+	for _, cfg := range []agentv1.Config{
 		configFor("a", "agent-a", "ns-a"),
 		configFor("b", "agent-b", "ns-b"),
 		configFor("bad", "agent-bad", "dev"),
-		configFor("dup1", "agent-dup", "ns-a"),
-		configFor("dup2", "agent-dup", "ns-b"),
+	} {
+		if err := cfgStore.OnAdd(ctx, cfg); err != nil {
+			t.Fatalf("add config: %v", err)
+		}
+	}
+	resolver := NewConfigResolver(cfgStore, "dev", "")
+	namespaceFor := func(task lib.Task) libk8s.Namespace {
+		t.Helper()
+		cfg, ok, err := ResolveConfigForTask(ctx, resolver, task)
+		if err != nil || !ok {
+			return ""
+		}
+		namespace, err := ResolveJobNamespace(ctx, "dev", cfg.JobNamespace)
+		if err != nil {
+			return ""
+		}
+		return namespace
 	}
 	taskWithAssignee := func(assignee string) lib.Task {
 		return lib.Task{Frontmatter: lib.TaskFrontmatter{"assignee": assignee}}
 	}
-	if got := resolveTaskNamespace(ctx, "dev", taskWithAssignee("agent-a"), cfgs); got != "ns-a" {
+	if got := namespaceFor(taskWithAssignee("agent-a")); got != "ns-a" {
 		t.Fatalf("agent-a resolves to %q, want ns-a", got)
 	}
-	if got := resolveTaskNamespace(ctx, "dev", taskWithAssignee("nobody"), cfgs); got != "dev" {
-		t.Fatalf("unknown assignee resolves to %q, want dev", got)
+	if got := namespaceFor(taskWithAssignee("nobody")); got != "" {
+		t.Fatalf(
+			"unknown assignee resolves to %q, want no config so the sweeper leaves the Job alone",
+			got,
+		)
 	}
-	if got := resolveTaskNamespace(ctx, "dev", taskWithAssignee("agent-bad"), cfgs); got != "dev" {
-		t.Fatalf("resolution-error fallback resolves to %q, want dev", got)
-	}
-	if got := resolveTaskNamespace(ctx, "dev", taskWithAssignee("agent-dup"), cfgs); got != "ns-a" {
-		t.Fatalf("duplicate assignee resolves to %q, want the first match ns-a", got)
+	if got := namespaceFor(taskWithAssignee("agent-bad")); got != "" {
+		t.Fatalf(
+			"config naming the executor namespace resolves to %q, want no namespace so the sweeper leaves the Job alone",
+			got,
+		)
 	}
 }
 
@@ -795,7 +814,7 @@ func assertSweeperUsesPerTaskLister(
 		"dev",
 		f.taskStore,
 		f.publisher,
-		f.eventHandlerCfg,
+		NewConfigResolver(f.eventHandlerCfg, "dev", ""),
 		f.currentDateTime,
 	)
 	if err := sweeper.SweepOnce(ctx); err != nil {

@@ -95,7 +95,7 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 			"test-ns",
 			taskStore,
 			fakePublisher,
-			eventHandlerConfig,
+			pkg.NewConfigResolver(eventHandlerConfig, "dev", "personal"),
 			currentDateTime,
 			pkg.WithZombieSweeperSuccessLookup(successLookup),
 		)

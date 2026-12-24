@@ -288,31 +288,18 @@ func (h *taskEventHandler) resolveConfigQuiet(
 		// task_type is the remaining identifier, exactly as it is for a
 		// cleared assignee.
 	}
-	taskType := task.Frontmatter.TaskType()
-	if taskType == "" {
-		return nil, nil
-	}
-	rawPreviousAssignee, _ := task.Frontmatter.String("previous_assignee")
-	previousAssignee, err := h.inTypePreviousAssignee(
-		ctx,
-		rawPreviousAssignee,
-		string(taskType),
-	)
+	resolved, ok, err := pkg.ResolveConfigByTaskType(ctx, h.resolver, task)
 	if err != nil {
-		return nil, err
-	}
-	resolved, err := h.resolver.ResolveByTaskType(ctx, string(taskType), previousAssignee)
-	if err != nil {
-		if stderrors.Is(err, pkg.ErrConfigNotFound) {
-			return nil, nil
-		}
 		return nil, errors.Wrapf(
 			ctx,
 			err,
 			"resolve agent config by task_type %s for task %s",
-			taskType,
+			task.Frontmatter.TaskType(),
 			task.TaskIdentifier,
 		)
+	}
+	if !ok {
+		return nil, nil
 	}
 	return &resolved, nil
 }

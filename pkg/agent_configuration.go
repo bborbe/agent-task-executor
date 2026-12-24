@@ -107,6 +107,10 @@ type AgentConfiguration struct {
 	// uses it as the elapsed-time threshold. nil means "use the default
 	// DefaultZombieJobTimeoutSeconds from the CRD types package".
 	ZombieJobTimeoutSeconds *int32
+	// ZombieSweeperIntervalSeconds mirrors ConfigSpec.ZombieSweeperIntervalSeconds:
+	// how often the sweeper ticks. nil means the default
+	// DefaultZombieSweeperIntervalSeconds.
+	ZombieSweeperIntervalSeconds *int32
 	// RunWindow mirrors ConfigSpec.RunWindow. nil means no window: spawns are
 	// admitted at any hour.
 	RunWindow *agentv1.RunWindow

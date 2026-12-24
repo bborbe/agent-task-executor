@@ -9,13 +9,21 @@ import (
 )
 
 type FakeConfigResolver struct {
+	ConfigsStub        func(context.Context) ([]pkg.AgentConfiguration, error)
+	configsMutex       sync.RWMutex
+	configsArgsForCall []FakeConfigResolverConfigsArgs
+	configsReturns     struct {
+		result1 []pkg.AgentConfiguration
+		result2 error
+	}
+	configsReturnsOnCall map[int]struct {
+		result1 []pkg.AgentConfiguration
+		result2 error
+	}
 	ResolveStub        func(context.Context, string) (pkg.AgentConfiguration, error)
 	resolveMutex       sync.RWMutex
-	resolveArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-	}
-	resolveReturns struct {
+	resolveArgsForCall []FakeConfigResolverResolveArgs
+	resolveReturns     struct {
 		result1 pkg.AgentConfiguration
 		result2 error
 	}
@@ -25,12 +33,8 @@ type FakeConfigResolver struct {
 	}
 	ResolveByTaskTypeStub        func(context.Context, string, string) (pkg.AgentConfiguration, error)
 	resolveByTaskTypeMutex       sync.RWMutex
-	resolveByTaskTypeArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}
-	resolveByTaskTypeReturns struct {
+	resolveByTaskTypeArgsForCall []FakeConfigResolverResolveByTaskTypeArgs
+	resolveByTaskTypeReturns     struct {
 		result1 pkg.AgentConfiguration
 		result2 error
 	}
@@ -39,16 +43,102 @@ type FakeConfigResolver struct {
 		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeConfigResolverConfigsArgs holds the arguments of one call to Configs.
+type FakeConfigResolverConfigsArgs struct {
+	Arg1 context.Context
+}
+
+// FakeConfigResolverResolveArgs holds the arguments of one call to Resolve.
+type FakeConfigResolverResolveArgs struct {
+	Arg1 context.Context
+	Arg2 string
+}
+
+// FakeConfigResolverResolveByTaskTypeArgs holds the arguments of one call to ResolveByTaskType.
+type FakeConfigResolverResolveByTaskTypeArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+}
+
+func (fake *FakeConfigResolver) Configs(arg1 context.Context) ([]pkg.AgentConfiguration, error) {
+	fake.configsMutex.Lock()
+	ret, specificReturn := fake.configsReturnsOnCall[len(fake.configsArgsForCall)]
+	fake.configsArgsForCall = append(fake.configsArgsForCall, FakeConfigResolverConfigsArgs{arg1})
+	stub := fake.ConfigsStub
+	fakeReturns := fake.configsReturns
+	fake.recordInvocation("Configs", []interface{}{arg1})
+	fake.configsMutex.Unlock()
+	if stub != nil {
+		return stub(arg1)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeConfigResolver) ConfigsCallCount() int {
+	fake.configsMutex.RLock()
+	defer fake.configsMutex.RUnlock()
+	return len(fake.configsArgsForCall)
+}
+
+func (fake *FakeConfigResolver) ConfigsCalls(stub func(context.Context) ([]pkg.AgentConfiguration, error)) {
+	fake.configsMutex.Lock()
+	defer fake.configsMutex.Unlock()
+	fake.ConfigsStub = stub
+}
+
+func (fake *FakeConfigResolver) ConfigsArgsForCall(i int) context.Context {
+	fake.configsMutex.RLock()
+	defer fake.configsMutex.RUnlock()
+	argsForCall := fake.configsArgsForCall[i]
+	return argsForCall.Arg1
+}
+
+func (fake *FakeConfigResolver) ConfigsArgs() []FakeConfigResolverConfigsArgs {
+	fake.configsMutex.RLock()
+	defer fake.configsMutex.RUnlock()
+	args := make([]FakeConfigResolverConfigsArgs, len(fake.configsArgsForCall))
+	copy(args, fake.configsArgsForCall)
+	return args
+}
+
+func (fake *FakeConfigResolver) ConfigsReturns(result1 []pkg.AgentConfiguration, result2 error) {
+	fake.configsMutex.Lock()
+	defer fake.configsMutex.Unlock()
+	fake.ConfigsStub = nil
+	fake.configsReturns = struct {
+		result1 []pkg.AgentConfiguration
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeConfigResolver) ConfigsReturnsOnCall(i int, result1 []pkg.AgentConfiguration, result2 error) {
+	fake.configsMutex.Lock()
+	defer fake.configsMutex.Unlock()
+	fake.ConfigsStub = nil
+	if fake.configsReturnsOnCall == nil {
+		fake.configsReturnsOnCall = make(map[int]struct {
+			result1 []pkg.AgentConfiguration
+			result2 error
+		})
+	}
+	fake.configsReturnsOnCall[i] = struct {
+		result1 []pkg.AgentConfiguration
+		result2 error
+	}{result1, result2}
 }
 
 func (fake *FakeConfigResolver) Resolve(arg1 context.Context, arg2 string) (pkg.AgentConfiguration, error) {
 	fake.resolveMutex.Lock()
 	ret, specificReturn := fake.resolveReturnsOnCall[len(fake.resolveArgsForCall)]
-	fake.resolveArgsForCall = append(fake.resolveArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-	}{arg1, arg2})
+	fake.resolveArgsForCall = append(fake.resolveArgsForCall, FakeConfigResolverResolveArgs{arg1, arg2})
 	stub := fake.ResolveStub
 	fakeReturns := fake.resolveReturns
 	fake.recordInvocation("Resolve", []interface{}{arg1, arg2})
@@ -78,7 +168,15 @@ func (fake *FakeConfigResolver) ResolveArgsForCall(i int) (context.Context, stri
 	fake.resolveMutex.RLock()
 	defer fake.resolveMutex.RUnlock()
 	argsForCall := fake.resolveArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeConfigResolver) ResolveArgs() []FakeConfigResolverResolveArgs {
+	fake.resolveMutex.RLock()
+	defer fake.resolveMutex.RUnlock()
+	args := make([]FakeConfigResolverResolveArgs, len(fake.resolveArgsForCall))
+	copy(args, fake.resolveArgsForCall)
+	return args
 }
 
 func (fake *FakeConfigResolver) ResolveReturns(result1 pkg.AgentConfiguration, result2 error) {
@@ -110,11 +208,7 @@ func (fake *FakeConfigResolver) ResolveReturnsOnCall(i int, result1 pkg.AgentCon
 func (fake *FakeConfigResolver) ResolveByTaskType(arg1 context.Context, arg2 string, arg3 string) (pkg.AgentConfiguration, error) {
 	fake.resolveByTaskTypeMutex.Lock()
 	ret, specificReturn := fake.resolveByTaskTypeReturnsOnCall[len(fake.resolveByTaskTypeArgsForCall)]
-	fake.resolveByTaskTypeArgsForCall = append(fake.resolveByTaskTypeArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}{arg1, arg2, arg3})
+	fake.resolveByTaskTypeArgsForCall = append(fake.resolveByTaskTypeArgsForCall, FakeConfigResolverResolveByTaskTypeArgs{arg1, arg2, arg3})
 	stub := fake.ResolveByTaskTypeStub
 	fakeReturns := fake.resolveByTaskTypeReturns
 	fake.recordInvocation("ResolveByTaskType", []interface{}{arg1, arg2, arg3})
@@ -144,7 +238,15 @@ func (fake *FakeConfigResolver) ResolveByTaskTypeArgsForCall(i int) (context.Con
 	fake.resolveByTaskTypeMutex.RLock()
 	defer fake.resolveByTaskTypeMutex.RUnlock()
 	argsForCall := fake.resolveByTaskTypeArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeConfigResolver) ResolveByTaskTypeArgs() []FakeConfigResolverResolveByTaskTypeArgs {
+	fake.resolveByTaskTypeMutex.RLock()
+	defer fake.resolveByTaskTypeMutex.RUnlock()
+	args := make([]FakeConfigResolverResolveByTaskTypeArgs, len(fake.resolveByTaskTypeArgsForCall))
+	copy(args, fake.resolveByTaskTypeArgsForCall)
+	return args
 }
 
 func (fake *FakeConfigResolver) ResolveByTaskTypeReturns(result1 pkg.AgentConfiguration, result2 error) {
@@ -183,9 +285,18 @@ func (fake *FakeConfigResolver) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeConfigResolver) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeConfigResolver) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}
