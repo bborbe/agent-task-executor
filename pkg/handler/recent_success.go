@@ -113,11 +113,40 @@ func (h *taskEventHandler) recentlySucceeded(ctx context.Context, task lib.Task)
 	return true
 }
 
-// LastSuccess implements pkg.SuccessLookup: the task's latest successful Job at
-// the phase its Job was spawned for (spawnPhase), from memory and the shared
-// success store.
+// LastSuccess implements pkg.SuccessLookup: the task's latest successful Job
+// across every phase, from memory and the shared success store. The zombie
+// sweeper compares the completion time with the current Job's start time, so
+// the record it needs is the latest one regardless of phase: the task snapshot's
+// trigger_scope can be stale by one spawn.
 func (h *taskEventHandler) LastSuccess(ctx context.Context, task lib.Task) (pkg.SucceededJob, bool) {
-	return h.lastSuccess(ctx, task, spawnPhase(task))
+	memory, hasMemory := h.taskStore.LastSucceeded(task.TaskIdentifier)
+	var shared pkg.SucceededJob
+	hasShared := false
+	if store := h.successStore(); store != nil {
+		phase, at, ok, err := store.Latest(ctx, string(task.TaskIdentifier))
+		if err != nil {
+			glog.Warningf(
+				"event=success_record_latest_failed task=%s error=%v",
+				task.TaskIdentifier,
+				err,
+			)
+		} else if ok {
+			shared = pkg.SucceededJob{Phase: phase, CompletedAt: at.Time()}
+			hasShared = true
+		}
+	}
+	switch {
+	case hasMemory && hasShared:
+		if shared.CompletedAt.After(memory.CompletedAt) {
+			return shared, true
+		}
+		return memory, true
+	case hasShared:
+		return shared, true
+	case hasMemory:
+		return memory, true
+	}
+	return pkg.SucceededJob{}, false
 }
 
 // SpawnPhase implements pkg.SuccessLookup: the phase the task's current Job was

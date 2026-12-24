@@ -6,6 +6,7 @@ package pkg
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	lib "github.com/bborbe/agent"
@@ -246,7 +247,7 @@ func (s *zombieSweeper) sweepTask(
 
 	// The Job is really gone. A gone Job whose run already has a result is a
 	// finished run, not a lost watch: converge the record and do not publish.
-	if s.jobEndedWithResult(ctx, task, taskID, jobName) {
+	if s.jobEndedWithResult(ctx, task, taskID, jobName, jobStartedAt) {
 		return
 	}
 
@@ -324,20 +325,19 @@ func (s *zombieSweeper) jobEndedWithResult(
 	task lib.Task,
 	taskID lib.TaskIdentifier,
 	jobName string,
+	jobStartedAt time.Time,
 ) bool {
-	spawnPhase := taskPhaseString(task)
-	if s.successLookup != nil {
-		spawnPhase = s.successLookup.SpawnPhase(task)
-	}
-	// Only a success recorded for the phase this Job was spawned for is this
-	// run's outcome; an earlier run's success at another phase must not suppress
-	// executor_watch_lost for a Job that was really lost.
-	if succeeded, ok := s.taskStore.LastSucceeded(taskID); ok && succeeded.Phase == spawnPhase {
+	// A success recorded for THIS run: its completion is at or after the Job's
+	// start. The task snapshot's trigger_scope can be stale by one spawn, so the
+	// phase is not trusted to decide this; the completion time is.
+	if succeeded, ok := s.taskStore.LastSucceeded(taskID); ok &&
+		!succeeded.CompletedAt.Before(jobStartedAt) {
 		s.clearCurrentJob(ctx, task, taskID, jobName)
 		return true
 	}
 	if s.successLookup != nil {
-		if _, ok := s.successLookup.LastSuccess(ctx, task); ok {
+		if succeeded, ok := s.successLookup.LastSuccess(ctx, task); ok &&
+			!succeeded.CompletedAt.Before(jobStartedAt) {
 			s.clearCurrentJob(ctx, task, taskID, jobName)
 			return true
 		}
@@ -360,12 +360,25 @@ func (s *zombieSweeper) jobEndedWithResult(
 // phaseAdvanced reports whether the task's phase moved past the phase its Job
 // was spawned for — the sign that the agent delivered a result for this run.
 // The spawn phase comes from the handler's spawnPhase (trigger_scope), so the
-// sweeper keeps no second copy of that rule.
+// sweeper keeps no second copy of that rule. A scope recorded for another ref
+// is stale by one spawn and says nothing about this run, so it returns false.
 func (s *zombieSweeper) phaseAdvanced(task lib.Task) bool {
 	if s.successLookup == nil {
 		return false
 	}
-	return taskPhaseString(task) != s.successLookup.SpawnPhase(task)
+	scope, ok := task.Frontmatter.String("trigger_scope")
+	if !ok || scope == "" {
+		return false
+	}
+	scopePhase, scopeRef, found := strings.Cut(scope, ":")
+	if !found || scopePhase == "" {
+		return false
+	}
+	ref, _ := task.Frontmatter.String("ref")
+	if scopeRef != "" && ref != "" && scopeRef != ref {
+		return false
+	}
+	return taskPhaseString(task) != scopePhase
 }
 
 // taskPhaseString returns the task's current phase, or "" when it carries none.
