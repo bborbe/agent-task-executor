@@ -6,6 +6,7 @@ package pkg
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	lib "github.com/bborbe/agent"
@@ -73,12 +74,17 @@ func WithZombieSweeperSuccessLookup(lookup SuccessLookup) ZombieSweeperOption {
 // extracting a lister at wiring time would capture nil. SweepOnce resolves each
 // task's lister from the namespace its Job lives in and skips only that task
 // when the namespace's cache is not yet ready.
+//
+// The ConfigResolver is the spawn path's resolver: the sweeper resolves each
+// task's Config through ResolveConfigForTask, so it reads the same Config — and
+// the same jobNamespace — the spawn path used to create the Job. It also reads
+// its tick interval from the resolver's Configs.
 func NewZombieSweeper(
 	jobWatcher JobWatcher,
 	namespace libk8s.Namespace,
 	taskStore *TaskStore,
 	publisher ResultPublisher,
-	configProvider EventHandlerConfig,
+	resolver ConfigResolver,
 	currentDateTime libtime.CurrentDateTimeGetter,
 	opts ...ZombieSweeperOption,
 ) ZombieSweeper {
@@ -87,7 +93,7 @@ func NewZombieSweeper(
 		namespace:       namespace,
 		taskStore:       taskStore,
 		publisher:       publisher,
-		configProvider:  configProvider,
+		resolver:        resolver,
 		currentDateTime: currentDateTime,
 	}
 	for _, opt := range opts {
@@ -101,9 +107,21 @@ type zombieSweeper struct {
 	namespace       libk8s.Namespace
 	taskStore       *TaskStore
 	publisher       ResultPublisher
-	configProvider  EventHandlerConfig
+	resolver        ConfigResolver
 	currentDateTime libtime.CurrentDateTimeGetter
 	successLookup   SuccessLookup
+
+	mu             sync.Mutex
+	published      map[lib.TaskIdentifier]publishedFailure
+	noConfigWarned map[lib.TaskIdentifier]string
+}
+
+// publishedFailure is the last result the sweeper published for a task's Job.
+// A given result is published once per Job: repeated sweeps over the same
+// snapshot must not rewrite the task record every tick.
+type publishedFailure struct {
+	jobName string
+	reason  ZombieReason
 }
 
 const (
@@ -167,16 +185,69 @@ func (s *zombieSweeper) Run(ctx context.Context) error {
 func (s *zombieSweeper) SweepOnce(ctx context.Context) error {
 	snapshot := s.taskStore.Snapshot()
 	now := s.currentDateTime.Now().Time()
-	// Fetch configs ONCE per tick — used by taskDeadline() for every task in
-	// the snapshot. Avoids N calls into the provider per sweep.
-	cfgs, err := s.configProvider.Get(ctx)
-	if err != nil {
-		return errors.Wrapf(ctx, err, "list configs")
-	}
+	s.pruneState(snapshot)
 	for taskID, task := range snapshot {
-		s.sweepTask(ctx, taskID, task, cfgs, now)
+		s.sweepTask(ctx, taskID, task, now)
 	}
 	return nil
+}
+
+// sweepTarget is what the sweeper needs about a task's Job: the namespace the
+// spawn path created it in, its Config's deadline, and the elapsed time.
+type sweepTarget struct {
+	namespace libk8s.Namespace
+	deadline  time.Duration
+	elapsed   time.Duration
+}
+
+// resolveSweepTarget resolves the Config the spawn path used for the task —
+// assignee, else task_type with previous_assignee — and from it the Job's
+// namespace and deadline. It reports false when the task is left alone: no
+// Config matches, the Config's namespace is unusable, or the Job is inside the
+// grace floor. A task no Config matches must not be classified from an empty
+// namespace: an unresolved namespace lists zero pods and would publish a false
+// executor_watch_lost.
+func (s *zombieSweeper) resolveSweepTarget(
+	ctx context.Context,
+	taskID lib.TaskIdentifier,
+	task lib.Task,
+	jobName string,
+	jobStartedAt, now time.Time,
+) (sweepTarget, bool) {
+	cfg, ok, err := ResolveConfigForTask(ctx, s.resolver, task)
+	if err != nil {
+		glog.Errorf(
+			"zombie sweeper: resolve config for task %s (job %s): %v",
+			taskID, jobName, err,
+		)
+		return sweepTarget{}, false
+	}
+	if !ok {
+		s.warnNoConfig(taskID, jobName, task)
+		return sweepTarget{}, false
+	}
+	deadline := time.Duration(cfg.EffectiveZombieJobTimeoutSeconds()) * time.Second
+	elapsed := now.Sub(jobStartedAt)
+	// A pod younger than the grace window cannot be classified unschedulable,
+	// so skip the namespace resolution and the pod read for it. The floor is
+	// clamped to the task's own deadline so a Config with a deadline shorter
+	// than the grace window keeps its configured detection latency.
+	floor := podNotScheduledGraceWindow
+	if deadline < floor {
+		floor = deadline
+	}
+	if elapsed < floor {
+		return sweepTarget{}, false
+	}
+	namespace, err := ResolveJobNamespace(ctx, s.namespace, cfg.JobNamespace)
+	if err != nil {
+		glog.Errorf(
+			"zombie sweeper: task %s job namespace for config %s: %v; leaving job %s alone",
+			taskID, cfg.Assignee, err, jobName,
+		)
+		return sweepTarget{}, false
+	}
+	return sweepTarget{namespace: namespace, deadline: deadline, elapsed: elapsed}, true
 }
 
 // sweepTask decides whether one task is a zombie and publishes its failure.
@@ -187,7 +258,6 @@ func (s *zombieSweeper) sweepTask(
 	ctx context.Context,
 	taskID lib.TaskIdentifier,
 	task lib.Task,
-	cfgs []agentv1.Config,
 	now time.Time,
 ) {
 	jobName := task.Frontmatter.CurrentJob()
@@ -203,20 +273,11 @@ func (s *zombieSweeper) sweepTask(
 		)
 		return
 	}
-	deadline := s.taskDeadline(task, cfgs)
-	elapsed := now.Sub(jobStartedAt)
-	// A pod younger than the grace window cannot be classified unschedulable,
-	// so skip the namespace resolution and the pod read for it. The floor is
-	// clamped to the task's own deadline so a Config with a deadline shorter
-	// than the grace window keeps its configured detection latency.
-	floor := podNotScheduledGraceWindow
-	if deadline < floor {
-		floor = deadline
-	}
-	if elapsed < floor {
+	target, ok := s.resolveSweepTarget(ctx, taskID, task, jobName, jobStartedAt, now)
+	if !ok {
 		return
 	}
-	namespace := resolveTaskNamespace(ctx, s.namespace, task, cfgs)
+	namespace, elapsed, deadline := target.namespace, target.elapsed, target.deadline
 
 	// A Job already waiting in the job-end queue is not lost: the workers are
 	// about to handle it.
@@ -427,7 +488,10 @@ func (s *zombieSweeper) clearCurrentJob(
 	s.taskStore.DeleteIfCurrentJob(taskID, jobName)
 }
 
-// publishFailure publishes a zombie failure for one task.
+// publishFailure publishes a zombie failure for one task, at most once for a
+// given (Job, reason). A failed publish is not marked, so the next sweep
+// retries it; a successful one is, so repeated sweeps over the same snapshot do
+// not rewrite the task record every tick.
 func (s *zombieSweeper) publishFailure(
 	ctx context.Context,
 	taskID lib.TaskIdentifier,
@@ -436,8 +500,12 @@ func (s *zombieSweeper) publishFailure(
 	reason ZombieReason,
 	elapsed time.Duration,
 ) {
+	if !s.beginPublish(taskID, jobName, reason) {
+		return
+	}
 	// No pod: the sweeper writes no log tail, and the arm no longer needs one.
 	if err := s.publisher.PublishFailure(ctx, task, jobName, reason.String(), nil); err != nil {
+		s.abortPublish(taskID, jobName, reason)
 		glog.Errorf(
 			"zombie sweeper: publish failure for task %s (job %s reason %s): %v",
 			taskID, jobName, reason, err,
@@ -450,54 +518,92 @@ func (s *zombieSweeper) publishFailure(
 	)
 }
 
-// resolveTaskNamespace returns the namespace the task's Job lives in. It uses
-// the first Config whose assignee matches the task, preserving the existing
-// tie-break when several Configs share an assignee. A task whose assignee
-// matches no Config, or whose matching Config has an unresolvable
-// jobNamespace, falls back to the executor namespace — today's behaviour.
-func resolveTaskNamespace(
-	ctx context.Context,
-	executorNamespace libk8s.Namespace,
-	task lib.Task,
-	cfgs []agentv1.Config,
-) libk8s.Namespace {
-	assignee := task.Frontmatter.Assignee().String()
-	for _, cfg := range cfgs {
-		if cfg.Spec.Assignee != assignee {
-			continue
-		}
-		namespace, err := ResolveJobNamespace(ctx, executorNamespace, cfg.Spec.JobNamespace)
-		if err != nil {
-			glog.Errorf(
-				"zombie sweeper: config %s: %v; falling back to executor namespace",
-				cfg.Name,
-				err,
-			)
-			return executorNamespace
-		}
-		return namespace
+// beginPublish reports whether this (task, Job, reason) has not been published
+// yet, recording it as published when it has not.
+func (s *zombieSweeper) beginPublish(
+	taskID lib.TaskIdentifier,
+	jobName string,
+	reason ZombieReason,
+) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.published == nil {
+		s.published = make(map[lib.TaskIdentifier]publishedFailure)
 	}
-	return executorNamespace
+	if prev, ok := s.published[taskID]; ok && prev.jobName == jobName && prev.reason == reason {
+		return false
+	}
+	s.published[taskID] = publishedFailure{jobName: jobName, reason: reason}
+	return true
 }
 
-func (s *zombieSweeper) taskDeadline(task lib.Task, cfgs []agentv1.Config) time.Duration {
-	assignee := task.Frontmatter.Assignee().String()
-	for _, cfg := range cfgs {
-		if cfg.Spec.Assignee == assignee && cfg.Spec.ZombieJobTimeoutSeconds != nil {
-			return time.Duration(*cfg.Spec.ZombieJobTimeoutSeconds) * time.Second
+// abortPublish clears the published mark after a failed publish so the next
+// sweep retries it.
+func (s *zombieSweeper) abortPublish(
+	taskID lib.TaskIdentifier,
+	jobName string,
+	reason ZombieReason,
+) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if prev, ok := s.published[taskID]; ok && prev.jobName == jobName && prev.reason == reason {
+		delete(s.published, taskID)
+	}
+}
+
+// warnNoConfig logs, once per Job, that no Config matches a task the sweeper
+// therefore leaves alone.
+func (s *zombieSweeper) warnNoConfig(
+	taskID lib.TaskIdentifier,
+	jobName string,
+	task lib.Task,
+) {
+	s.mu.Lock()
+	if s.noConfigWarned == nil {
+		s.noConfigWarned = make(map[lib.TaskIdentifier]string)
+	}
+	changed := s.noConfigWarned[taskID] != jobName
+	if changed {
+		s.noConfigWarned[taskID] = jobName
+	}
+	s.mu.Unlock()
+	if !changed {
+		return
+	}
+	glog.Warningf(
+		"zombie sweeper: task %s: no agent config matches assignee=%q task_type=%q; leaving job %s alone",
+		taskID,
+		string(task.Frontmatter.Assignee()),
+		string(task.Frontmatter.TaskType()),
+		jobName,
+	)
+}
+
+// pruneState drops the published and no-config marks of tasks no longer in the
+// store snapshot, so the maps stay bounded by the tasks the sweeper sees.
+func (s *zombieSweeper) pruneState(snapshot map[lib.TaskIdentifier]lib.Task) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for taskID := range s.published {
+		if _, ok := snapshot[taskID]; !ok {
+			delete(s.published, taskID)
 		}
 	}
-	return time.Duration(agentv1.DefaultZombieJobTimeoutSeconds) * time.Second
+	for taskID := range s.noConfigWarned {
+		if _, ok := snapshot[taskID]; !ok {
+			delete(s.noConfigWarned, taskID)
+		}
+	}
 }
 
 func (s *zombieSweeper) resolveSweeperInterval(ctx context.Context) (time.Duration, error) {
-	cfgs, err := s.configProvider.Get(ctx)
+	cfgs, err := s.resolver.Configs(ctx)
 	if err != nil {
 		return 0, errors.Wrapf(ctx, err, "list configs")
 	}
 	for _, cfg := range cfgs {
-		if cfg.Spec.ZombieSweeperIntervalSeconds != nil {
-			return time.Duration(*cfg.Spec.ZombieSweeperIntervalSeconds) * time.Second, nil
+		if cfg.ZombieSweeperIntervalSeconds != nil {
+			return time.Duration(*cfg.ZombieSweeperIntervalSeconds) * time.Second, nil
 		}
 	}
 	return time.Duration(agentv1.DefaultZombieSweeperIntervalSeconds) * time.Second, nil
