@@ -40,10 +40,12 @@ type ZombieSweeper interface {
 	SweepOnce(ctx context.Context) error
 }
 
-// SuccessLookup answers whether a task has a recorded successful Job for its
-// current phase, from memory and the shared success store. It is what the
-// sweeper consults when a Job is already gone: a gone Job with a success record
-// is a finished run, not a lost watch.
+//counterfeiter:generate -o ../mocks/success_lookup.go --fake-name FakeSuccessLookup . SuccessLookup
+
+// SuccessLookup answers whether a task has a recorded successful Job for the
+// phase its Job was spawned for, from memory and the shared success store. It
+// is what the sweeper consults when a Job is already gone: a gone Job with a
+// success record for this run's phase is a finished run, not a lost watch.
 type SuccessLookup interface {
 	LastSuccess(ctx context.Context, task lib.Task) (SucceededJob, bool)
 	// SpawnPhase returns the phase the task's current Job was spawned for,
@@ -323,7 +325,14 @@ func (s *zombieSweeper) jobEndedWithResult(
 	taskID lib.TaskIdentifier,
 	jobName string,
 ) bool {
-	if _, ok := s.taskStore.LastSucceeded(taskID); ok {
+	spawnPhase := taskPhaseString(task)
+	if s.successLookup != nil {
+		spawnPhase = s.successLookup.SpawnPhase(task)
+	}
+	// Only a success recorded for the phase this Job was spawned for is this
+	// run's outcome; an earlier run's success at another phase must not suppress
+	// executor_watch_lost for a Job that was really lost.
+	if succeeded, ok := s.taskStore.LastSucceeded(taskID); ok && succeeded.Phase == spawnPhase {
 		s.clearCurrentJob(ctx, task, taskID, jobName)
 		return true
 	}
