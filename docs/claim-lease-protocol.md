@@ -298,10 +298,13 @@ exist, which is the defect the field is meant to catch.
   every holder that has not spawned, carries none. A reader treats absent as "no
   Job was started", never as a read failure.
 - **Not part of the recovery identity.** Lost-response recovery recognises its
-  own write by the holder matching this cluster; the marker cannot destabilise
-  that. A `MarkSpawned` write whose response was lost is covered by the same
-  read-back: when the listed claim is still this holder's with a new token, the
-  listed token and lease are adopted and the marker is recorded.
+  own write by the holder matching this cluster, the claim's task id equal to
+  the claimant this call sent, a lease ending about now + `LeaseDuration`, and —
+  when the key held a claim before the call — a lease token different from the
+  prior one; the marker cannot destabilise that. A `MarkSpawned` write whose
+  response was lost is covered by the same read-back: when the listed claim is
+  still this holder's with a new token, the listed token and lease are adopted
+  and the marker is recorded.
 
 ## Claim state machine
 
@@ -316,8 +319,16 @@ claimed → held → renewed / recovered / lost / fenced / released
 - `renewed`: a renew compare-and-swap succeeded and a new sha was adopted.
 - `recovered`: a write that failed on the wire — or a renew that returned `409`
   or timed out — was read back and found to be the manager's own: the listed
-  holder matches this cluster, and for a primary renew the listed token differs
-  from the held one.
+  holder matches this cluster, the listed task id is the claimant this call
+  sent, the listed lease ends about now + `LeaseDuration` (within
+  `recoveryLeaseSkew`), and — when the key held a claim before the call — the
+  listed token differs from the prior one and its lease is later. The skew is
+  `RequestTimeout` + `ReadBackTimeout` + 20 s: the server stamps `lease_until`
+  at write time and the read-back runs after the write call returned, so the
+  write may have taken up to `RequestTimeout` and the read-back up to
+  `ReadBackTimeout` before the lease is compared, plus server clock skew. A
+  read-back with another run's task id, the same token or an older lease is the
+  claim that was already there, not this call's write, and counts as `error`.
 - `renew_failed` on a `409`: a `409` on the holder's own renew is not proof of a
   takeover — a git-rest conflict while the claim still names this holder answers
   `409` too. Both the primary and the secondary renew re-read the claim before
@@ -619,6 +630,16 @@ that says "this park already went out" must be shared too. The per-pod map
 On start the manager lists `claims/` and keeps only entries whose `cluster`
 equals its own name. The listed refs are grouped by task id, so a repository key
 and a per-pull-request key belonging to the same task are recovered together.
+The listing is a snapshot read once, and the walk over it can take tens of
+minutes, so before either branch acts on a claim (fence or adopt/release) the
+claim is read again through the listing and left alone when it is gone or
+carries a different lease token; a failed re-read is returned so the start-up
+recovery retries. The re-read is the listing view, not a single-claim read: a
+single-claim read refuses a claim whose `lease_until` cannot be parsed, while
+the listing returns it as `LeaseUnreadable` — a claim nobody can read a lease
+from must still be fenceable, not unfenceable. The takeover pre-check reads
+through the same view, so an unparseable `lease_until` reaches the refusal and
+is answered with `ErrLeaseNotExpired` instead of a read error.
 For each group:
 
 - A claim inside the fence window (`now > lease_until − 70 s`, i.e.
