@@ -500,6 +500,7 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		taskStore,
 		resultPublisher,
 		eventHandlerConfig,
+		taskEventHandler,
 		currentDateTimeGetter,
 	)
 

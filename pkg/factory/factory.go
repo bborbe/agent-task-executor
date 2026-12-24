@@ -135,6 +135,7 @@ func CreateZombieSweeper(
 	taskStore *pkg.TaskStore,
 	publisher pkg.ResultPublisher,
 	configProvider pkg.EventHandlerConfig,
+	successLookup pkg.SuccessLookup,
 	currentDateTime libtime.CurrentDateTimeGetter,
 ) pkg.ZombieSweeper {
 	return pkg.NewZombieSweeper(
@@ -144,6 +145,7 @@ func CreateZombieSweeper(
 		publisher,
 		configProvider,
 		currentDateTime,
+		pkg.WithZombieSweeperSuccessLookup(successLookup),
 	)
 }
 

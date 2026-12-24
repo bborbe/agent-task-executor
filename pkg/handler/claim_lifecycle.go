@@ -22,6 +22,10 @@ import (
 type ClaimLifecycleEventHandler interface {
 	TaskEventHandler
 	pkg.ClaimReleaser
+	// SuccessLookup answers whether a task has a recorded successful Job for its
+	// current phase, from memory and the shared success store. The zombie
+	// sweeper consults it when a Job is already gone.
+	pkg.SuccessLookup
 	// ClaimLeaseManager returns this executor's lease manager, or nil in claim
 	// mode off, where no manager is constructed.
 	ClaimLeaseManager(ctx context.Context) (claim.LeaseManager, error)
