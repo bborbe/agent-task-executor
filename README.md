@@ -71,6 +71,7 @@ rebuilds the view.
 | `RECONCILE_INTERVAL` | `60s` | Interval between reconcile passes. |
 | `RECONCILE_PASS_TIMEOUT` | `45s` | Deadline for one reconcile pass. |
 | `CLAIM_MODE` | `off` | Claim dispatch mode: `off` (no claim client constructed and no secret read, today's behaviour), `shadow` (claims, never blocks), `on` (a held claim is a precondition of the Job). Any other value stops the process at startup. |
+| `LOCK_ENABLED` | `false` | When `true`, the executor gates spawns with the task-file lock through vault-api instead of the claim-ref path, and `CLUSTER` is required at startup. Default `false` leaves the claim-ref path unchanged. See `docs/lock.md`. |
 | `GITREST_URL` | — | git-rest HTTP API base URL the claim ref client writes leased claim refs through. Required when `CLAIM_MODE` is `shadow` or `on` (startup fails without it); unused in `off`. This is the claim transport only — task state is read from the in-memory task view, never from git-rest. |
 | `GITREST_GATEWAY_SECRET` | — | **NAME** of the K8s Secret carrying the git-rest gateway secret (data key `gateway-secret`), never the secret value. Read only when `CLAIM_MODE` is `shadow` or `on`; empty disables gateway auth. |
 

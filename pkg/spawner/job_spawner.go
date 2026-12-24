@@ -58,13 +58,13 @@ type LockInfo struct {
 	DeadlineSeconds int64
 }
 
-// Lock annotation keys stamped onto a Job created under lock mode. They are
-// literal because the job watcher (prompt 077) reads the same strings.
+// Lock annotation keys stamped onto a Job created under lock mode. They alias
+// the shared constants in pkg so the job watcher reads the same strings.
 const (
-	LockIDAnnotationKey         = "agent.benjamin-borbe.de/lock-id"
-	LockValidUntilAnnotationKey = "agent.benjamin-borbe.de/lock-valid-until"
-	LockTakeStatusAnnotationKey = "agent.benjamin-borbe.de/lock-take-status"
-	LockTakePhaseAnnotationKey  = "agent.benjamin-borbe.de/lock-take-phase"
+	LockIDAnnotationKey         = pkg.LockIDAnnotationKey
+	LockValidUntilAnnotationKey = pkg.LockValidUntilAnnotationKey
+	LockTakeStatusAnnotationKey = pkg.LockTakeStatusAnnotationKey
+	LockTakePhaseAnnotationKey  = pkg.LockTakePhaseAnnotationKey
 )
 
 // Lock environment variable names stamped onto a Job created under lock mode.

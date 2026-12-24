@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [028-task-file-lock-release-and-docs]
+summary: Added the 20+20 run TestLockRace against an atomic lock server and documented the task-file lock in docs/lock.md, README.md, docs/claim-lease-protocol.md and CHANGELOG.md.
+execution_id: ece40861-71ae-5d8a-93f4-4fe6481190f6-exec-078-spec-027-race-test-and-docs
+dark-factory-version: dev
 created: "2026-12-24T00:20:00Z"
 queued: "2026-12-24T08:48:15Z"
+started: "2026-12-24T14:15:25Z"
+completed: "2026-12-24T14:24:23Z"
 ---
 
 # Prove the lock race and document the task-file lock

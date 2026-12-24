@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [028-task-file-lock-release-and-docs]
+summary: Wired the task-file lock release from a terminal Job's four annotations through ClaimReleaser.ReleaseTaskLock and Manager.ReleaseFromJob, leaving the claim release path unchanged when the lock is off.
+execution_id: ece40861-71ae-5d8a-93f4-4fe6481190f6-exec-077-spec-027-release-from-job
+dark-factory-version: dev
 created: "2026-12-24T00:20:00Z"
 queued: "2026-12-24T08:48:07Z"
+started: "2026-12-24T14:01:09Z"
+completed: "2026-12-24T14:15:24Z"
 ---
 
 # Release the lock from the Job's annotations when a Job ends

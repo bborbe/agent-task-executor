@@ -31,4 +31,19 @@ type ClaimReleaser interface {
 		phase string,
 		completedAt time.Time,
 	) error
+	// ReleaseTaskLock releases (or holds) the task-file lock using the values
+	// from the Job's annotations. succeeded=true holds until the result lands or
+	// an upper limit; succeeded=false releases immediately. It returns an error
+	// only when the release should be retried by the job-end worker; a pending
+	// outcome (503/conflict) is kept by the lock manager's Tick and returns nil.
+	ReleaseTaskLock(
+		ctx context.Context,
+		taskID lib.TaskIdentifier,
+		lockID string,
+		lockValidUntil time.Time,
+		takeStatus string,
+		takePhase string,
+		succeeded bool,
+		completedAt time.Time,
+	) error
 }

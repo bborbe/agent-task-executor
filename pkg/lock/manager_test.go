@@ -403,6 +403,175 @@ var _ = Describe("Manager", func() {
 			)).To(Succeed())
 			Expect(server.releaseLockIDs()).To(HaveLen(2))
 		})
+
+		It("Lock: keeps a 503 failed-Job release pending and retries it on Tick", func() {
+			server.setRelease(http.StatusServiceUnavailable, `{}`)
+			before := snapshotLockResults()
+
+			var err error
+			out := captureLockGlog(func() {
+				err = mgr.ReleaseFromJob(
+					ctx, "t-1", "lock-ann", lockTestT0.Add(2*time.Hour),
+					"", "", false, time.Time{},
+				)
+			})
+
+			Expect(err).NotTo(HaveOccurred(),
+				"a pending outcome returns nil so the job-end worker does not retry it")
+			Expect(out).To(ContainSubstring(
+				"event=lock_release_pending task=t-1 lock_id=lock-ann job=",
+			))
+			held, ok := mgr.Held("t-1")
+			Expect(ok).To(BeTrue())
+			Expect(held.LockID).To(Equal("lock-ann"))
+			expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+				"release_pending": 1,
+			})
+
+			server.setRelease(http.StatusOK, releaseOKBody)
+			before = snapshotLockResults()
+			Expect(mgr.Tick(ctx)).To(Succeed())
+
+			Expect(server.releaseLockIDs()).To(Equal([]string{"lock-ann", "lock-ann"}))
+			_, ok = mgr.Held("t-1")
+			Expect(ok).To(BeFalse())
+			expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+				"released": 1,
+			})
+		})
+
+		It(
+			"Lock: keeps a 409 LOCK_CONFLICT failed-Job release pending and retries it on Tick",
+			func() {
+				server.setRelease(http.StatusConflict,
+					`{"error":{"code":"LOCK_CONFLICT","message":"x"}}`)
+				before := snapshotLockResults()
+
+				var err error
+				out := captureLockGlog(func() {
+					err = mgr.ReleaseFromJob(
+						ctx, "t-1", "lock-ann", lockTestT0.Add(2*time.Hour),
+						"", "", false, time.Time{},
+					)
+				})
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(out).To(ContainSubstring("event=lock_release_pending"))
+				held, ok := mgr.Held("t-1")
+				Expect(ok).To(BeTrue())
+				Expect(held.LockID).To(Equal("lock-ann"))
+				expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+					"release_pending": 1,
+				})
+
+				server.setRelease(http.StatusOK, releaseOKBody)
+				before = snapshotLockResults()
+				Expect(mgr.Tick(ctx)).To(Succeed())
+
+				Expect(server.releaseLockIDs()).To(Equal([]string{"lock-ann", "lock-ann"}))
+				_, ok = mgr.Held("t-1")
+				Expect(ok).To(BeFalse())
+				expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+					"released": 1,
+				})
+			},
+		)
+
+		It("Lock: drops and logs a 409 LOCK_ID_MISMATCH release from the annotations", func() {
+			server.setRelease(http.StatusConflict, `{"error":{"code":"LOCK_ID_MISMATCH",`+
+				`"message":"x"},"lock_id":"lock-ann"}`)
+			before := snapshotLockResults()
+
+			var err error
+			out := captureLockGlog(func() {
+				err = mgr.ReleaseFromJob(
+					ctx, "t-1", "lock-ann", lockTestT0.Add(2*time.Hour),
+					"", "", false, time.Time{},
+				)
+			})
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(ContainSubstring(
+				"event=lock_release_mismatch task=t-1 lock_id=lock-ann job=",
+			))
+			_, ok := mgr.Held("t-1")
+			Expect(ok).To(BeFalse())
+			expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+				"release_mismatch": 1,
+			})
+		})
+
+		It("Lock: drops and logs a 400 release from the annotations", func() {
+			server.setRelease(http.StatusBadRequest, `{}`)
+			before := snapshotLockResults()
+
+			var err error
+			out := captureLockGlog(func() {
+				err = mgr.ReleaseFromJob(
+					ctx, "t-1", "lock-ann", lockTestT0.Add(2*time.Hour),
+					"", "", false, time.Time{},
+				)
+			})
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(ContainSubstring(
+				"event=lock_release_mismatch task=t-1 lock_id=lock-ann job=",
+			))
+			_, ok := mgr.Held("t-1")
+			Expect(ok).To(BeFalse())
+			expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+				"release_mismatch": 1,
+			})
+		})
+
+		It("Lock: drops and logs a 404 release from the annotations", func() {
+			server.setRelease(http.StatusNotFound, `{}`)
+			before := snapshotLockResults()
+
+			var err error
+			out := captureLockGlog(func() {
+				err = mgr.ReleaseFromJob(
+					ctx, "t-1", "lock-ann", lockTestT0.Add(2*time.Hour),
+					"", "", false, time.Time{},
+				)
+			})
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(ContainSubstring(
+				"event=lock_release_mismatch task=t-1 lock_id=lock-ann job=",
+			))
+			_, ok := mgr.Held("t-1")
+			Expect(ok).To(BeFalse())
+			expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+				"release_mismatch": 1,
+			})
+		})
+
+		It("Lock: keeps a timeout/transport-error release pending and returns nil", func() {
+			fake := &mocks.FakeLockClient{}
+			fake.ReleaseReturns(lock.ErrLockUnavailable)
+			mgr = lock.NewManager(fake, clock, libtime.NewWaiterDuration())
+
+			var err error
+			out := captureLockGlog(func() {
+				err = mgr.ReleaseFromJob(
+					ctx, "t-1", "lock-ann", lockTestT0.Add(2*time.Hour),
+					"", "", false, time.Time{},
+				)
+			})
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(ContainSubstring("event=lock_release_pending"))
+			held, ok := mgr.Held("t-1")
+			Expect(ok).To(BeTrue())
+			Expect(held.LockID).To(Equal("lock-ann"))
+
+			fake.ReleaseReturns(nil)
+			Expect(mgr.Tick(ctx)).To(Succeed())
+			_, ok = mgr.Held("t-1")
+			Expect(ok).To(BeFalse())
+			Expect(fake.ReleaseCallCount()).To(Equal(2))
+		})
 	})
 
 	Context("Success hold", func() {

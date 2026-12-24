@@ -1,5 +1,9 @@
 # Claim lease protocol
 
+When `LOCK_ENABLED=true` this claim-ref path is bypassed: the executor takes,
+checks and releases the task-file lock through vault-api instead. See
+`docs/lock.md` for the lock path.
+
 A claim is a ref on the shared vault origin written through git-rest
 (`refs/claims/...`). Exactly one executor may run a task at a time: the holder
 of the task's claim. This document describes the protocol implemented by
