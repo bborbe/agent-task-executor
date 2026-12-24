@@ -552,6 +552,10 @@ func seedDeferredAndRefusalOutcomes() {
 	TaskEventsTotal.WithLabelValues("park_refused_complete_gate").Add(0)
 	TaskEventsTotal.WithLabelValues("park_released_complete_gate").Add(0)
 	TaskEventsTotal.WithLabelValues("parked_complete_gate").Add(0)
+	// A second start of a task while its first start is still in flight is
+	// suppressed under the spawn reservation; seed its series for the same
+	// reason as the rest of the closed outcome set.
+	TaskEventsTotal.WithLabelValues("skipped_start_in_flight").Add(0)
 	seedWindowStartGateSeries()
 }
 

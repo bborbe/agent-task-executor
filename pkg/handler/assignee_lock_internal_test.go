@@ -1,0 +1,735 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package handler
+
+// Plain Go tests, not Ginkgo: specs declared in an internal test package of
+// this repository are not discovered by the package-external suite.
+
+import (
+	"context"
+	stderrors "errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	lib "github.com/bborbe/agent"
+	libk8s "github.com/bborbe/k8s"
+	libtime "github.com/bborbe/time"
+
+	pkg "github.com/bborbe/agent-task-executor/pkg"
+	"github.com/bborbe/agent-task-executor/pkg/claim"
+	"github.com/bborbe/agent-task-executor/pkg/claim/claimtest"
+	"github.com/bborbe/agent-task-executor/pkg/spawner"
+)
+
+// lockTestSpawner is a JobSpawner whose behaviour each test sets through hooks.
+type lockTestSpawner struct {
+	mu         sync.Mutex
+	spawnCalls []lib.TaskIdentifier
+	spawnJob   func(
+		ctx context.Context,
+		task lib.Task,
+		config pkg.AgentConfiguration,
+		sessionID string,
+	) (string, error)
+	listActive func(
+		ctx context.Context,
+		namespace libk8s.Namespace,
+		assignee string,
+	) (map[lib.TaskIdentifier]bool, error)
+	jobExists      func(ctx context.Context, namespace libk8s.Namespace, jobName string) (bool, error)
+	jobExistsCalls []string
+	isActive       func(
+		ctx context.Context,
+		namespace libk8s.Namespace,
+		taskID lib.TaskIdentifier,
+	) (bool, error)
+}
+
+func (s *lockTestSpawner) SpawnJob(
+	ctx context.Context,
+	task lib.Task,
+	config pkg.AgentConfiguration,
+	sessionID string,
+) (string, error) {
+	s.mu.Lock()
+	s.spawnCalls = append(s.spawnCalls, task.TaskIdentifier)
+	fn := s.spawnJob
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, task, config, sessionID)
+	}
+	return "job-" + string(task.TaskIdentifier), nil
+}
+
+func (s *lockTestSpawner) IsJobActive(
+	ctx context.Context,
+	namespace libk8s.Namespace,
+	taskID lib.TaskIdentifier,
+) (bool, error) {
+	if s.isActive != nil {
+		return s.isActive(ctx, namespace, taskID)
+	}
+	return false, nil
+}
+
+func (s *lockTestSpawner) CountActiveJobs(
+	context.Context,
+	libk8s.Namespace,
+	string,
+) (int, error) {
+	return 0, nil
+}
+
+func (s *lockTestSpawner) ListActiveJobs(
+	ctx context.Context,
+	namespace libk8s.Namespace,
+	assignee string,
+) (map[lib.TaskIdentifier]bool, error) {
+	if s.listActive != nil {
+		return s.listActive(ctx, namespace, assignee)
+	}
+	return map[lib.TaskIdentifier]bool{}, nil
+}
+
+func (s *lockTestSpawner) JobExists(
+	ctx context.Context,
+	namespace libk8s.Namespace,
+	jobName string,
+) (bool, error) {
+	s.mu.Lock()
+	s.jobExistsCalls = append(s.jobExistsCalls, jobName)
+	fn := s.jobExists
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, namespace, jobName)
+	}
+	return false, nil
+}
+
+func (s *lockTestSpawner) spawnedIDs() []lib.TaskIdentifier {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]lib.TaskIdentifier, len(s.spawnCalls))
+	copy(out, s.spawnCalls)
+	return out
+}
+
+func (s *lockTestSpawner) spawnCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.spawnCalls)
+}
+
+func (s *lockTestSpawner) jobExistenceReads() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, len(s.jobExistsCalls))
+	copy(out, s.jobExistsCalls)
+	return out
+}
+
+// lockTestClaimRefClient is a thread-safe ClaimRefClient whose Put can block,
+// fail or panic through putHook.
+type lockTestClaimRefClient struct {
+	mu      sync.Mutex
+	putHook func(ctx context.Context, key, expectedSha string) (string, error)
+}
+
+func (c *lockTestClaimRefClient) List(context.Context, string) ([]claim.ClaimRef, error) {
+	return nil, nil
+}
+
+func (c *lockTestClaimRefClient) Put(
+	ctx context.Context,
+	key string,
+	expectedSha string,
+	_ string,
+	_ string,
+	_ libtime.DateTime,
+) (string, error) {
+	c.mu.Lock()
+	hook := c.putHook
+	c.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, key, expectedSha)
+	}
+	return "sha-1", nil
+}
+
+func (c *lockTestClaimRefClient) Delete(context.Context, string, string) error {
+	return nil
+}
+
+// lockTestActiveLister returns a ListActiveJobs hook over a mutable active set.
+func lockTestActiveLister(
+	mu *sync.Mutex,
+	active map[lib.TaskIdentifier]bool,
+) func(context.Context, libk8s.Namespace, string) (map[lib.TaskIdentifier]bool, error) {
+	return func(context.Context, libk8s.Namespace, string) (map[lib.TaskIdentifier]bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make(map[lib.TaskIdentifier]bool, len(active))
+		for id, ok := range active {
+			out[id] = ok
+		}
+		return out, nil
+	}
+}
+
+// lockTestPendingID returns the first task id from all that is not in spawned.
+func lockTestPendingID(
+	t *testing.T,
+	all []string,
+	spawned []lib.TaskIdentifier,
+) string {
+	t.Helper()
+	for _, id := range all {
+		if !lockTestContains(spawned, lib.TaskIdentifier(id)) {
+			return id
+		}
+	}
+	t.Fatalf("expected deferred tasks, all spawned: %v", spawned)
+	return ""
+}
+
+// newLockTestHandler builds a handler for the per-assignee lock tests.
+func newLockTestHandler(
+	t *testing.T,
+	jobSpawner spawner.JobSpawner,
+	mode pkg.ClaimMode,
+	client claim.ClaimRefClient,
+	now libtime.CurrentDateTime,
+	opts ...HandlerOption,
+) *taskEventHandler {
+	t.Helper()
+	if now == nil {
+		now = libtime.NewCurrentDateTime()
+	}
+	handlerOpts := []HandlerOption{WithClaimJobControl(noopJobControl{})}
+	var refClientFactory pkg.ClaimRefClientFactory
+	if client != nil {
+		refClientFactory = func() claim.ClaimRefClient { return client }
+		handlerOpts = append(handlerOpts, WithClaimClientFactory(func() claim.ClaimClient {
+			return claimtest.NewClient(client, now.Now)
+		}))
+	}
+	handlerOpts = append(handlerOpts, opts...)
+	created := NewTaskEventHandler(
+		jobSpawner,
+		"dev",
+		"prod",
+		"self",
+		true,
+		true,
+		nil,
+		stubResultPublisher{},
+		pkg.NewTaskStore(),
+		now,
+		&fakeTaskView{},
+		"v",
+		DefaultReconcilePassTimeout,
+		DefaultReconcileInterval,
+		mode,
+		refClientFactory,
+		handlerOpts...,
+	)
+	h, ok := created.(*taskEventHandler)
+	if !ok {
+		t.Fatalf("expected *taskEventHandler, got %T", created)
+	}
+	return h
+}
+
+func lockTestTask(id string) lib.Task {
+	return lib.Task{
+		TaskIdentifier: lib.TaskIdentifier(id),
+		Vault:          "v",
+		Frontmatter: lib.TaskFrontmatter{
+			"status":   "in_progress",
+			"phase":    "execution",
+			"assignee": "claude",
+		},
+	}
+}
+
+func lockTestConfig(maxConcurrentJobs int) *pkg.AgentConfiguration {
+	return &pkg.AgentConfiguration{
+		Assignee:          "claude",
+		Image:             "img",
+		MaxConcurrentJobs: maxConcurrentJobs,
+	}
+}
+
+func waitForLockTest(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// TestBlockedClaimDoesNotHoldUpAnotherStartOfTheSameAssignee pins SC1: the
+// per-assignee spawn lock is no longer held across the claim, so a slow claim
+// of one task does not stop another task of the same assignee from starting.
+func TestBlockedClaimDoesNotHoldUpAnotherStartOfTheSameAssignee(t *testing.T) {
+	ctx := context.Background()
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	var once sync.Once
+	client := &lockTestClaimRefClient{
+		putHook: func(_ context.Context, key, expectedSha string) (string, error) {
+			if key == "claims/task/tid-blocked" && expectedSha == "" {
+				once.Do(func() { close(entered) })
+				<-unblock
+			}
+			return "sha-1", nil
+		},
+	}
+	spawner := &lockTestSpawner{}
+	h := newLockTestHandler(t, spawner, pkg.ClaimModeOn, client, nil)
+	config := lockTestConfig(2)
+
+	blockedDone := make(chan error, 1)
+	go func() {
+		_, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-blocked"), config, nil)
+		blockedDone <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("claim of tid-blocked never started")
+	}
+
+	fastDone := make(chan error, 1)
+	go func() {
+		_, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-fast"), config, nil)
+		fastDone <- err
+	}()
+	select {
+	case err := <-fastDone:
+		if err != nil {
+			t.Fatalf("second start: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a blocked claim held up another start of the same assignee")
+	}
+	if got := spawner.spawnedIDs(); len(got) != 1 || got[0] != "tid-fast" {
+		t.Fatalf("spawned = %v, want [tid-fast]", got)
+	}
+
+	close(unblock)
+	if err := <-blockedDone; err != nil {
+		t.Fatalf("blocked start: %v", err)
+	}
+	if got := spawner.spawnedIDs(); len(got) != 2 {
+		t.Fatalf("spawned = %v, want both tasks", got)
+	}
+}
+
+// TestConcurrentStartsWithSlowClaimNeverExceedTheCap pins SC2: concurrent starts
+// with slow claims never create more Jobs than the assignee's cap allows, even
+// before the created Jobs show up in the active list.
+func TestConcurrentStartsWithSlowClaimNeverExceedTheCap(t *testing.T) {
+	ctx := context.Background()
+	releaseClaims := make(chan struct{})
+	var claimEntered atomic.Int32
+	client := &lockTestClaimRefClient{
+		putHook: func(_ context.Context, key, expectedSha string) (string, error) {
+			if strings.HasPrefix(key, "claims/task/") && expectedSha == "" {
+				claimEntered.Add(1)
+				<-releaseClaims
+			}
+			return "sha-1", nil
+		},
+	}
+	var activeMu sync.Mutex
+	active := map[lib.TaskIdentifier]bool{}
+	spawner := &lockTestSpawner{
+		listActive: lockTestActiveLister(&activeMu, active),
+		// The created Jobs exist in the cluster even before the active list
+		// shows them, so a reservation is never freed by a stale list read.
+		jobExists: func(_ context.Context, _ libk8s.Namespace, _ string) (bool, error) {
+			return true, nil
+		},
+	}
+	h := newLockTestHandler(t, spawner, pkg.ClaimModeOn, client, nil)
+	config := lockTestConfig(2)
+
+	allIDs := []string{"tid-1", "tid-2", "tid-3", "tid-4", "tid-5"}
+	var wg sync.WaitGroup
+	for _, id := range allIDs {
+		id := id
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = h.spawnIfNeededClaimed(ctx, lockTestTask(id), config, nil)
+		}()
+	}
+	waitForLockTest(t, 5*time.Second, "two admitted claims in flight", func() bool {
+		return claimEntered.Load() == 2
+	})
+	// Only the two admitted tasks may reach the claim; the other three defer
+	// under the lock before claiming.
+	time.Sleep(50 * time.Millisecond)
+	if got := claimEntered.Load(); got != 2 {
+		t.Fatalf("claims started = %d, want 2", got)
+	}
+
+	close(releaseClaims)
+	wg.Wait()
+	if got := spawner.spawnCount(); got != 2 {
+		t.Fatalf("SpawnJob calls = %d, want 2 (cap)", got)
+	}
+	if got := claimEntered.Load(); got != 2 {
+		t.Fatalf("claims started = %d, want 2", got)
+	}
+
+	firstBatch := spawner.spawnedIDs()
+	pending := lockTestPendingID(t, allIDs, firstBatch)
+
+	// Both Jobs appear in the active list: the cap is full from the active set
+	// alone, so the next task defers.
+	activeMu.Lock()
+	for _, id := range firstBatch {
+		active[id] = true
+	}
+	activeMu.Unlock()
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask(pending), config, nil); err != nil {
+		t.Fatalf("retry %s: %v", pending, err)
+	}
+	if got := spawner.spawnCount(); got != 2 {
+		t.Fatalf("SpawnJob calls = %d, want 2 while at cap", got)
+	}
+
+	// One Job finishes: the next task spawns into the free slot.
+	activeMu.Lock()
+	delete(active, firstBatch[0])
+	activeMu.Unlock()
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask(pending), config, nil); err != nil {
+		t.Fatalf("retry %s after slot freed: %v", pending, err)
+	}
+	if got := spawner.spawnCount(); got != 3 {
+		t.Fatalf("SpawnJob calls = %d, want 3", got)
+	}
+}
+
+func lockTestContains(ids []lib.TaskIdentifier, want lib.TaskIdentifier) bool {
+	for _, id := range ids {
+		if id == want {
+			return true
+		}
+	}
+	return false
+}
+
+// TestTwoConcurrentStartsOfOneTaskCreateOneJob pins SC2: a second start of the
+// same task while the first is in flight creates no second Job.
+func TestTwoConcurrentStartsOfOneTaskCreateOneJob(t *testing.T) {
+	ctx := context.Background()
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	var once sync.Once
+	client := &lockTestClaimRefClient{
+		putHook: func(_ context.Context, key, expectedSha string) (string, error) {
+			if key == "claims/task/tid-same" && expectedSha == "" {
+				once.Do(func() { close(entered) })
+				<-unblock
+			}
+			return "sha-1", nil
+		},
+	}
+	spawner := &lockTestSpawner{}
+	h := newLockTestHandler(t, spawner, pkg.ClaimModeOn, client, nil)
+	// Uncapped: the per-task reservation is the only guard against a double
+	// start while the claim runs outside the per-assignee lock.
+	config := lockTestConfig(0)
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-same"), config, nil)
+		firstDone <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first claim never started")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-same"), config, nil)
+		secondDone <- err
+	}()
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second start: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second start blocked instead of being suppressed")
+	}
+	if got := spawner.spawnCount(); got != 0 {
+		t.Fatalf("second start spawned while the first was in flight: %d", got)
+	}
+
+	close(unblock)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+	if got := spawner.spawnCount(); got != 1 {
+		t.Fatalf("SpawnJob calls = %d, want 1", got)
+	}
+}
+
+// TestFailedClaimFreesTheReservedSlot pins SC2: a failed claim releases the
+// task's reservation, so the slot is free for the next task.
+func TestFailedClaimFreesTheReservedSlot(t *testing.T) {
+	ctx := context.Background()
+	client := &lockTestClaimRefClient{
+		putHook: func(_ context.Context, key, expectedSha string) (string, error) {
+			if key == "claims/task/tid-fail" && expectedSha == "" {
+				return "", stderrors.New("vault-api unavailable")
+			}
+			return "sha-1", nil
+		},
+	}
+	spawner := &lockTestSpawner{}
+	h := newLockTestHandler(t, spawner, pkg.ClaimModeOn, client, nil)
+	config := lockTestConfig(1)
+
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-fail"), config, nil); err != nil {
+		t.Fatalf("failed start returned error: %v", err)
+	}
+	if h.hasSpawnReservation("tid-fail") {
+		t.Fatal("failed claim left its reservation held")
+	}
+	if got := spawner.spawnCount(); got != 0 {
+		t.Fatalf("failed claim spawned a Job: %d", got)
+	}
+
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-ok"), config, nil); err != nil {
+		t.Fatalf("second start: %v", err)
+	}
+	if got := spawner.spawnCount(); got != 1 {
+		t.Fatalf("SpawnJob calls = %d, want 1", got)
+	}
+}
+
+// TestPanickingClaimFreesTheReservedSlot pins SC2: a panic in the claim path
+// releases the reservation and the per-task claim lock.
+func TestPanickingClaimFreesTheReservedSlot(t *testing.T) {
+	ctx := context.Background()
+	client := &lockTestClaimRefClient{
+		putHook: func(_ context.Context, key, expectedSha string) (string, error) {
+			if key == "claims/task/tid-panic" && expectedSha == "" {
+				panic("claim client exploded")
+			}
+			return "sha-1", nil
+		},
+	}
+	spawner := &lockTestSpawner{}
+	h := newLockTestHandler(t, spawner, pkg.ClaimModeOn, client, nil)
+	config := lockTestConfig(1)
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected the claim panic to propagate")
+			}
+		}()
+		_, _ = h.spawnIfNeededClaimed(ctx, lockTestTask("tid-panic"), config, nil)
+	}()
+	if h.hasSpawnReservation("tid-panic") {
+		t.Fatal("panicking claim left its reservation held")
+	}
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-ok"), config, nil); err != nil {
+		t.Fatalf("second start: %v", err)
+	}
+	if got := spawner.spawnCount(); got != 1 {
+		t.Fatalf("SpawnJob calls = %d, want 1", got)
+	}
+}
+
+// TestRestartAdmitsNothingBeforeTheActiveSetIsRead pins SC2: after a restart
+// the reservations map is empty, so admission depends on a complete active-set
+// read — a failed read admits nothing, and a fresh handler counts the active set.
+func TestRestartAdmitsNothingBeforeTheActiveSetIsRead(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("failed active list admits nothing", func(t *testing.T) {
+		spawner := &lockTestSpawner{
+			listActive: func(
+				context.Context, libk8s.Namespace, string,
+			) (map[lib.TaskIdentifier]bool, error) {
+				return nil, stderrors.New("list jobs failed")
+			},
+		}
+		h := newLockTestHandler(t, spawner, pkg.ClaimModeOff, nil, nil)
+		if _, err := h.spawnIfNeededClaimed(
+			ctx, lockTestTask("tid-new"), lockTestConfig(1), nil,
+		); err == nil {
+			t.Fatal("expected an error when the active set cannot be read")
+		}
+		if got := spawner.spawnCount(); got != 0 {
+			t.Fatalf("admitted a start without a complete active set: %d", got)
+		}
+	})
+
+	t.Run("fresh handler counts the active set", func(t *testing.T) {
+		spawner := &lockTestSpawner{
+			listActive: func(
+				context.Context, libk8s.Namespace, string,
+			) (map[lib.TaskIdentifier]bool, error) {
+				return map[lib.TaskIdentifier]bool{"tid-running": true}, nil
+			},
+		}
+		h := newLockTestHandler(t, spawner, pkg.ClaimModeOff, nil, nil)
+		if _, err := h.spawnIfNeededClaimed(
+			ctx, lockTestTask("tid-new"), lockTestConfig(1), nil,
+		); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		if got := spawner.spawnCount(); got != 0 {
+			t.Fatalf("spawned past the cap after a restart: %d", got)
+		}
+	})
+}
+
+// TestReservationIsFreedWhenTheJobIsSeenInTheActiveSet pins the reservation
+// lifecycle: it counts toward the cap until the Job shows up in the active list,
+// then the active list itself keeps the slot.
+func TestReservationIsFreedWhenTheJobIsSeenInTheActiveSet(t *testing.T) {
+	ctx := context.Background()
+	var activeMu sync.Mutex
+	active := map[lib.TaskIdentifier]bool{}
+	spawner := &lockTestSpawner{
+		listActive: lockTestActiveLister(&activeMu, active),
+		jobExists: func(_ context.Context, _ libk8s.Namespace, _ string) (bool, error) {
+			return true, nil
+		},
+	}
+	h := newLockTestHandler(t, spawner, pkg.ClaimModeOff, nil, nil)
+	config := lockTestConfig(1)
+
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-a"), config, nil); err != nil {
+		t.Fatalf("start tid-a: %v", err)
+	}
+	if got := spawner.spawnCount(); got != 1 {
+		t.Fatalf("SpawnJob calls after tid-a = %d, want 1", got)
+	}
+	if !h.hasSpawnReservation("tid-a") {
+		t.Fatal("reservation not kept after the Job was created")
+	}
+
+	// The Job is not in the active list yet (but it exists): the reservation
+	// still holds the only slot, so the next task defers.
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-b"), config, nil); err != nil {
+		t.Fatalf("start tid-b: %v", err)
+	}
+	if got := spawner.spawnCount(); got != 1 {
+		t.Fatalf("tid-b spawned past the held reservation: %d", got)
+	}
+
+	// The Job appears in the active list: the reservation is released, and the
+	// active set itself keeps the cap full.
+	activeMu.Lock()
+	active["tid-a"] = true
+	activeMu.Unlock()
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-b"), config, nil); err != nil {
+		t.Fatalf("start tid-b: %v", err)
+	}
+	if h.hasSpawnReservation("tid-a") {
+		t.Fatal("reservation kept after the Job was seen in the active set")
+	}
+	if got := spawner.spawnCount(); got != 1 {
+		t.Fatalf("tid-b spawned while tid-a is active: %d", got)
+	}
+
+	// The Job finished and was deleted: the slot is free and the next task
+	// spawns.
+	activeMu.Lock()
+	delete(active, "tid-a")
+	activeMu.Unlock()
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-b"), config, nil); err != nil {
+		t.Fatalf("start tid-b: %v", err)
+	}
+	if got := spawner.spawnCount(); got != 2 {
+		t.Fatalf("tid-b did not spawn after the slot freed: %d", got)
+	}
+}
+
+// TestReservationIsKeptWhileTheJobExistsAndFreedWhenGone pins the job-by-name
+// read: a Job never seen in the active list keeps its reservation while the Job
+// still exists, and frees it once the Job is gone.
+func TestReservationIsKeptWhileTheJobExistsAndFreedWhenGone(t *testing.T) {
+	ctx := context.Background()
+	now := libtime.NewCurrentDateTime()
+	now.SetNow(libtime.DateTime(time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)))
+	var existsMu sync.Mutex
+	jobExists := true
+	spawner := &lockTestSpawner{
+		jobExists: func(_ context.Context, _ libk8s.Namespace, _ string) (bool, error) {
+			existsMu.Lock()
+			defer existsMu.Unlock()
+			return jobExists, nil
+		},
+	}
+	h := newLockTestHandler(t, spawner, pkg.ClaimModeOff, nil, now)
+	config := lockTestConfig(1)
+
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-a"), config, nil); err != nil {
+		t.Fatalf("start tid-a: %v", err)
+	}
+
+	// The Job still exists: the reservation stays held and the next task defers.
+	now.SetNow(libtime.DateTime(time.Date(2026, 12, 24, 0, 5, 0, 0, time.UTC)))
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-b"), config, nil); err != nil {
+		t.Fatalf("start tid-b: %v", err)
+	}
+	reads := spawner.jobExistenceReads()
+	if len(reads) == 0 {
+		t.Fatal("expected the Job to be read by name")
+	}
+	for _, read := range reads {
+		if read != "job-tid-a" {
+			t.Fatalf("JobExists reads = %v, want only job-tid-a", reads)
+		}
+	}
+	if !h.hasSpawnReservation("tid-a") {
+		t.Fatal("reservation freed while the Job still exists")
+	}
+	if got := spawner.spawnCount(); got != 1 {
+		t.Fatalf("tid-b spawned while tid-a's Job still exists: %d", got)
+	}
+
+	// The Job is gone: the next attempt frees the reservation and spawns.
+	existsMu.Lock()
+	jobExists = false
+	existsMu.Unlock()
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-b"), config, nil); err != nil {
+		t.Fatalf("start tid-b: %v", err)
+	}
+	if h.hasSpawnReservation("tid-a") {
+		t.Fatal("reservation kept after the Job was gone")
+	}
+	if got := spawner.spawnCount(); got != 2 {
+		t.Fatalf("tid-b did not spawn after the Job was gone: %d", got)
+	}
+}
+
+// TestDefaultStartWorkersStaysOne pins the rollout boundary: the lock narrowing
+// lands with one starter still the default.
+func TestDefaultStartWorkersStaysOne(t *testing.T) {
+	if DefaultStartWorkers != 1 {
+		t.Fatalf("DefaultStartWorkers = %d, want 1", DefaultStartWorkers)
+	}
+}

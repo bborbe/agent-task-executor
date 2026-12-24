@@ -15,6 +15,15 @@ import (
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
 )
 
+// concurrencyAdmission is the cap decision a spawn reservation was granted
+// under. The pre-Job re-check compares the fresh active set and reservations
+// against the same bound without re-reading the pod quota.
+type concurrencyAdmission struct {
+	capacity   int
+	quota      int
+	quotaState quotaBound
+}
+
 // deferIfNotAdmitted applies every admission bound this executor enforces: the
 // plan-section gate first, then the agent's run window, then the concurrency
 // cap. The window and the cap defer rather than skip — task publication is
@@ -22,6 +31,9 @@ import (
 // re-driven and the task would sit at in_progress forever, indistinguishable
 // from work in flight. The window runs before the cap so an agent outside its
 // hours does not hold a slot it could not use.
+//
+// It returns the concurrency admission the spawn was admitted under (nil when
+// no concurrency bound applies) and whether the spawn is deferred.
 //
 // The plan-section gate is the one bound that refuses outright instead of
 // deferring: a task at execution with no "## Plan" would fail in seconds, so
@@ -32,15 +44,15 @@ func (h *taskEventHandler) deferIfNotAdmitted(
 	task lib.Task,
 	config *pkg.AgentConfiguration,
 	claim *deferredClaim,
-) (bool, error) {
+) (*concurrencyAdmission, bool, error) {
 	if planSectionRefusesSpawn(ctx, task) {
-		return true, nil
+		return nil, true, nil
 	}
 	if h.deferIfOutsideRunWindow(task, config) {
-		return true, nil
+		return nil, true, nil
 	}
 	if over, err := h.deferIfOverTokenCeiling(ctx, task, config); over || err != nil {
-		return over, err
+		return nil, over, err
 	}
 	return h.deferIfAtConcurrencyCap(ctx, task, config, claim)
 }
@@ -94,21 +106,26 @@ func (h *taskEventHandler) deferIfOutsideRunWindow(
 // edge-triggered on vault file changes, so a skipped spawn would never be
 // re-driven and the task would sit at in_progress forever, indistinguishable
 // from work in flight.
+//
+// Running counts the active Jobs plus the reservations held for starts whose
+// claim is still in flight or whose Job has not shown up in the active list yet,
+// so a start whose claim runs outside the per-assignee spawn lock still holds
+// its slot. The caller holds that lock.
 func (h *taskEventHandler) deferIfAtConcurrencyCap(
 	ctx context.Context,
 	task lib.Task,
 	config *pkg.AgentConfiguration,
 	claim *deferredClaim,
-) (bool, error) {
+) (*concurrencyAdmission, bool, error) {
 	// Uncapped and limiter-less: no namespace resolution and no active-Job list.
 	if config == nil || (h.podQuotaLimiter == nil && config.MaxConcurrentJobs <= 0) {
-		return false, nil
+		return nil, false, nil
 	}
 	namespace, err := h.jobNamespaceForTask(ctx, config, task.TaskIdentifier)
 	if err != nil {
 		// Not counted here: the caller counts every error it propagates, and an
 		// increment on both sides would count this failure twice.
-		return false, err
+		return nil, false, err
 	}
 	quota, quotaState := h.podQuotaFor(ctx, namespace, config)
 	capacity, capacityBounded := effectiveConcurrencyCap(
@@ -119,14 +136,14 @@ func (h *taskEventHandler) deferIfAtConcurrencyCap(
 	// Only an unbounded zero is "uncapped". A bounded zero is a quota that admits
 	// no pod, and it must defer rather than admit.
 	if capacity <= 0 && !capacityBounded {
-		return false, nil
+		return nil, false, nil
 	}
 	activeSet, err := h.activeJobsFor(ctx, namespace, config.Assignee)
 	if err != nil {
 		// The caller counts the error, not this branch: a refused read is
 		// suppressed rather than propagated, and counting it here would make the
 		// same denial visible on this path and invisible on isJobActive's.
-		return false, wrapJobLookupError(
+		return nil, false, wrapJobLookupError(
 			ctx,
 			err,
 			config.Assignee,
@@ -135,7 +152,8 @@ func (h *taskEventHandler) deferIfAtConcurrencyCap(
 			config.Assignee,
 		)
 	}
-	running := len(activeSet)
+	h.reconcileSpawnReservations(ctx, namespace, config.Assignee, activeSet)
+	running := len(activeSet) + h.reservationCount(config.Assignee, namespace)
 	if running < capacity {
 		// Log the ADMIT decision, not just the deferral. Without this, an
 		// over-cap spawn leaves no trace and overshoot can only be found by
@@ -147,8 +165,85 @@ func (h *taskEventHandler) deferIfAtConcurrencyCap(
 			task.TaskIdentifier, config.Assignee, running, capacity,
 			config.MaxConcurrentJobs, quota, quotaState,
 		)
+		return &concurrencyAdmission{
+			capacity:   capacity,
+			quota:      quota,
+			quotaState: quotaState,
+		}, false, nil
+	}
+	h.deferAtConcurrencyCap(ctx, task, config, claim, running, capacity, quota, quotaState)
+	return nil, true, nil
+}
+
+// recheckConcurrencyAdmission re-runs the concurrency cap check under the
+// per-assignee spawn lock immediately before the Job is created. The task's own
+// reservation is already counted in running, so the spawn may proceed while
+// running <= capacity; over it, the task is deferred again like any over-cap
+// spawn. The pod quota is not re-read: the capacity recorded on the reservation
+// is the bound the reservation was granted under, and re-reading would duplicate
+// the admission line for a quota that cannot be exceeded from inside this
+// process (one executor, reservations held under the same lock).
+func (h *taskEventHandler) recheckConcurrencyAdmission(
+	ctx context.Context,
+	task lib.Task,
+	config *pkg.AgentConfiguration,
+	claim *deferredClaim,
+) (bool, error) {
+	admission, ok := h.spawnReservationAdmission(task.TaskIdentifier)
+	if !ok {
+		// No reservation means this task was not admitted; fail closed.
 		return false, nil
 	}
+	if admission == nil || config == nil {
+		return true, nil
+	}
+	namespace, err := h.jobNamespaceForTask(ctx, config, task.TaskIdentifier)
+	if err != nil {
+		return false, err
+	}
+	activeSet, err := h.activeJobsFor(ctx, namespace, config.Assignee)
+	if err != nil {
+		return false, wrapJobLookupError(
+			ctx,
+			err,
+			config.Assignee,
+			namespace,
+			"count active jobs for assignee %s",
+			config.Assignee,
+		)
+	}
+	h.reconcileSpawnReservations(ctx, namespace, config.Assignee, activeSet)
+	running := len(activeSet) + h.reservationCount(config.Assignee, namespace)
+	if running <= admission.capacity {
+		return true, nil
+	}
+	h.deferAtConcurrencyCap(
+		ctx,
+		task,
+		config,
+		claim,
+		running,
+		admission.capacity,
+		admission.quota,
+		admission.quotaState,
+	)
+	return false, nil
+}
+
+// deferAtConcurrencyCap records the deferral for a task over the concurrency
+// cap: logs, metrics, and parks the task in deferredRespawns (or drops it when
+// its claim was invalidated). Shared by the pre-claim admission check and the
+// pre-Job re-check.
+func (h *taskEventHandler) deferAtConcurrencyCap(
+	ctx context.Context,
+	task lib.Task,
+	config *pkg.AgentConfiguration,
+	claim *deferredClaim,
+	running int,
+	capacity int,
+	quota int,
+	quotaState quotaBound,
+) {
 	// Cheap pre-check before the side effects below: an evicted claim must not
 	// publish a queued_at or count a deferral. The authoritative check is at the
 	// store, under the same lock as the write.
@@ -157,7 +252,7 @@ func (h *taskEventHandler) deferIfAtConcurrencyCap(
 	h.deferredMu.Unlock()
 	if invalid {
 		h.recordClaimInvalidated(task)
-		return true, nil
+		return
 	}
 	// V(1), not V(0): a capped deferral is an expected steady state and repeats
 	// once per retry interval per waiting task, so V(0) would be a constant
@@ -181,7 +276,7 @@ func (h *taskEventHandler) deferIfAtConcurrencyCap(
 		// The deferral ends here without re-parking, so the record stamped above
 		// must not outlive it.
 		h.clearQueuedAtStampIfNotDeferred(task.TaskIdentifier)
-		return true, nil
+		return
 	}
 	// A claimed replay stores only when nothing is parked: a concurrent fresh
 	// event may have parked a newer snapshot under the same id.
@@ -192,7 +287,7 @@ func (h *taskEventHandler) deferIfAtConcurrencyCap(
 			// stamp, so this is a no-op when the task is parked and a clear when
 			// it is not.
 			h.clearQueuedAtStampIfNotDeferred(task.TaskIdentifier)
-			return true, nil
+			return
 		}
 	}
 	h.deferredRespawns[task.TaskIdentifier] = deferredEntry{
@@ -201,5 +296,4 @@ func (h *taskEventHandler) deferIfAtConcurrencyCap(
 		retryAfter: h.currentDateTime.Now().Time().Add(concurrencyCapRetryDelay),
 	}
 	h.deferredMu.Unlock()
-	return true, nil
 }

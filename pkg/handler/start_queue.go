@@ -194,12 +194,11 @@ func (q *startQueue) refreshMetrics() {
 
 // DefaultStartWorkers is the bounded starter pool size: enough to keep the
 // consumer flowing while one claim hangs, small enough not to multiply load on
-// git-rest and vault-api. pkg/claim has been safe for concurrent claims since
-// v0.73.6 (per-key locking), but the per-assignee spawn lock
-// (task_event_handler.go lockAssigneeSpawn, held across the claim) still
-// serialises the starts of one assignee — and all reviews share
-// pr-reviewer-agent — so a second starter would wait on that lock. Keep one
-// until the assignee lock is narrowed to the admission count.
+// git-rest and vault-api. The per-assignee spawn lock is narrowed to admission
+// and the Job create (the claim runs outside it, see spawn_reservation.go), so
+// several starters can run claims of one assignee in parallel. The default stays
+// 1 until the starter count is measured on nuke dev and raised through the
+// rollout.
 const DefaultStartWorkers = 1
 
 // startQueueMetricsInterval is how often the queue gauges are refreshed while
