@@ -94,6 +94,39 @@ func (s *runFailureStore) Lookup(
 	return at, true, nil
 }
 
+func (s *runFailureStore) Latest(
+	_ context.Context,
+	taskID string,
+) (string, libtime.DateTime, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lookupE != nil {
+		return "", libtime.DateTime{}, false, s.lookupE
+	}
+	var latestPhase string
+	var latest libtime.DateTime
+	found := false
+	prefix := taskID + "/"
+	for key, at := range s.success {
+		if len(key) <= len(prefix) || key[:len(prefix)] != prefix {
+			continue
+		}
+		if !found || at.Time().After(latest.Time()) {
+			latestPhase = key[len(prefix):]
+			latest = at
+			found = true
+		}
+	}
+	if !found {
+		return "", libtime.DateTime{}, false, nil
+	}
+	if failedAt, failed := s.failure[taskID]; failed &&
+		!latest.Time().After(failedAt.Time()) {
+		return "", libtime.DateTime{}, false, nil
+	}
+	return latestPhase, latest, true, nil
+}
+
 func (s *runFailureStore) Snapshot(
 	context.Context,
 ) (map[string]map[string]libtime.DateTime, error) {

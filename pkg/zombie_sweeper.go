@@ -14,6 +14,7 @@ import (
 	libtime "github.com/bborbe/time"
 	"github.com/golang/glog"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 
@@ -39,6 +40,33 @@ type ZombieSweeper interface {
 	SweepOnce(ctx context.Context) error
 }
 
+//counterfeiter:generate -o ../mocks/success_lookup.go --fake-name FakeSuccessLookup . SuccessLookup
+
+// SuccessLookup answers whether a task has a recorded successful Job for the
+// phase its Job was spawned for, from memory and the shared success store. It
+// is what the sweeper consults when a Job is already gone: a gone Job with a
+// success record for this run's phase is a finished run, not a lost watch.
+type SuccessLookup interface {
+	// LastSuccess returns the task's latest successful Job across every phase,
+	// from memory and the shared success store. A read error is returned, never
+	// treated as "no success": the sweeper must not call a run lost on a failed
+	// read.
+	LastSuccess(ctx context.Context, task lib.Task) (SucceededJob, bool, error)
+	// SpawnPhase returns the phase the task's current Job was spawned for,
+	// read from trigger_scope by the handler's spawnPhase, or "" when the scope
+	// was recorded for another ref (stale by one spawn).
+	SpawnPhase(task lib.Task) string
+}
+
+// ZombieSweeperOption configures a ZombieSweeper.
+type ZombieSweeperOption func(*zombieSweeper)
+
+// WithZombieSweeperSuccessLookup supplies the shared success-record lookup the
+// sweeper consults when a Job is already gone.
+func WithZombieSweeperSuccessLookup(lookup SuccessLookup) ZombieSweeperOption {
+	return func(s *zombieSweeper) { s.successLookup = lookup }
+}
+
 // NewZombieSweeper creates a ZombieSweeper. The JobWatcher is held by reference
 // (not its lister) because a namespace's lister is only populated after that
 // namespace's cache syncs; service.Run starts all components concurrently, so
@@ -52,8 +80,9 @@ func NewZombieSweeper(
 	publisher ResultPublisher,
 	configProvider EventHandlerConfig,
 	currentDateTime libtime.CurrentDateTimeGetter,
+	opts ...ZombieSweeperOption,
 ) ZombieSweeper {
-	return &zombieSweeper{
+	s := &zombieSweeper{
 		jobWatcher:      jobWatcher,
 		namespace:       namespace,
 		taskStore:       taskStore,
@@ -61,6 +90,10 @@ func NewZombieSweeper(
 		configProvider:  configProvider,
 		currentDateTime: currentDateTime,
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 type zombieSweeper struct {
@@ -70,6 +103,7 @@ type zombieSweeper struct {
 	publisher       ResultPublisher
 	configProvider  EventHandlerConfig
 	currentDateTime libtime.CurrentDateTimeGetter
+	successLookup   SuccessLookup
 }
 
 const (
@@ -183,6 +217,44 @@ func (s *zombieSweeper) sweepTask(
 		return
 	}
 	namespace := resolveTaskNamespace(ctx, s.namespace, task, cfgs)
+
+	// A Job already waiting in the job-end queue is not lost: the workers are
+	// about to handle it.
+	if s.jobWatcher.IsJobEndPending(namespace, jobName) {
+		return
+	}
+
+	// Read the Job before classifying. A finished Job is the normal success or
+	// failure path, a running Job is left alone, and only a Job that is really
+	// gone (and has no result) is "lost". A failed API read is never "lost".
+	job, jobErr := s.jobWatcher.GetJob(ctx, namespace, jobName)
+	if jobErr != nil && !apierrors.IsNotFound(jobErr) {
+		glog.Errorf(
+			"zombie sweeper: read job %s/%s for task %s: %v",
+			namespace, jobName, taskID, jobErr,
+		)
+		return
+	}
+	if jobErr == nil && job != nil {
+		if IsJobSucceeded(job) || IsJobFailed(job) {
+			// The normal terminal path handles it: success clears the record,
+			// failure publishes the Job's own reason.
+			s.jobWatcher.EnqueueJobEnd(job)
+			return
+		}
+		// Still running: leave it alone. Only the never-scheduled early arm
+		// (a Pending, unschedulable pod past the arm window) still publishes
+		// ahead of the deadline.
+		s.sweepRunningJob(ctx, taskID, task, jobName, namespace, elapsed, deadline, now)
+		return
+	}
+
+	// The Job is really gone. A gone Job whose run already has a result is a
+	// finished run, not a lost watch: converge the record and do not publish.
+	if !s.jobGoneAndLost(ctx, task, taskID, jobName, jobStartedAt) {
+		return
+	}
+
 	lister := s.jobWatcher.PodLister(namespace)
 	if lister == nil {
 		glog.V(2).Infof(
@@ -214,6 +286,156 @@ func (s *zombieSweeper) sweepTask(
 	if !early && elapsed < deadline {
 		return
 	}
+	s.publishFailure(ctx, taskID, task, jobName, reason, elapsed)
+}
+
+// sweepRunningJob handles a Job that is still active. It leaves it alone except
+// for the never-scheduled early arm, which the pod state can classify ahead of
+// the deadline.
+func (s *zombieSweeper) sweepRunningJob(
+	ctx context.Context,
+	taskID lib.TaskIdentifier,
+	task lib.Task,
+	jobName string,
+	namespace libk8s.Namespace,
+	elapsed, deadline time.Duration,
+	now time.Time,
+) {
+	lister := s.jobWatcher.PodLister(namespace)
+	if lister == nil {
+		return
+	}
+	reason := s.classify(lister, namespace, taskID, now)
+	if reason != ZombieReasonPodNotScheduled {
+		return
+	}
+	armWindow := podNotScheduledArmWindow
+	if deadline < armWindow {
+		armWindow = deadline
+	}
+	if elapsed < armWindow {
+		return
+	}
+	s.publishFailure(ctx, taskID, task, jobName, reason, elapsed)
+}
+
+// jobGoneAndLost reports whether a gone Job has no result and may be classified
+// as lost. A failed success-record read is logged and returns false: a failed
+// read is never "lost".
+func (s *zombieSweeper) jobGoneAndLost(
+	ctx context.Context,
+	task lib.Task,
+	taskID lib.TaskIdentifier,
+	jobName string,
+	jobStartedAt time.Time,
+) bool {
+	ended, err := s.jobEndedWithResult(ctx, task, taskID, jobName, jobStartedAt)
+	if err != nil {
+		glog.Errorf(
+			"zombie sweeper: read success record for task %s (job %s): %v",
+			taskID, jobName, err,
+		)
+		return false
+	}
+	return !ended
+}
+
+// jobEndedWithResult reports whether the task's run already produced a result,
+// so a gone Job must not be published as a lost watch. It checks the in-memory
+// success record, the shared success record, a terminal task status, and the
+// agent's own last_result_status. On a recorded success it converges the
+// record: clears current_job and evicts the store entry.
+func (s *zombieSweeper) jobEndedWithResult(
+	ctx context.Context,
+	task lib.Task,
+	taskID lib.TaskIdentifier,
+	jobName string,
+	jobStartedAt time.Time,
+) (bool, error) {
+	// A success recorded for THIS run: its completion is at or after the Job's
+	// start. The task snapshot's trigger_scope can be stale by one spawn, so the
+	// phase is not trusted to decide this; the completion time is.
+	if succeeded, ok := s.taskStore.LastSucceeded(taskID); ok &&
+		!succeeded.CompletedAt.Before(jobStartedAt) {
+		s.clearCurrentJob(ctx, task, taskID, jobName)
+		return true, nil
+	}
+	if s.successLookup != nil {
+		succeeded, ok, err := s.successLookup.LastSuccess(ctx, task)
+		if err != nil {
+			// A failed shared-store read is never "lost".
+			return false, err
+		}
+		if ok && !succeeded.CompletedAt.Before(jobStartedAt) {
+			s.clearCurrentJob(ctx, task, taskID, jobName)
+			return true, nil
+		}
+	}
+	if status, ok := task.Frontmatter.String("status"); ok &&
+		(status == "completed" || status == "aborted") {
+		return true, nil
+	}
+	// last_result_status is cleared at spawn, but a stale snapshot can still
+	// carry an earlier run's value. Only trust it when the task's phase moved
+	// past the phase this Job was spawned for: then the result is this run's.
+	if result, ok := task.Frontmatter.String("last_result_status"); ok && result != "" &&
+		s.phaseAdvanced(task) {
+		s.clearCurrentJob(ctx, task, taskID, jobName)
+		return true, nil
+	}
+	return false, nil
+}
+
+// phaseAdvanced reports whether the task's phase moved past the phase its Job
+// was spawned for — the sign that the agent delivered a result for this run.
+// The spawn phase comes from the handler's spawnPhase (trigger_scope), so the
+// sweeper keeps no second copy of that rule. A scope recorded for another ref
+// is stale by one spawn and says nothing about this run, so it returns false.
+func (s *zombieSweeper) phaseAdvanced(task lib.Task) bool {
+	if s.successLookup == nil {
+		return false
+	}
+	spawnPhase := s.successLookup.SpawnPhase(task)
+	if spawnPhase == "" {
+		return false
+	}
+	return taskPhaseString(task) != spawnPhase
+}
+
+// taskPhaseString returns the task's current phase, or "" when it carries none.
+func taskPhaseString(task lib.Task) string {
+	if phase := task.Frontmatter.Phase(); phase != nil {
+		return string(*phase)
+	}
+	return ""
+}
+
+// clearCurrentJob converges a task whose Job is gone but whose run succeeded.
+func (s *zombieSweeper) clearCurrentJob(
+	ctx context.Context,
+	task lib.Task,
+	taskID lib.TaskIdentifier,
+	jobName string,
+) {
+	if err := s.publisher.PublishClearCurrentJob(ctx, task, jobName); err != nil {
+		glog.Errorf(
+			"zombie sweeper: clear current_job for task %s (job %s): %v",
+			taskID, jobName, err,
+		)
+		return
+	}
+	s.taskStore.DeleteIfCurrentJob(taskID, jobName)
+}
+
+// publishFailure publishes a zombie failure for one task.
+func (s *zombieSweeper) publishFailure(
+	ctx context.Context,
+	taskID lib.TaskIdentifier,
+	task lib.Task,
+	jobName string,
+	reason ZombieReason,
+	elapsed time.Duration,
+) {
 	// No pod: the sweeper writes no log tail, and the arm no longer needs one.
 	if err := s.publisher.PublishFailure(ctx, task, jobName, reason.String(), nil); err != nil {
 		glog.Errorf(

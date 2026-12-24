@@ -309,6 +309,38 @@ var _ = Describe("SuccessStore", func() {
 		})
 	})
 
+	Describe("Latest", func() {
+		It("returns the newest record across phases with its phase", func() {
+			older := leaseTestT0.Add(-3 * libtime.Hour).Time()
+			newer := leaseTestT0.Add(-1 * libtime.Hour).Time()
+			seedSuccess("tid-a", "planning", older, leaseTestT0.Add(retention))
+			seedSuccess("tid-a", "execution", newer, leaseTestT0.Add(retention))
+
+			phase, got, ok, err := store.Latest(ctx, "tid-a")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ok).To(BeTrue())
+			Expect(phase).To(Equal("execution"))
+			Expect(got.Time().Equal(newer)).To(BeTrue())
+		})
+
+		It("ignores a record whose lease has passed and a failure that supersedes", func() {
+			seedSuccess(
+				"tid-a", "planning", leaseTestT0.Add(-2*libtime.Hour).Time(),
+				leaseTestT0.Add(-libtime.Hour),
+			)
+			_, _, ok, err := store.Latest(ctx, "tid-a")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ok).To(BeFalse())
+
+			at := leaseTestT0.Add(-30 * libtime.Minute).Time()
+			seedSuccess("tid-a", "planning", at, leaseTestT0.Add(retention))
+			Expect(store.RecordFailure(ctx, "tid-a", libtime.DateTime(at))).To(Succeed())
+			_, _, ok, err = store.Latest(ctx, "tid-a")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ok).To(BeFalse())
+		})
+	})
+
 	Describe("Snapshot", func() {
 		It("answers every task and phase from one list", func() {
 			execution := leaseTestT0.Add(-2 * libtime.Hour).Time()
