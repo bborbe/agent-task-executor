@@ -1,0 +1,42 @@
+name: Lock Race Probe
+
+# Runs the task-file lock race (task DoD2) on a push to this branch only:
+# builds the released git-rest v0.51.0 and vault-api v0.96.0 from source, runs
+# two of each against one throwaway remote, and drives two executors running
+# this branch's v0.76.0 lock path (Job start is the existing test double).
+on:
+  push:
+    branches:
+      - test/lock-race-probe
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run lock race probe
+        shell: bash
+        env:
+          GIT_REST_REF: v0.51.0
+          VAULT_API_REF: v0.96.0
+          WORKDIR: ${{ runner.temp }}/lock-race-probe
+        run: bash hack/lock-race-probe.sh 2>&1 | tee "$RUNNER_TEMP/lock-race-probe.log"
+
+      - name: Upload probe log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lock-race-probe-log
+          path: ${{ runner.temp }}/lock-race-probe.log
