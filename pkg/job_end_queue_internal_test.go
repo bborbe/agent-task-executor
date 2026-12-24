@@ -56,6 +56,19 @@ type endFlakyReleaser struct {
 
 func (r *endFlakyReleaser) ReleaseTaskClaim(context.Context, lib.TaskIdentifier) {}
 
+func (r *endFlakyReleaser) ReleaseTaskLock(
+	context.Context,
+	lib.TaskIdentifier,
+	string,
+	time.Time,
+	string,
+	string,
+	bool,
+	time.Time,
+) error {
+	return nil
+}
+
 func (r *endFlakyReleaser) ReleaseTaskClaimAfterSuccess(
 	_ context.Context,
 	taskID lib.TaskIdentifier,

@@ -1,7 +1,9 @@
 ---
 status: approved
 approved: "2026-12-24T13:52:38Z"
+generating: "2026-12-24T14:01:07Z"
 branch: dark-factory/spec-028
+task: ece40861-71ae-5d8a-93f4-4fe6481190f6
 ---
 
 ## Summary

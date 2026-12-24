@@ -9,6 +9,7 @@ import (
 	"time"
 
 	lib "github.com/bborbe/agent"
+	"github.com/bborbe/errors"
 	libtime "github.com/bborbe/time"
 	"github.com/golang/glog"
 
@@ -69,12 +70,17 @@ func (h *taskEventHandler) ReleaseTaskClaimAfterSuccess(
 	phase string,
 	completedAt time.Time,
 ) error {
+	if h.lockEnabled {
+		// Lock mode holds no claim lease and writes no success record: the task
+		// file is the record, and the Job's lock annotations drive the release.
+		return nil
+	}
 	// Recorded first, and in every claim-taking mode. The hold below covers the peer
 	// window; the record covers the restart — a fresh pod has never heard of the
 	// success, so without it the suppression is lost on every deploy. The two are
 	// written through one end point rather than a second parallel path.
 	recordErr := h.recordTaskSuccess(ctx, taskID, phase, completedAt)
-	if h.lockEnabled || h.claimMode == pkg.ClaimModeOff {
+	if h.claimMode == pkg.ClaimModeOff {
 		return recordErr
 	}
 	unlockClaim := h.lockClaimRelease(taskID)
@@ -87,6 +93,54 @@ func (h *taskEventHandler) ReleaseTaskClaimAfterSuccess(
 		},
 	)
 	return recordErr
+}
+
+// ReleaseTaskLock releases (or holds) the task-file lock using the values from
+// the Job's annotations. In lock mode it delegates to the lock manager's
+// ReleaseFromJob; with the lock off it is a no-op returning nil, because the
+// job watcher only calls it for a Job carrying a lock id, which a lock-off Job
+// never has.
+//
+// The per-task claim-release lock and the spawn-pending guard are the same as
+// the claim release path: a spawn in flight for the task holds the lock for the
+// replacement Job, so a terminal event arriving during that window must not
+// release it.
+func (h *taskEventHandler) ReleaseTaskLock(
+	ctx context.Context,
+	taskID lib.TaskIdentifier,
+	lockID string,
+	lockValidUntil time.Time,
+	takeStatus string,
+	takePhase string,
+	succeeded bool,
+	completedAt time.Time,
+) error {
+	if !h.lockEnabled || h.lockManager == nil {
+		return nil
+	}
+	unlockClaim := h.lockClaimRelease(taskID)
+	defer unlockClaim()
+	if h.spawnPendingFor(taskID) {
+		glog.V(2).Infof(
+			"event=lock_release_skipped task=%s lock_id=%s reason=spawn_pending",
+			taskID,
+			lockID,
+		)
+		return nil
+	}
+	if err := h.lockManager.ReleaseFromJob(
+		ctx,
+		string(taskID),
+		lockID,
+		lockValidUntil,
+		takeStatus,
+		takePhase,
+		succeeded,
+		completedAt,
+	); err != nil {
+		return errors.Wrapf(ctx, err, "release lock for task %s", taskID)
+	}
+	return nil
 }
 
 // releaseTaskClaimLocked is ReleaseTaskClaim's body for a caller that already
