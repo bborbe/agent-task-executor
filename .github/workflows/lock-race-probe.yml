@@ -39,4 +39,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lock-race-probe-log
-          path: ${{ runner.temp }}/lock-race-probe.log
+          path: |
+            ${{ runner.temp }}/lock-race-probe.log
+            ${{ runner.temp }}/lock-race-probe/probe-dump.log

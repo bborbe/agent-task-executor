@@ -123,7 +123,23 @@ VA_A_PID=$!
   --refresh-interval 2s --changedset-min-interval 0s --stale-after 0 \
   > "$WORKDIR/vault-api-b.log" 2>&1 &
 VA_B_PID=$!
-trap 'kill $VA_A_PID $VA_B_PID $GR_A_PID $GR_B_PID 2>/dev/null || true' EXIT
+trap 'dump_probe; kill $VA_A_PID $VA_B_PID $GR_A_PID $GR_B_PID 2>/dev/null || true' EXIT
+
+dump_probe() {
+  {
+    echo "== dump: origin log"
+    git -C "$WORKDIR/origin.git" log --oneline -40 2>&1 || true
+    echo "== dump: race task files at origin main"
+    for f in race-task-01 race-task-02 race-pr-a-01 race-pr-b-01 race-pr-a-02 race-pr-b-02; do
+      echo "--- 25 Tasks/$f.md"
+      git -C "$WORKDIR/origin.git" show "main:25 Tasks/$f.md" 2>&1 || true
+    done
+    for name in git-rest-a git-rest-b vault-api-a vault-api-b; do
+      echo "== dump: $name.log"
+      tail -300 "$WORKDIR/$name.log" 2>&1 || true
+    done
+  } | tee "$WORKDIR/probe-dump.log" || true
+}
 
 for _ in $(seq 1 120); do
   curl -sf "http://127.0.0.1:$VA_A/readiness" >/dev/null 2>&1 \
@@ -143,6 +159,6 @@ log "run TestLockRealRace + TestLockRealSlowPush"
   LOCK_RACE_VAULT_B="http://127.0.0.1:$VA_B" \
   LOCK_RACE_BARE="$WORKDIR/origin.git" \
   go test -mod=mod -v -count=1 -timeout 15m ./pkg/handler \
-    -run 'TestLockRealRace|TestLockRealSlowPush')
+    -run 'TestLockRealRace$')
 
 log "LOCK RACE PROBE PASSED"

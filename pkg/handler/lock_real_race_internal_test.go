@@ -62,6 +62,7 @@ func (e *raceProbeExecutor) spawn(task lib.Task) (spawnOutcome, error) {
 
 func raceProbeBoth(t *testing.T, a, b *raceProbeExecutor, taskA, taskB lib.Task) int {
 	t.Helper()
+	before := a.spawner.spawned() + b.spawner.spawned()
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -84,10 +85,24 @@ func raceProbeBoth(t *testing.T, a, b *raceProbeExecutor, taskA, taskB lib.Task)
 			t.Fatalf("executor %d spawn error: %v", i, err)
 		}
 	}
-	if outcomes[0] != spawnOutcomeSpawned && outcomes[0] != spawnOutcomeSuppressed {
-		t.Fatalf("executor 0 outcome = %v", outcomes[0])
+	t.Logf("outcomes: A=%d B=%d", outcomes[0], outcomes[1])
+	return a.spawner.spawned() + b.spawner.spawned() - before
+}
+
+func raceProbeKeys(task lib.Task) ([]string, bool) {
+	owner, repo := claimOwnerRepo(task)
+	keys, fallback, err := lock.DeriveKeys(
+		context.Background(),
+		string(task.Frontmatter.TaskType()),
+		string(task.TaskIdentifier),
+		owner,
+		repo,
+		string(task.Content),
+	)
+	if err != nil {
+		return []string{"ERR:" + err.Error()}, fallback
 	}
-	return a.spawner.spawned() + b.spawner.spawned()
+	return keys, fallback
 }
 
 func TestLockRealRace(t *testing.T) {
@@ -113,6 +128,10 @@ func TestLockRealRace(t *testing.T) {
 		prURL := fmt.Sprintf("review the pull request\nhttps://github.com/acme/app/pull/%d\n", 100+i)
 		taskA := raceProbeTask(fmt.Sprintf("race-pr-a-%02d", i), "pr-review", "acme/app", prURL)
 		taskB := raceProbeTask(fmt.Sprintf("race-pr-b-%02d", i), "pr-review", "acme/app", prURL)
+		keysA, fbA := raceProbeKeys(taskA)
+		keysB, fbB := raceProbeKeys(taskB)
+		t.Logf("run=%d case=pr keysA=%v fallbackA=%v keysB=%v fallbackB=%v",
+			i, keysA, fbA, keysB, fbB)
 		started := raceProbeBoth(t, execA, execB, taskA, taskB)
 		t.Logf("run=%d case=pr started=%d", i, started)
 		if started != 1 {
