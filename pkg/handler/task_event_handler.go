@@ -21,7 +21,6 @@ import (
 	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/golang/glog"
-	"github.com/google/uuid"
 
 	agentv1 "github.com/bborbe/agent-task-executor/k8s/apis/agent.benjamin-borbe.de/v1"
 	pkg "github.com/bborbe/agent-task-executor/pkg"
@@ -242,6 +241,7 @@ func NewTaskEventHandler(
 		refusedGates:            make(map[lib.TaskIdentifier]string),
 		queuedAtStamps:          make(map[lib.TaskIdentifier]string),
 		spawnLocks:              make(map[string]*sync.Mutex),
+		spawnReservations:       make(map[lib.TaskIdentifier]*spawnReservation),
 		startQueue:              newStartQueue(currentDateTime),
 		view:                    view,
 		vaultMatcher:            NewVaultMatcher(taskVault, nil),
@@ -289,6 +289,11 @@ type taskEventHandler struct {
 	queuedAtStamps map[lib.TaskIdentifier]string
 	spawnLocksMu   sync.Mutex
 	spawnLocks     map[string]*sync.Mutex
+	// spawnReservationsMu guards spawnReservations: the places held for tasks
+	// whose start is between admission and the Job appearing in the active list.
+	// See spawn_reservation.go.
+	spawnReservationsMu sync.Mutex
+	spawnReservations   map[lib.TaskIdentifier]*spawnReservation
 	// startQueue decouples the Kafka consumer from the spawn path: ConsumeMessage
 	// enqueues the task and returns, and the starters (RunStartWorker) run the
 	// claim and Job create. See start_queue.go. startWorkers is the number of
@@ -394,9 +399,16 @@ type taskEventHandler struct {
 	jobLookupDeniedLoggedAt map[string]time.Time
 }
 
-// lockAssigneeSpawn serializes the count-then-spawn sequence for one assignee and
-// returns the unlock func. It is the mutual exclusion that makes MaxConcurrentJobs
-// an actual cap rather than an advisory hint.
+// lockAssigneeSpawn serializes the admission count-then-reserve sequence for one
+// assignee and returns the unlock func. It is the mutual exclusion that makes
+// MaxConcurrentJobs an actual cap rather than an advisory hint.
+//
+// The lock is held for the pre-claim gates and the admission count, which
+// reserves the task's place, and again around the pre-Job re-check and the Job
+// create. It is NOT held across the claim: a slow vault-api claim of one task
+// must not hold up another start of the same assignee, and the reservation
+// counts the task as running while its claim is in flight. See
+// spawn_reservation.go.
 //
 // Without it the cap is a check-then-act race: spawnIfNeeded is reached from two
 // goroutines — the Kafka consumer (consumer.Consume) and the deferred-respawn loop
@@ -436,6 +448,9 @@ func (h *taskEventHandler) lockAssigneeSpawn(assignee string) func() {
 // the per-assignee active set when the assignee is known, so a reconcile pass
 // costs one list per assignee rather than one per task. An empty assignee cannot
 // key that set, so it falls back to the direct lookup.
+//
+// The caller holds the per-assignee spawn lock when the assignee is known; the
+// fresh active set is also used to reconcile that assignee's spawn reservations.
 func (h *taskEventHandler) isJobActive(
 	ctx context.Context,
 	task lib.Task,
@@ -470,6 +485,7 @@ func (h *taskEventHandler) isJobActive(
 			task.TaskIdentifier,
 		)
 	}
+	h.reconcileSpawnReservations(ctx, namespace, config.Assignee, activeSet)
 	return activeSet[task.TaskIdentifier], nil
 }
 
@@ -971,80 +987,25 @@ func (h *taskEventHandler) spawnIfNeededClaimed(
 		return spawnOutcomeSuppressed, err
 	}
 
-	// Held across the cap check AND the SpawnJob call below, so no other goroutine
-	// can observe a stale Job count in between. Taken unconditionally (for any
-	// resolved config, capped or not) because three goroutines reach spawnIfNeeded
-	// — the Kafka consumer, the deferred-respawn loop, and the reconcile loop
-	// (spec 005) — and for an UNCAPPED assignee they must still serialize
-	// count-then-spawn so two of them cannot both read IsJobActive=false before
-	// either creates the Job and double-spawn the same task. Spawns are rare
-	// against Job runtimes measured in minutes, so the per-assignee serialization
-	// costs nothing measurable. config is nil only for tasks that never reach this
-	// code (empty assignee is filtered upstream); the nil guard stays defensive.
-	if config != nil {
-		defer h.lockAssigneeSpawn(config.Assignee)()
+	// Every gate and the admission count run under the per-assignee spawn lock,
+	// which also reserves this task's place for the slow claim that follows. The
+	// lock is then released, so a slow claim of one task never holds up another
+	// start of the same assignee. See spawn_reservation.go.
+	reserved, outcome, err := h.reserveSpawnSlot(ctx, task, config, claim)
+	if err != nil || !reserved {
+		return outcome, err
 	}
 
-	active, err := h.isJobActive(ctx, task, config)
-	if err != nil {
-		// A refused identity is not a transient read failure: the reconcile floor
-		// re-drives this task once the credential or grant is restored, so
-		// suppressing here is the deferral. Returning the error would exit
-		// ConsumeMessage and restart the executor for every assignee at once.
-		if h.handleJobLookupDenied(err) {
-			return spawnOutcomeSuppressed, nil
+	// The reservation is released on every path that does not create a Job —
+	// claim failure, a suppressed re-check, an error or a panic. Once a Job
+	// exists the reservation stays until the Job is seen in the active list.
+	keepReservation := false
+	defer func() {
+		if !keepReservation {
+			h.releaseSpawnReservation(task.TaskIdentifier)
 		}
-		metrics.TaskEventsTotal.WithLabelValues("error").Inc()
-		return spawnOutcomeSuppressed, err
-	}
-	if active {
-		glog.V(3).Infof("skip task %s: active job exists", task.TaskIdentifier)
-		metrics.TaskEventsTotal.WithLabelValues("skipped_active_job").Inc()
-		return spawnOutcomeSuppressed, nil
-	}
+	}()
 
-	// Suppress inside the write-back grace, park past it — one clock, one call.
-	if h.suppressOrPark(ctx, task) {
-		return spawnOutcomeSuppressed, nil
-	}
-
-	// The last bound, and the only one that covers every path — see
-	// maxConsecutiveRedrives.
-	if h.redriveStreakCapped(ctx, task) {
-		return spawnOutcomeCapped, nil
-	}
-
-	capped, err := h.deferIfNotAdmitted(ctx, task, config, claim)
-	if err != nil {
-		if h.handleJobLookupDenied(err) {
-			return spawnOutcomeSuppressed, nil
-		}
-		metrics.TaskEventsTotal.WithLabelValues("error").Inc()
-		return spawnOutcomeSuppressed, err
-	}
-	if capped {
-		return spawnOutcomeSuppressed, nil
-	}
-
-	// Scoped trigger budget: check only. The counter write is published by
-	// recordTriggerSpawn after SpawnJob succeeds, so an infrastructure failure
-	// cannot burn one of the task's attempts. A refusal writes its own reason
-	// onto the record; a failed write still suppresses the spawn.
-	if suppress, err := h.triggerBudgetRefusesSpawn(ctx, task); suppress {
-		return spawnOutcomeSuppressed, err
-	}
-
-	// The last two refusals before the Job is created, together: the claim epoch
-	// and the vault index. See finalSpawnRefusals.
-	if h.finalSpawnRefusals(ctx, task, claim) {
-		return spawnOutcomeSuppressed, nil
-	}
-
-	// Lease claim: taken after every existing gate and immediately before the Job
-	// is created, under the per-assignee spawn lock taken above. Taken earlier it
-	// would hold a lease for a task a gate skips; taken later it could not prevent
-	// the duplicate it exists to prevent. Do not confuse this lease with the
-	// deferred-removal claim argument of this function.
 	// Marked BEFORE the claim: acquireSpawnClaim stores the fresh claim, so a
 	// marker set after it would leave the window between the claim and the marker
 	// wide enough for a terminal event for the previous Job to see a
@@ -1053,69 +1014,46 @@ func (h *taskEventHandler) spawnIfNeededClaimed(
 	h.markSpawnPending(task.TaskIdentifier)
 	defer h.clearSpawnPending(task.TaskIdentifier)
 
-	unlockClaim := h.lockClaimRelease(task.TaskIdentifier)
-	acquired := h.acquireSpawnClaim(ctx, task, config)
-	unlockClaim()
+	// Lease claim: taken outside the per-assignee spawn lock, after every
+	// existing gate and immediately before the Job is created. Taken earlier it
+	// would hold a lease for a task a gate skips; taken later it could not
+	// prevent the duplicate it exists to prevent. The reservation taken above
+	// counts this task as running for the cap while the claim is in flight. Do
+	// not confuse this lease with the deferred-removal claim argument of this
+	// function.
+	acquired := func() bool {
+		unlockClaim := h.lockClaimRelease(task.TaskIdentifier)
+		defer unlockClaim()
+		return h.acquireSpawnClaim(ctx, task, config)
+	}()
 	if !acquired {
 		return spawnOutcomeSuppressed, nil
 	}
 
-	spawned, err := h.spawnClaimedJob(ctx, task, config)
+	// A claim taken for a spawn that never creates a Job must be released at
+	// once: left held it blocks the task's own retry until the jobless grace
+	// expires (300 s). Every return after this point that did not create a Job
+	// releases the claim; a created Job sets keepClaim and leaves the release to
+	// the Job's terminal event.
+	keepClaim := false
+	defer func() {
+		if !keepClaim {
+			h.releaseSpawnClaim(ctx, task.TaskIdentifier)
+		}
+	}()
+
+	// Re-take the per-assignee spawn lock for the active-Job and admission
+	// re-check and the Job create itself; the claim marker and the spawn
+	// notification run outside it.
+	jobName, spawned, err := h.spawnWithReservation(ctx, task, config, claim)
+	if jobName != "" {
+		keepReservation = true
+		keepClaim = true
+	}
 	if err != nil || !spawned {
 		return spawnOutcomeSuppressed, err
 	}
 	return spawnOutcomeSpawned, nil
-}
-
-// spawnClaimedJob creates the Job for a task whose claim is already held, and
-// records it. The caller holds the in-flight marker across this call — from
-// before the claim through storeSpawnedJob — because between the claim and the
-// store entry there is no Job name to compare against, so a terminal event for
-// the previous Job would otherwise look current and release the claim.
-func (h *taskEventHandler) spawnClaimedJob(
-	ctx context.Context,
-	task lib.Task,
-	config *pkg.AgentConfiguration,
-) (bool, error) {
-	// Generated once per spawn and threaded through the Job env and the frontmatter notification.
-	sessionID := uuid.NewString()
-	spawnAt := h.currentDateTime.Now().Time()
-	// The Job deadline is capped by the window that admitted the task, so a task
-	// with its own window is not cut off at the agent's window close.
-	spawnConfig := *config
-	spawnConfig.RunWindow = pkg.EffectiveRunWindow(task, config.RunWindow)
-	jobName, err := h.jobSpawner.SpawnJob(ctx, task, spawnConfig, sessionID)
-	if err != nil {
-		metrics.TaskEventsTotal.WithLabelValues("error").Inc()
-		// A claim taken for a Job that was never created must not stay held.
-		// Every SpawnJob error but one precedes the Job create, and an
-		// AlreadyExists answer is success; the accepted window is a lost
-		// Create response, where the Job exists and this release drops its
-		// claim until the lease expires. The pending marker is cleared first:
-		// this is the one release that must go through.
-		unlockRelease := h.lockClaimRelease(task.TaskIdentifier)
-		h.clearSpawnPending(task.TaskIdentifier)
-		h.releaseTaskClaimLocked(ctx, task.TaskIdentifier)
-		unlockRelease()
-		return false, errors.Wrapf(
-			ctx,
-			&spawnJobError{err: err},
-			"spawn job for task %s failed",
-			task.TaskIdentifier,
-		)
-	}
-
-	// The Job exists from here on, so the claim may carry the marker that tells a
-	// peer taking it over that this holder actually ran the task. Deliberately
-	// after SpawnJob and before finishSpawn: a marker written at acquisition would
-	// claim a Job that does not exist, which is the defect the guard's own
-	// evidence rule exists to reject.
-	h.markClaimSpawned(ctx, task)
-
-	if err := h.finishSpawn(ctx, task, config, jobName, sessionID, spawnAt); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 // storeSpawnedJob records the task under the job that was actually spawned. The

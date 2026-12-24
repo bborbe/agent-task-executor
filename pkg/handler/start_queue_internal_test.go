@@ -122,6 +122,33 @@ func TestStartQueueMetricsReportLengthAndOldestAge(t *testing.T) {
 	}
 }
 
+func TestStartQueueOldestAgeRefreshesWhileBacklogIsWorked(t *testing.T) {
+	parse := func(value string) libtime.DateTime {
+		d, err := libtime.ParseDateTime(context.Background(), value)
+		if err != nil {
+			t.Fatalf("parse %s: %v", value, err)
+		}
+		return *d
+	}
+	now := libtime.NewCurrentDateTime()
+	now.SetNow(parse("2026-12-23T10:00:00Z"))
+	q := newStartQueue(now)
+	q.enqueue(startTask("t1", "first"), nil, nil, false)
+	q.enqueue(startTask("t2", "second"), nil, nil, false)
+
+	// While a backlog exists next() returns immediately with the next entry, so
+	// the idle metrics tick never runs. The oldest-age gauge must still refresh
+	// as the backlog is worked, or it reads 0 under backlog (measured 2026-12-24
+	// on nuke prod: the gauge stayed at 0 with 165 tasks queued).
+	now.SetNow(parse("2026-12-23T10:00:06Z"))
+	if _, ok := q.next(context.Background()); !ok {
+		t.Fatal("next returned false")
+	}
+	if got := testutil.ToFloat64(metrics.StartQueueOldestAgeSeconds); got != 6 {
+		t.Fatalf("executor_start_queue_oldest_age_seconds under backlog = %v, want 6", got)
+	}
+}
+
 func TestStartQueueIdenticalRepeatsLeaveNoOrderEntries(t *testing.T) {
 	q := newStartQueue(libtime.NewCurrentDateTime())
 	cfg := &pkg.AgentConfiguration{Assignee: "a"}
