@@ -322,9 +322,13 @@ claimed → held → renewed / recovered / lost / fenced / released
   holder matches this cluster, the listed task id is the claimant this call
   sent, the listed lease ends about now + `LeaseDuration` (within
   `recoveryLeaseSkew`), and — when the key held a claim before the call — the
-  listed token differs from the prior one and its lease is later. A read-back
-  with another run's task id, the same token or an older lease is the claim that
-  was already there, not this call's write, and counts as `error`.
+  listed token differs from the prior one and its lease is later. The skew is
+  `RequestTimeout` + `ReadBackTimeout` + 20 s: the server stamps `lease_until`
+  at write time and the read-back runs after the write call returned, so the
+  write may have taken up to `RequestTimeout` and the read-back up to
+  `ReadBackTimeout` before the lease is compared, plus server clock skew. A
+  read-back with another run's task id, the same token or an older lease is the
+  claim that was already there, not this call's write, and counts as `error`.
 - `renew_failed` on a `409`: a `409` on the holder's own renew is not proof of a
   takeover — a git-rest conflict while the claim still names this holder answers
   `409` too. Both the primary and the secondary renew re-read the claim before

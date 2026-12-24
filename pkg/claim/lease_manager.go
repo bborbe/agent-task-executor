@@ -1509,9 +1509,15 @@ func claimTaskID(target ClaimTarget, taskID string) string {
 }
 
 // recoveryLeaseSkew is how far a recovered lease may sit from now +
-// LeaseDuration and still count as the fresh lease this call wrote. The server
-// stamps lease_until from its own clock, so a few seconds of skew are expected.
-const recoveryLeaseSkew = 30 * libtime.Second
+// LeaseDuration and still count as the fresh lease this call wrote.
+//
+// The server stamps lease_until = write time + LeaseDuration from its own clock,
+// and the read-back runs only after the write call has returned: the write may
+// have taken up to RequestTimeout before failing on the wire, and the read-back
+// itself is bounded by ReadBackTimeout. Add server clock skew and scheduling,
+// and the window must cover RequestTimeout + ReadBackTimeout plus a margin — a
+// smaller skew rejects a write that landed and only answered slowly.
+const recoveryLeaseSkew = RequestTimeout + ReadBackTimeout + 20*libtime.Second
 
 // recoveredOwnClaim reports whether a claim read back after a failed acquire is
 // the write this call made, rather than a claim that was already there.

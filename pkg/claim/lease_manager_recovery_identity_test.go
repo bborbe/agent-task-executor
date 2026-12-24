@@ -107,6 +107,42 @@ var _ = Describe("LeaseManager read-back identity after a failed acquire", func(
 		expectClaimDelta(before, snapshotClaims(), map[string]float64{"error": 1})
 	})
 
+	// A write that landed but answered only after RequestTimeout, whose read-back
+	// then ran for up to ReadBackTimeout, is still this call's write: the lease it
+	// shows is up to both bounds older than now + LeaseDuration, and the skew
+	// must cover them or a slow recovery is falsely rejected.
+	It("recovers a read-back whose lease aged by the write and read-back bounds", func() {
+		key := "claims/task/slow"
+		mgr := newTestManager(
+			"self",
+			claim.NewClaimRefClient(fake.URL(), "", ""),
+			job,
+			clock,
+		)
+		fake.SetFault(func(request fakeRequest) *fakeFault {
+			if request.Method != http.MethodPut {
+				return nil
+			}
+			return &fakeFault{
+				Status: http.StatusInternalServerError,
+				Apply:  true,
+				AfterApply: func() {
+					clock.SetNow(
+						leaseTestT0.Add(claim.RequestTimeout + claim.ReadBackTimeout),
+					)
+				},
+			}
+		})
+
+		before := snapshotClaims()
+		held, err := mgr.Claim(ctx, key, "t-slow")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(held).NotTo(BeNil())
+		Expect(held.Key).To(Equal(key))
+		Expect(mgr.HeldClaims()).To(HaveLen(1))
+		expectClaimDelta(before, snapshotClaims(), map[string]float64{"recovered": 1})
+	})
+
 	// A read-back that still carries the prior claim's token is that prior
 	// claim, not the write this call made — even when the lease it shows is
 	// fresh and every other check passes.
