@@ -19,10 +19,12 @@ import (
 	lib "github.com/bborbe/agent"
 	libk8s "github.com/bborbe/k8s"
 	libtime "github.com/bborbe/time"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	pkg "github.com/bborbe/agent-task-executor/pkg"
 	"github.com/bborbe/agent-task-executor/pkg/claim"
 	"github.com/bborbe/agent-task-executor/pkg/claim/claimtest"
+	"github.com/bborbe/agent-task-executor/pkg/metrics"
 	"github.com/bborbe/agent-task-executor/pkg/spawner"
 )
 
@@ -41,13 +43,8 @@ type lockTestSpawner struct {
 		namespace libk8s.Namespace,
 		assignee string,
 	) (map[lib.TaskIdentifier]bool, error)
-	jobExists      func(ctx context.Context, namespace libk8s.Namespace, jobName string) (bool, error)
-	jobExistsCalls []string
-	isActive       func(
-		ctx context.Context,
-		namespace libk8s.Namespace,
-		taskID lib.TaskIdentifier,
-	) (bool, error)
+	isActive      func(ctx context.Context, namespace libk8s.Namespace, taskID lib.TaskIdentifier) (bool, error)
+	isActiveCalls []lib.TaskIdentifier
 }
 
 func (s *lockTestSpawner) SpawnJob(
@@ -71,8 +68,12 @@ func (s *lockTestSpawner) IsJobActive(
 	namespace libk8s.Namespace,
 	taskID lib.TaskIdentifier,
 ) (bool, error) {
-	if s.isActive != nil {
-		return s.isActive(ctx, namespace, taskID)
+	s.mu.Lock()
+	s.isActiveCalls = append(s.isActiveCalls, taskID)
+	fn := s.isActive
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, namespace, taskID)
 	}
 	return false, nil
 }
@@ -97,17 +98,10 @@ func (s *lockTestSpawner) ListActiveJobs(
 }
 
 func (s *lockTestSpawner) JobExists(
-	ctx context.Context,
-	namespace libk8s.Namespace,
-	jobName string,
+	context.Context,
+	libk8s.Namespace,
+	string,
 ) (bool, error) {
-	s.mu.Lock()
-	s.jobExistsCalls = append(s.jobExistsCalls, jobName)
-	fn := s.jobExists
-	s.mu.Unlock()
-	if fn != nil {
-		return fn(ctx, namespace, jobName)
-	}
 	return false, nil
 }
 
@@ -125,11 +119,11 @@ func (s *lockTestSpawner) spawnCount() int {
 	return len(s.spawnCalls)
 }
 
-func (s *lockTestSpawner) jobExistenceReads() []string {
+func (s *lockTestSpawner) isActiveReads() []lib.TaskIdentifier {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]string, len(s.jobExistsCalls))
-	copy(out, s.jobExistsCalls)
+	out := make([]lib.TaskIdentifier, len(s.isActiveCalls))
+	copy(out, s.isActiveCalls)
 	return out
 }
 
@@ -355,9 +349,9 @@ func TestConcurrentStartsWithSlowClaimNeverExceedTheCap(t *testing.T) {
 	active := map[lib.TaskIdentifier]bool{}
 	spawner := &lockTestSpawner{
 		listActive: lockTestActiveLister(&activeMu, active),
-		// The created Jobs exist in the cluster even before the active list
+		// The created Jobs are active in the cluster even before the active list
 		// shows them, so a reservation is never freed by a stale list read.
-		jobExists: func(_ context.Context, _ libk8s.Namespace, _ string) (bool, error) {
+		isActive: func(_ context.Context, _ libk8s.Namespace, _ lib.TaskIdentifier) (bool, error) {
 			return true, nil
 		},
 	}
@@ -464,6 +458,9 @@ func TestTwoConcurrentStartsOfOneTaskCreateOneJob(t *testing.T) {
 		t.Fatal("first claim never started")
 	}
 
+	inFlightBefore := testutil.ToFloat64(
+		metrics.TaskEventsTotal.WithLabelValues("skipped_start_in_flight"),
+	)
 	secondDone := make(chan error, 1)
 	go func() {
 		_, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-same"), config, nil)
@@ -479,6 +476,11 @@ func TestTwoConcurrentStartsOfOneTaskCreateOneJob(t *testing.T) {
 	}
 	if got := spawner.spawnCount(); got != 0 {
 		t.Fatalf("second start spawned while the first was in flight: %d", got)
+	}
+	if got := testutil.ToFloat64(
+		metrics.TaskEventsTotal.WithLabelValues("skipped_start_in_flight"),
+	) - inFlightBefore; got != 1 {
+		t.Fatalf("skipped_start_in_flight delta = %v, want 1", got)
 	}
 
 	close(unblock)
@@ -613,7 +615,7 @@ func TestReservationIsFreedWhenTheJobIsSeenInTheActiveSet(t *testing.T) {
 	active := map[lib.TaskIdentifier]bool{}
 	spawner := &lockTestSpawner{
 		listActive: lockTestActiveLister(&activeMu, active),
-		jobExists: func(_ context.Context, _ libk8s.Namespace, _ string) (bool, error) {
+		isActive: func(_ context.Context, _ libk8s.Namespace, _ lib.TaskIdentifier) (bool, error) {
 			return true, nil
 		},
 	}
@@ -667,20 +669,20 @@ func TestReservationIsFreedWhenTheJobIsSeenInTheActiveSet(t *testing.T) {
 	}
 }
 
-// TestReservationIsKeptWhileTheJobExistsAndFreedWhenGone pins the job-by-name
-// read: a Job never seen in the active list keeps its reservation while the Job
-// still exists, and frees it once the Job is gone.
-func TestReservationIsKeptWhileTheJobExistsAndFreedWhenGone(t *testing.T) {
+// TestReservationIsKeptWhileTheJobIsActiveAndFreedWhenNotActive pins the
+// active-state read: a Job never seen in the active list keeps its reservation
+// while it is active, and frees it once it is gone or terminal.
+func TestReservationIsKeptWhileTheJobIsActiveAndFreedWhenNotActive(t *testing.T) {
 	ctx := context.Background()
 	now := libtime.NewCurrentDateTime()
 	now.SetNow(libtime.DateTime(time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)))
-	var existsMu sync.Mutex
-	jobExists := true
+	var activeMu sync.Mutex
+	active := true
 	spawner := &lockTestSpawner{
-		jobExists: func(_ context.Context, _ libk8s.Namespace, _ string) (bool, error) {
-			existsMu.Lock()
-			defer existsMu.Unlock()
-			return jobExists, nil
+		isActive: func(_ context.Context, _ libk8s.Namespace, _ lib.TaskIdentifier) (bool, error) {
+			activeMu.Lock()
+			defer activeMu.Unlock()
+			return active, nil
 		},
 	}
 	h := newLockTestHandler(t, spawner, pkg.ClaimModeOff, nil, now)
@@ -690,39 +692,106 @@ func TestReservationIsKeptWhileTheJobExistsAndFreedWhenGone(t *testing.T) {
 		t.Fatalf("start tid-a: %v", err)
 	}
 
-	// The Job still exists: the reservation stays held and the next task defers.
+	// The Job is active: the reservation stays held and the next task defers.
 	now.SetNow(libtime.DateTime(time.Date(2026, 12, 24, 0, 5, 0, 0, time.UTC)))
 	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-b"), config, nil); err != nil {
 		t.Fatalf("start tid-b: %v", err)
 	}
-	reads := spawner.jobExistenceReads()
+	reads := spawner.isActiveReads()
 	if len(reads) == 0 {
-		t.Fatal("expected the Job to be read by name")
+		t.Fatal("expected the Job's active state to be read")
 	}
 	for _, read := range reads {
-		if read != "job-tid-a" {
-			t.Fatalf("JobExists reads = %v, want only job-tid-a", reads)
+		if read != "tid-a" {
+			t.Fatalf("IsJobActive reads = %v, want only tid-a", reads)
 		}
 	}
 	if !h.hasSpawnReservation("tid-a") {
-		t.Fatal("reservation freed while the Job still exists")
+		t.Fatal("reservation freed while the Job is active")
 	}
 	if got := spawner.spawnCount(); got != 1 {
-		t.Fatalf("tid-b spawned while tid-a's Job still exists: %d", got)
+		t.Fatalf("tid-b spawned while tid-a's Job is active: %d", got)
 	}
 
-	// The Job is gone: the next attempt frees the reservation and spawns.
-	existsMu.Lock()
-	jobExists = false
-	existsMu.Unlock()
+	// The Job is gone or terminal: the next attempt frees the reservation and
+	// spawns without waiting for a Job TTL deletion.
+	activeMu.Lock()
+	active = false
+	activeMu.Unlock()
 	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-b"), config, nil); err != nil {
 		t.Fatalf("start tid-b: %v", err)
 	}
 	if h.hasSpawnReservation("tid-a") {
-		t.Fatal("reservation kept after the Job was gone")
+		t.Fatal("reservation kept after the Job was no longer active")
 	}
 	if got := spawner.spawnCount(); got != 2 {
-		t.Fatalf("tid-b did not spawn after the Job was gone: %d", got)
+		t.Fatalf("tid-b did not spawn after the Job was no longer active: %d", got)
+	}
+}
+
+// TestReservationFreedWhenTheJobIsTerminal pins the reviewer's blocking finding:
+// a terminal Job retained for ttlSecondsAfterFinished must not pin a concurrency
+// slot or block the next task until it is deleted. IsJobActive is false for a
+// terminal Job even though JobExists is still true.
+func TestReservationFreedWhenTheJobIsTerminal(t *testing.T) {
+	ctx := context.Background()
+	spawner := &lockTestSpawner{
+		isActive: func(_ context.Context, _ libk8s.Namespace, _ lib.TaskIdentifier) (bool, error) {
+			return false, nil
+		},
+	}
+	h := newLockTestHandler(t, spawner, pkg.ClaimModeOff, nil, nil)
+	config := lockTestConfig(1)
+
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-a"), config, nil); err != nil {
+		t.Fatalf("start tid-a: %v", err)
+	}
+	if !h.hasSpawnReservation("tid-a") {
+		t.Fatal("reservation not kept after the Job was created")
+	}
+
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-b"), config, nil); err != nil {
+		t.Fatalf("start tid-b: %v", err)
+	}
+	if h.hasSpawnReservation("tid-a") {
+		t.Fatal("terminal Job's reservation still pins the slot")
+	}
+	if got := spawner.spawnCount(); got != 2 {
+		t.Fatalf("tid-b did not spawn after tid-a's Job became terminal: %d", got)
+	}
+}
+
+// TestRecheckRefusesWhenTheTaskBecomesActiveBeforeTheJobCreate pins the
+// reviewer's blocking finding: the pre-Job re-check must not admit a duplicate
+// Job when the task's own reservation was reconciled away because the task now
+// has an active Job in the fresh active set.
+func TestRecheckRefusesWhenTheTaskBecomesActiveBeforeTheJobCreate(t *testing.T) {
+	ctx := context.Background()
+	var listCalls atomic.Int32
+	spawner := &lockTestSpawner{
+		listActive: func(
+			context.Context, libk8s.Namespace, string,
+		) (map[lib.TaskIdentifier]bool, error) {
+			// The first three reads (admission, pre-claim check, pre-Job check)
+			// see no active Job; the fourth, the re-check immediately before the
+			// Job create, sees the task active.
+			if listCalls.Add(1) >= 4 {
+				return map[lib.TaskIdentifier]bool{"tid-a": true}, nil
+			}
+			return map[lib.TaskIdentifier]bool{}, nil
+		},
+	}
+	h := newLockTestHandler(t, spawner, pkg.ClaimModeOff, nil, nil)
+	config := lockTestConfig(1)
+
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-a"), config, nil); err != nil {
+		t.Fatalf("start tid-a: %v", err)
+	}
+	if got := spawner.spawnCount(); got != 0 {
+		t.Fatalf("duplicate Job created after the task became active: %d", got)
+	}
+	if h.hasSpawnReservation("tid-a") {
+		t.Fatal("suppressed re-check left the reservation held")
 	}
 }
 

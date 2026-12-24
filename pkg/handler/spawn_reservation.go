@@ -9,8 +9,10 @@ import (
 	"time"
 
 	lib "github.com/bborbe/agent"
+	"github.com/bborbe/errors"
 	libk8s "github.com/bborbe/k8s"
 	"github.com/golang/glog"
+	"github.com/google/uuid"
 
 	pkg "github.com/bborbe/agent-task-executor/pkg"
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
@@ -73,7 +75,8 @@ func (h *taskEventHandler) releaseSpawnReservation(taskID lib.TaskIdentifier) {
 }
 
 // markSpawnReservationSpawned records the created Job on the task's reservation,
-// so a reconcile can read the Job by name while it is not in the active list.
+// so a reconcile can read the Job's active state while it is not in the active
+// list.
 func (h *taskEventHandler) markSpawnReservationSpawned(
 	taskID lib.TaskIdentifier,
 	jobName string,
@@ -115,15 +118,17 @@ func (h *taskEventHandler) reservationCount(assignee string, namespace libk8s.Na
 }
 
 // reconcileSpawnReservations frees the reservations for assignee in namespace
-// that the active set now accounts for, and those whose Job is gone. The caller
-// holds the per-assignee spawn lock and passes the fresh active set.
+// that the active set now accounts for, and those whose Job is no longer
+// active. The caller holds the per-assignee spawn lock and passes the fresh
+// active set.
 //
 // A reservation whose claim is still in flight (spawnedAt zero) is owned by its
 // goroutine, which releases it on error, panic or timeout, so this function
 // never expires it. For a reservation whose Job was created but is not in the
-// active list, the Job is read by name: it stays held while the Job still
-// exists (the list may lag, or the Job may be terminal but not yet deleted) and
-// is freed once the Job is gone.
+// active list, the Job's active state is read by task id: an active Job keeps
+// the reservation (the list may lag), while a Job that is gone or terminal frees
+// it at once — a terminal Job retained for ttlSecondsAfterFinished must not pin
+// a concurrency slot or block a same-task re-spawn until it is deleted.
 func (h *taskEventHandler) reconcileSpawnReservations(
 	ctx context.Context,
 	namespace libk8s.Namespace,
@@ -155,7 +160,7 @@ func (h *taskEventHandler) reconcileSpawnReservations(
 	h.spawnReservationsMu.Unlock()
 
 	for _, candidate := range toCheck {
-		exists, err := h.jobSpawner.JobExists(ctx, namespace, candidate.jobName)
+		active, err := h.jobSpawner.IsJobActive(ctx, namespace, candidate.taskID)
 		if err != nil {
 			// Fail closed: an unreadable Job keeps the reservation.
 			glog.Warningf(
@@ -164,7 +169,7 @@ func (h *taskEventHandler) reconcileSpawnReservations(
 			)
 			continue
 		}
-		if exists {
+		if active {
 			continue
 		}
 		h.releaseSpawnReservation(candidate.taskID)
@@ -273,15 +278,53 @@ func (h *taskEventHandler) reserveSpawnSlot(
 	return true, spawnOutcomeSpawned, nil
 }
 
-// spawnWithReservation re-takes the per-assignee spawn lock after the claim and
+// spawnWithReservation re-takes the per-assignee spawn lock after the claim,
 // re-checks the active Job and the concurrency cap immediately before the Job
-// is created, then creates it. The caller holds the task's reservation; a
-// false return leaves the reservation for the caller to release.
+// is created, and creates it. The lock is released before the claim marker and
+// the spawn notification, which write to the vault. The caller holds the task's
+// reservation; a false return leaves the reservation for the caller to release.
 func (h *taskEventHandler) spawnWithReservation(
 	ctx context.Context,
 	task lib.Task,
 	config *pkg.AgentConfiguration,
 	claim *deferredClaim,
+) (string, bool, error) {
+	// Generated once per spawn and threaded through the Job env and the
+	// frontmatter notification.
+	sessionID := uuid.NewString()
+	spawnAt := h.currentDateTime.Now().Time()
+
+	jobName, spawned, err := h.createJobWithLock(ctx, task, config, claim, sessionID, spawnAt)
+	if jobName != "" {
+		h.markSpawnReservationSpawned(task.TaskIdentifier, jobName)
+	}
+	if err != nil || !spawned {
+		return jobName, spawned, err
+	}
+
+	// The Job exists from here on, so the claim may carry the marker that tells a
+	// peer taking it over that this holder actually ran the task. Deliberately
+	// after SpawnJob and before finishSpawn: a marker written at acquisition would
+	// claim a Job that does not exist, which is the defect the guard's own
+	// evidence rule exists to reject. Both run outside the per-assignee lock,
+	// which is held only around the active-Job re-check, the cap re-check and
+	// SpawnJob.
+	h.markClaimSpawned(ctx, task)
+	if err := h.finishSpawn(ctx, task, config, jobName, sessionID, spawnAt); err != nil {
+		return jobName, false, err
+	}
+	return jobName, true, nil
+}
+
+// createJobWithLock runs the pre-Job re-checks and the Job create under the
+// per-assignee spawn lock.
+func (h *taskEventHandler) createJobWithLock(
+	ctx context.Context,
+	task lib.Task,
+	config *pkg.AgentConfiguration,
+	claim *deferredClaim,
+	sessionID string,
+	spawnAt time.Time,
 ) (string, bool, error) {
 	if config != nil {
 		defer h.lockAssigneeSpawn(config.Assignee)()
@@ -303,5 +346,42 @@ func (h *taskEventHandler) spawnWithReservation(
 		return "", false, nil
 	}
 
-	return h.spawnClaimedJob(ctx, task, config)
+	return h.createJob(ctx, task, config, sessionID, spawnAt)
+}
+
+// createJob creates the K8s Job for a task whose claim is already held. The
+// caller holds the in-flight marker across this call and the per-assignee spawn
+// lock. A SpawnJob error releases the claim: a claim taken for a Job that was
+// never created must not stay held.
+func (h *taskEventHandler) createJob(
+	ctx context.Context,
+	task lib.Task,
+	config *pkg.AgentConfiguration,
+	sessionID string,
+	spawnAt time.Time,
+) (string, bool, error) {
+	// The Job deadline is capped by the window that admitted the task, so a task
+	// with its own window is not cut off at the agent's window close.
+	spawnConfig := *config
+	spawnConfig.RunWindow = pkg.EffectiveRunWindow(task, config.RunWindow)
+	jobName, err := h.jobSpawner.SpawnJob(ctx, task, spawnConfig, sessionID)
+	if err != nil {
+		metrics.TaskEventsTotal.WithLabelValues("error").Inc()
+		// Every SpawnJob error but one precedes the Job create, and an
+		// AlreadyExists answer is success; the accepted window is a lost Create
+		// response, where the Job exists and this release drops its claim until
+		// the lease expires. The pending marker is cleared first: this is the one
+		// release that must go through.
+		unlockRelease := h.lockClaimRelease(task.TaskIdentifier)
+		h.clearSpawnPending(task.TaskIdentifier)
+		h.releaseTaskClaimLocked(ctx, task.TaskIdentifier)
+		unlockRelease()
+		return "", false, errors.Wrapf(
+			ctx,
+			&spawnJobError{err: err},
+			"spawn job for task %s failed",
+			task.TaskIdentifier,
+		)
+	}
+	return jobName, true, nil
 }

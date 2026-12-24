@@ -152,7 +152,10 @@ func (h *taskEventHandler) deferIfAtConcurrencyCap(
 			config.Assignee,
 		)
 	}
-	h.reconcileSpawnReservations(ctx, namespace, config.Assignee, activeSet)
+	// The reservations were reconciled against the fresh active set by
+	// isJobActive, which the caller runs under the same per-assignee spawn lock
+	// immediately before this check; reconciling again here would repeat the
+	// Job reads for no change in the count.
 	running := len(activeSet) + h.reservationCount(config.Assignee, namespace)
 	if running < capacity {
 		// Log the ADMIT decision, not just the deferral. Without this, an
@@ -183,6 +186,10 @@ func (h *taskEventHandler) deferIfAtConcurrencyCap(
 // is the bound the reservation was granted under, and re-reading would duplicate
 // the admission line for a quota that cannot be exceeded from inside this
 // process (one executor, reservations held under the same lock).
+//
+// The fresh active set is re-checked for this task before the cap count: if the
+// task now has an active Job, its reservation was reconciled away and the task
+// must be suppressed as a duplicate rather than admitted on the freed slot.
 func (h *taskEventHandler) recheckConcurrencyAdmission(
 	ctx context.Context,
 	task lib.Task,
@@ -191,7 +198,14 @@ func (h *taskEventHandler) recheckConcurrencyAdmission(
 ) (bool, error) {
 	admission, ok := h.spawnReservationAdmission(task.TaskIdentifier)
 	if !ok {
-		// No reservation means this task was not admitted; fail closed.
+		// No reservation means this task was not admitted; fail closed, but
+		// loudly: a missing reservation here is an unexpected state, not a
+		// routine skip.
+		glog.Warningf(
+			"event=spawn_recheck_no_reservation task=%s: suppressing spawn",
+			task.TaskIdentifier,
+		)
+		metrics.TaskEventsTotal.WithLabelValues("error").Inc()
 		return false, nil
 	}
 	if admission == nil || config == nil {
@@ -212,7 +226,13 @@ func (h *taskEventHandler) recheckConcurrencyAdmission(
 			config.Assignee,
 		)
 	}
-	h.reconcileSpawnReservations(ctx, namespace, config.Assignee, activeSet)
+	// isJobActive reconciled the reservations against its own fresh active set
+	// under this same lock, so the count below does not repeat the Job reads.
+	if activeSet[task.TaskIdentifier] {
+		glog.V(3).Infof("skip task %s: active job exists", task.TaskIdentifier)
+		metrics.TaskEventsTotal.WithLabelValues("skipped_active_job").Inc()
+		return false, nil
+	}
 	running := len(activeSet) + h.reservationCount(config.Assignee, namespace)
 	if running <= admission.capacity {
 		return true, nil

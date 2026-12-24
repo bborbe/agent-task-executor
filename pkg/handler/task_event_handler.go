@@ -21,7 +21,6 @@ import (
 	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/golang/glog"
-	"github.com/google/uuid"
 
 	agentv1 "github.com/bborbe/agent-task-executor/k8s/apis/agent.benjamin-borbe.de/v1"
 	pkg "github.com/bborbe/agent-task-executor/pkg"
@@ -1032,72 +1031,16 @@ func (h *taskEventHandler) spawnIfNeededClaimed(
 	}
 
 	// Re-take the per-assignee spawn lock for the active-Job and admission
-	// re-check and the Job create itself.
+	// re-check and the Job create itself; the claim marker and the spawn
+	// notification run outside it.
 	jobName, spawned, err := h.spawnWithReservation(ctx, task, config, claim)
 	if jobName != "" {
-		h.markSpawnReservationSpawned(task.TaskIdentifier, jobName)
 		keepReservation = true
 	}
 	if err != nil || !spawned {
 		return spawnOutcomeSuppressed, err
 	}
 	return spawnOutcomeSpawned, nil
-}
-
-// spawnClaimedJob creates the Job for a task whose claim is already held, and
-// records it. The caller holds the in-flight marker across this call — from
-// before the claim through storeSpawnedJob — because between the claim and the
-// store entry there is no Job name to compare against, so a terminal event for
-// the previous Job would otherwise look current and release the claim.
-//
-// It returns the created Job's name so the caller can keep the task's spawn
-// reservation until the Job shows up in the active list. The name is non-empty
-// once SpawnJob succeeded, even when finishSpawn then fails: the Job exists and
-// the reservation must stay.
-func (h *taskEventHandler) spawnClaimedJob(
-	ctx context.Context,
-	task lib.Task,
-	config *pkg.AgentConfiguration,
-) (string, bool, error) {
-	// Generated once per spawn and threaded through the Job env and the frontmatter notification.
-	sessionID := uuid.NewString()
-	spawnAt := h.currentDateTime.Now().Time()
-	// The Job deadline is capped by the window that admitted the task, so a task
-	// with its own window is not cut off at the agent's window close.
-	spawnConfig := *config
-	spawnConfig.RunWindow = pkg.EffectiveRunWindow(task, config.RunWindow)
-	jobName, err := h.jobSpawner.SpawnJob(ctx, task, spawnConfig, sessionID)
-	if err != nil {
-		metrics.TaskEventsTotal.WithLabelValues("error").Inc()
-		// A claim taken for a Job that was never created must not stay held.
-		// Every SpawnJob error but one precedes the Job create, and an
-		// AlreadyExists answer is success; the accepted window is a lost
-		// Create response, where the Job exists and this release drops its
-		// claim until the lease expires. The pending marker is cleared first:
-		// this is the one release that must go through.
-		unlockRelease := h.lockClaimRelease(task.TaskIdentifier)
-		h.clearSpawnPending(task.TaskIdentifier)
-		h.releaseTaskClaimLocked(ctx, task.TaskIdentifier)
-		unlockRelease()
-		return "", false, errors.Wrapf(
-			ctx,
-			&spawnJobError{err: err},
-			"spawn job for task %s failed",
-			task.TaskIdentifier,
-		)
-	}
-
-	// The Job exists from here on, so the claim may carry the marker that tells a
-	// peer taking it over that this holder actually ran the task. Deliberately
-	// after SpawnJob and before finishSpawn: a marker written at acquisition would
-	// claim a Job that does not exist, which is the defect the guard's own
-	// evidence rule exists to reject.
-	h.markClaimSpawned(ctx, task)
-
-	if err := h.finishSpawn(ctx, task, config, jobName, sessionID, spawnAt); err != nil {
-		return jobName, false, err
-	}
-	return jobName, true, nil
 }
 
 // storeSpawnedJob records the task under the job that was actually spawned. The
