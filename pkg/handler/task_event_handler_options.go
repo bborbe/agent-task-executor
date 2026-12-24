@@ -12,6 +12,7 @@ import (
 	agentv1 "github.com/bborbe/agent-task-executor/k8s/apis/agent.benjamin-borbe.de/v1"
 	pkg "github.com/bborbe/agent-task-executor/pkg"
 	"github.com/bborbe/agent-task-executor/pkg/claim"
+	"github.com/bborbe/agent-task-executor/pkg/lock"
 	"github.com/bborbe/agent-task-executor/pkg/spawner"
 )
 
@@ -113,10 +114,32 @@ func WithDeadLetterPublisher(publisher pkg.DeadLetterPublisher) HandlerOption {
 
 // WithStartWorkers turns on the start queue: ConsumeMessage only enqueues the
 // task and n starters (RunStartWorker) run the claim and Job create outside the
-// consumer. Zero (the default) keeps the inline start in ConsumeMessage.
+// consumer. Zero (the default) keeps the inline start in ConsumeMessage, except
+// in lock mode, where every entry point is routed through the start queue so
+// the spawn runs under the start budget.
 func WithStartWorkers(n int) HandlerOption {
 	return func(h *taskEventHandler) {
 		h.startWorkers = n
+	}
+}
+
+// WithLockManager attaches the task-file lock manager used in lock mode. Nil
+// leaves the lock path unwired; lock mode with a nil manager is a wiring
+// mistake, so tests always pair this with WithLockConfig(..., true).
+func WithLockManager(manager lock.Manager) HandlerOption {
+	return func(h *taskEventHandler) {
+		h.lockManager = manager
+	}
+}
+
+// WithLockConfig turns the task-file lock path on or off and supplies the
+// vault-api base URL the handler builds the per-task check URL from and the
+// NAME of the K8s Secret the Job's LOCK_CHECK_SECRET references.
+func WithLockConfig(baseURL, secretName string, enabled bool) HandlerOption {
+	return func(h *taskEventHandler) {
+		h.lockEnabled = enabled
+		h.lockBaseURL = baseURL
+		h.lockSecretName = secretName
 	}
 }
 

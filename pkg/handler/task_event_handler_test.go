@@ -32,6 +32,7 @@ import (
 	pkg "github.com/bborbe/agent-task-executor/pkg"
 	"github.com/bborbe/agent-task-executor/pkg/handler"
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
+	"github.com/bborbe/agent-task-executor/pkg/spawner"
 )
 
 func TestHandler(t *testing.T) {
@@ -269,7 +270,7 @@ var _ = Describe("TaskEventHandler", func() {
 			err := h.ConsumeMessage(ctx, buildMsg(task))
 			Expect(err).To(BeNil())
 			Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
-			_, spawnedTask, config, _ := fakeSpawner.SpawnJobArgsForCall(0)
+			_, spawnedTask, config, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
 			Expect(string(spawnedTask.TaskIdentifier)).To(Equal("tid-8"))
 			Expect(config.Image).To(Equal("my-image:latest"))
 		})
@@ -403,6 +404,7 @@ var _ = Describe("TaskEventHandler", func() {
 				_ lib.Task,
 				_ pkg.AgentConfiguration,
 				_ string,
+				_ *spawner.LockInfo,
 			) (string, error) {
 				spawned.Add(1)
 				return "job-name", nil
@@ -512,7 +514,7 @@ var _ = Describe("TaskEventHandler", func() {
 			Expect(err).To(BeNil())
 			Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
 			Expect(fakeResultPublisher.PublishSpawnNotificationCallCount()).To(Equal(1))
-			_, _, _, spawnSessionID := fakeSpawner.SpawnJobArgsForCall(0)
+			_, _, _, spawnSessionID, _ := fakeSpawner.SpawnJobArgsForCall(0)
 			_, calledTask, calledJobName, notifiedSessionID :=
 				fakeResultPublisher.PublishSpawnNotificationArgsForCall(0)
 			Expect(string(calledTask.TaskIdentifier)).To(Equal("test-task-uuid-1234"))
@@ -527,7 +529,7 @@ var _ = Describe("TaskEventHandler", func() {
 			err = h.ConsumeMessage(ctx, buildMsg(secondTask))
 			Expect(err).To(BeNil())
 			Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(2))
-			_, _, _, secondSessionID := fakeSpawner.SpawnJobArgsForCall(1)
+			_, _, _, secondSessionID, _ := fakeSpawner.SpawnJobArgsForCall(1)
 			Expect(secondSessionID).NotTo(Equal(spawnSessionID))
 		})
 

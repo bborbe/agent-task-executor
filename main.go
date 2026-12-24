@@ -36,6 +36,7 @@ import (
 	"github.com/bborbe/agent-task-executor/pkg/claim"
 	"github.com/bborbe/agent-task-executor/pkg/factory"
 	"github.com/bborbe/agent-task-executor/pkg/handler"
+	"github.com/bborbe/agent-task-executor/pkg/lock"
 	"github.com/bborbe/agent-task-executor/pkg/memlimit"
 	"github.com/bborbe/agent-task-executor/pkg/probe"
 )
@@ -99,17 +100,19 @@ type application struct {
 	// queues a task and this many starters run the claim and Job create outside
 	// the consumer. 0 keeps the inline start in the consumer. Default 1 until
 	// pkg/claim is safe for concurrent claims; raise it then.
-	StartWorkers int `required:"false" arg:"start-workers" env:"START_WORKERS" usage:"Number of starter workers that run the spawn path outside the Kafka consumer (0 = inline start)" default:"1"`
+	StartWorkers int `required:"false" arg:"start-workers"                  env:"START_WORKERS"                  usage:"Number of starter workers that run the spawn path outside the Kafka consumer (0 = inline start)"                                                                                                                                                                                    default:"1"`
 	// ReconcileCandidateTimeout bounds one candidate drive. It is deliberately
 	// separate from ReconcilePassTimeout: the pass deadline must not cancel an
 	// in-flight claim read.
-	ReconcileCandidateTimeout time.Duration `required:"false" arg:"reconcile-candidate-timeout" env:"RECONCILE_CANDIDATE_TIMEOUT" usage:"Deadline for one candidate drive" default:"60s"`
+	ReconcileCandidateTimeout time.Duration `required:"false" arg:"reconcile-candidate-timeout"    env:"RECONCILE_CANDIDATE_TIMEOUT"    usage:"Deadline for one candidate drive"                                                                                                                                                                                                                                                   default:"60s"`
 	// SkipCRCCorruption makes the task-view reader step over a corrupt record
 	// batch instead of exiting. It is off by default because a skipped batch is
 	// lost data: turn it on only for a topic whose compacted log carries bytes
 	// that will never age out (retention.ms=-1), where the alternative is a
 	// crash-loop that blocks every task on the cluster.
 	SkipCRCCorruption bool `required:"false" arg:"skip-crc-corruption"            env:"SKIP_CRC_CORRUPTION"            usage:"Skip corrupt Kafka record batches in the task-view reader instead of crashing; the skipped messages are lost"                                                                                                                                                                       default:"false"`
+
+	LockEnabled bool `required:"false" arg:"lock-enabled" env:"LOCK_ENABLED" usage:"Take the task-file lock through vault-api before a Job; off uses the claim-ref path" default:"false"`
 }
 
 // vaultSlugRegexp mirrors the controller's VAULT_NAME validation (pkg/routing):
@@ -228,7 +231,9 @@ func (a *application) validateClaimTransport(
 	ctx context.Context,
 	claimMode pkg.ClaimMode,
 ) error {
-	if !claimMode.TakesClaim() {
+	if a.LockEnabled || !claimMode.TakesClaim() {
+		// Lock mode does not use the claim transport; validateLockTransport
+		// checks the settings the lock path needs instead.
 		return nil
 	}
 	if a.GitRestURL == "" {
@@ -238,32 +243,8 @@ func (a *application) validateClaimTransport(
 			claimMode,
 		)
 	}
-	// A non-empty but malformed URL would otherwise pass startup and fail on the
-	// first claim, which is the failure this function exists to prevent.
-	parsed, err := url.Parse(a.GitRestURL)
-	if err != nil {
-		// Never echo the raw value: a malformed URL can still carry userinfo.
-		return errors.Errorf(ctx, "gitrest-url (GITREST_URL) is not a valid URL")
-	}
-	// Drop userinfo before the value reaches an error string or a log line.
-	parsed.User = nil
-	// Redacted() masks the password but keeps path and query, so report only the
-	// parts that cannot carry a token.
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return errors.Errorf(
-			ctx,
-			"gitrest-url (GITREST_URL) must use http or https, got scheme %q",
-			parsed.Scheme,
-		)
-	}
-	// Hostname() is empty for a port-only authority such as "http://:9090",
-	// which Host alone would accept and the claim client could not use.
-	if parsed.Hostname() == "" {
-		return errors.Errorf(
-			ctx,
-			"gitrest-url (GITREST_URL) must carry a host, got host %q",
-			parsed.Hostname(),
-		)
+	if err := validateHTTPBaseURL(ctx, "gitrest-url", "GITREST_URL", a.GitRestURL); err != nil {
+		return err
 	}
 	// The claim ref key is scoped by cluster and the lease manager refuses an
 	// empty one, so a claim-taking mode with no CLUSTER could never take a claim.
@@ -272,6 +253,64 @@ func (a *application) validateClaimTransport(
 			ctx,
 			"cluster (CLUSTER) must be set when CLAIM_MODE is %q",
 			claimMode,
+		)
+	}
+	return nil
+}
+
+// validateLockTransport checks the settings the task-file lock transport needs
+// when LOCK_ENABLED is true. Off builds no lock client and reads no secret, so
+// its settings stay unused and unvalidated.
+func (a *application) validateLockTransport(ctx context.Context) error {
+	if !a.LockEnabled {
+		return nil
+	}
+	if a.Cluster == "" {
+		return errors.Errorf(
+			ctx,
+			"cluster (CLUSTER) must be set when LOCK_ENABLED is true",
+		)
+	}
+	if a.VaultAPIURL == "" {
+		return errors.Errorf(
+			ctx,
+			"vault-api-url (VAULT_API_URL) must be set when LOCK_ENABLED is true",
+		)
+	}
+	return validateHTTPBaseURL(ctx, "vault-api-url", "VAULT_API_URL", a.VaultAPIURL)
+}
+
+// validateHTTPBaseURL validates that raw is an http or https URL with a host,
+// never echoing userinfo in the returned error.
+func validateHTTPBaseURL(
+	ctx context.Context,
+	setting string,
+	envName string,
+	raw string,
+) error {
+	// A non-empty but malformed URL would otherwise pass startup and fail on the
+	// first call, which is the failure this function exists to prevent.
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		// Never echo the raw value: a malformed URL can still carry userinfo.
+		return errors.Errorf(ctx, "%s (%s) is not a valid URL", setting, envName)
+	}
+	// Drop userinfo before the value reaches an error string or a log line.
+	parsed.User = nil
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return errors.Errorf(
+			ctx,
+			"%s (%s) must use http or https, got scheme %q",
+			setting, envName, parsed.Scheme,
+		)
+	}
+	// Hostname() is empty for a port-only authority such as "http://:9090",
+	// which Host alone would accept and the client could not use.
+	if parsed.Hostname() == "" {
+		return errors.Errorf(
+			ctx,
+			"%s (%s) must carry a host, got host %q",
+			setting, envName, parsed.Hostname(),
 		)
 	}
 	return nil
@@ -297,6 +336,9 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		return errors.Wrapf(ctx, err, "parse claim mode")
 	}
 	if err := a.validateClaimTransport(ctx, claimMode); err != nil {
+		return err
+	}
+	if err := a.validateLockTransport(ctx); err != nil {
 		return err
 	}
 
@@ -359,67 +401,37 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 	}
 	defer syncProducer.Close()
 
-	// The git-rest gateway secret is read by NAME from K8s (never logged, never
-	// in env) so the claim ref client can authenticate to git-rest without secret
-	// material entering the Deployment manifest (spec 005 Security). It is read
-	// only in the modes that take a claim: off builds no client, so it must not
-	// read a secret it will never use.
-	//
-	// Declared before the publisher because the publisher records re-drive
-	// failure reasons through a lazily-built reason store over this factory.
-	var claimRefClientFactory pkg.ClaimRefClientFactory
-	var claimClientFactory pkg.ClaimClientFactory
-	var vaultAPIIndexClient claim.VaultAPIIndexClient
-	if claimMode.TakesClaim() {
-		gitRestGatewaySecretValue, err := pkg.ReadGitRestGatewaySecret(
-			ctx,
-			kubeClient,
-			a.Namespace,
-			a.GitRestGatewaySecret,
-		)
-		if err != nil {
-			return errors.Wrapf(ctx, err, "read git-rest gateway secret")
-		}
-		claimRefClientFactory = factory.CreateClaimRefClientFactory(
-			a.GitRestURL,
-			gitRestGatewaySecretValue,
-		)
-		// The lease manager holds every claim through vault-api. Without a URL
-		// there is nothing to hold them through, and the manager deliberately has
-		// no fallback, so this fails at startup rather than at the first spawn.
-		if a.VaultAPIURL == "" {
-			return errors.Errorf(
-				ctx,
-				"vault-api-url is required when claim mode %q takes a claim",
-				claimMode,
-			)
-		}
-		vaultAPIGatewaySecretValue, err := pkg.ReadVaultAPIGatewaySecret(
-			ctx,
-			kubeClient,
-			a.Namespace,
-			a.VaultAPIGatewaySecret,
-		)
-		if err != nil {
-			return errors.Wrapf(ctx, err, "read vault-api gateway secret")
-		}
-		claimClientFactory = factory.CreateClaimClientFactory(
-			a.VaultAPIURL,
-			vaultAPIGatewaySecretValue,
-		)
-		vaultAPIIndexClient = claim.NewVaultAPIIndexClient(
-			a.VaultAPIURL,
-			vaultAPIGatewaySecretValue,
-			"agent-task-executor",
-		)
+	// The claim transport wiring reads its gateway secrets by NAME from K8s
+	// (never logged, never in env) only in the modes that take a claim.
+	claimWiring, err := a.createClaimWiring(ctx, kubeClient, claimMode)
+	if err != nil {
+		return err
+	}
+	claimRefClientFactory := claimWiring.claimRefClientFactory
+	claimClientFactory := claimWiring.claimClientFactory
+	vaultAPIIndexClient := claimWiring.vaultAPIIndexClient
+
+	// The task-file lock path builds its own client when LOCK_ENABLED is true.
+	// When off, no lock client is constructed and nothing about the claim path
+	// changes.
+	lockManager, err := a.createLockManager(ctx, kubeClient, currentDateTimeGetter)
+	if err != nil {
+		return err
 	}
 
 	logCapture := pkg.NewLogCapture(kubeClient)
+	// In lock mode no claim ref is written: the publisher's redrive reason and
+	// streak stores are the only remaining claim-ref writers, so its factory is
+	// nil while the lock is on.
+	publisherClaimRefClientFactory := claimRefClientFactory
+	if a.LockEnabled {
+		publisherClaimRefClientFactory = nil
+	}
 	resultPublisher := pkg.NewResultPublisher(
 		syncProducer,
 		a.TopicPrefix,
 		currentDateTimeGetter,
-		claimRefClientFactory,
+		publisherClaimRefClientFactory,
 		pkg.NewPodLogReader(kubeClient),
 		pkg.WithResultPublisherLogCapture(logCapture),
 	)
@@ -478,6 +490,10 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		vaultAPIIndexClient,
 		a.StartWorkers,
 		a.ReconcileCandidateTimeout,
+		a.LockEnabled,
+		lockManager,
+		a.VaultAPIURL,
+		a.VaultAPIGatewaySecret,
 	)
 
 	// Built after the handler: a terminal Job releases the claim taken before it
@@ -528,9 +544,126 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		runFuncs,
 		a.claimLeaseRunFuncs(ctx, claimMode, taskEventHandler, taskView.Ready)...,
 	)
+	if lockManager != nil {
+		runFuncs = append(runFuncs, lockManager.Run)
+	}
 	runFuncs = append(runFuncs, taskEventHandler.RunStartWorkers)
 
 	return service.Run(ctx, runFuncs...)
+}
+
+// claimWiring carries the claim transport factories CreateConsumer needs. It is
+// built once at boot; when the claim mode takes no claim every field is nil.
+type claimWiring struct {
+	claimRefClientFactory pkg.ClaimRefClientFactory
+	claimClientFactory    pkg.ClaimClientFactory
+	vaultAPIIndexClient   claim.VaultAPIIndexClient
+}
+
+// createClaimWiring builds the claim ref client factory, the typed vault-api
+// claim client factory and the vault-api index client in the modes that take a
+// claim. off builds no client and reads no secret.
+func (a *application) createClaimWiring(
+	ctx context.Context,
+	kubeClient kubernetes.Interface,
+	claimMode pkg.ClaimMode,
+) (claimWiring, error) {
+	if !claimMode.TakesClaim() {
+		return claimWiring{}, nil
+	}
+	if a.LockEnabled {
+		// Lock mode needs no claim ref or claim client factories; the vault-api
+		// index client stays because the terminal gate and view-divergence checks
+		// use it in every mode. No git-rest secret is read in lock mode.
+		vaultAPIGatewaySecretValue, err := pkg.ReadVaultAPIGatewaySecret(
+			ctx,
+			kubeClient,
+			a.Namespace,
+			a.VaultAPIGatewaySecret,
+		)
+		if err != nil {
+			return claimWiring{}, errors.Wrapf(ctx, err, "read vault-api gateway secret")
+		}
+		return claimWiring{
+			vaultAPIIndexClient: claim.NewVaultAPIIndexClient(
+				a.VaultAPIURL,
+				vaultAPIGatewaySecretValue,
+				"agent-task-executor",
+			),
+		}, nil
+	}
+	gitRestGatewaySecretValue, err := pkg.ReadGitRestGatewaySecret(
+		ctx,
+		kubeClient,
+		a.Namespace,
+		a.GitRestGatewaySecret,
+	)
+	if err != nil {
+		return claimWiring{}, errors.Wrapf(ctx, err, "read git-rest gateway secret")
+	}
+	claimRefClientFactory := factory.CreateClaimRefClientFactory(
+		a.GitRestURL,
+		gitRestGatewaySecretValue,
+	)
+	// The lease manager holds every claim through vault-api. Without a URL
+	// there is nothing to hold them through, and the manager deliberately has
+	// no fallback, so this fails at startup rather than at the first spawn.
+	if a.VaultAPIURL == "" {
+		return claimWiring{}, errors.Errorf(
+			ctx,
+			"vault-api-url is required when claim mode %q takes a claim",
+			claimMode,
+		)
+	}
+	vaultAPIGatewaySecretValue, err := pkg.ReadVaultAPIGatewaySecret(
+		ctx,
+		kubeClient,
+		a.Namespace,
+		a.VaultAPIGatewaySecret,
+	)
+	if err != nil {
+		return claimWiring{}, errors.Wrapf(ctx, err, "read vault-api gateway secret")
+	}
+	return claimWiring{
+		claimRefClientFactory: claimRefClientFactory,
+		claimClientFactory: factory.CreateClaimClientFactory(
+			a.VaultAPIURL,
+			vaultAPIGatewaySecretValue,
+		),
+		vaultAPIIndexClient: claim.NewVaultAPIIndexClient(
+			a.VaultAPIURL,
+			vaultAPIGatewaySecretValue,
+			"agent-task-executor",
+		),
+	}, nil
+}
+
+// createLockManager builds the task-file lock manager when LOCK_ENABLED is
+// true, reading the vault-api gateway secret by name. When lock mode is off it
+// constructs nothing and returns nil.
+func (a *application) createLockManager(
+	ctx context.Context,
+	kubeClient kubernetes.Interface,
+	currentDateTimeGetter libtime.CurrentDateTimeGetter,
+) (lock.Manager, error) {
+	if !a.LockEnabled {
+		return nil, nil
+	}
+	lockGatewaySecretValue, err := pkg.ReadVaultAPIGatewaySecret(
+		ctx,
+		kubeClient,
+		a.Namespace,
+		a.VaultAPIGatewaySecret,
+	)
+	if err != nil {
+		return nil, errors.Wrapf(ctx, err, "read vault-api gateway secret for lock")
+	}
+	lockClient := lock.NewClient(
+		a.VaultAPIURL,
+		lockGatewaySecretValue,
+		"agent-task-executor",
+	)
+	return factory.CreateLockManager(lockClient, currentDateTimeGetter), nil
 }
 
 // claimLeaseRunFuncs returns the claim lease loop run funcs when the claim mode
@@ -544,7 +677,7 @@ func (a *application) claimLeaseRunFuncs(
 	taskEventHandler handler.ClaimLifecycleEventHandler,
 	ready func() bool,
 ) []run.Func {
-	if !claimMode.TakesClaim() {
+	if a.LockEnabled || !claimMode.TakesClaim() {
 		return nil
 	}
 	manager, managerErr := taskEventHandler.ClaimLeaseManager(ctx)

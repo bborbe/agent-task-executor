@@ -16,6 +16,16 @@ import (
 // annotation rather than a label: nothing selects on it.
 const TaskPhaseAnnotationKey = "agent.benjamin-borbe.de/task-phase"
 
+// Lock annotation keys stamped onto a Job created under lock mode. The spawner
+// writes them and the job watcher reads them, so both use these shared
+// constants rather than repeating the strings.
+const (
+	LockIDAnnotationKey         = "agent.benjamin-borbe.de/lock-id"
+	LockValidUntilAnnotationKey = "agent.benjamin-borbe.de/lock-valid-until"
+	LockTakeStatusAnnotationKey = "agent.benjamin-borbe.de/lock-take-status"
+	LockTakePhaseAnnotationKey  = "agent.benjamin-borbe.de/lock-take-phase"
+)
+
 // TaskStore is a thread-safe map from TaskIdentifier to Task.
 // It is populated when the executor spawns a Job and consumed by the job
 // informer when publishing synthetic failure results.

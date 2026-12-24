@@ -99,9 +99,10 @@ var _ = Describe("jobWatcher succeeded Job before the namespace caches sync", fu
 	})
 })
 
-// recordingClaimReleaser records the shared success writes the watcher delegates
-// to the ClaimReleaser. The deployed implementation records the success and holds
-// the claim; this test only reads the record.
+// recordingClaimReleaser records the shared success writes and task-file lock
+// releases the watcher delegates to the ClaimReleaser. The deployed
+// implementation records the success and holds the claim (or releases the lock
+// in lock mode); this test only reads the records.
 //
 // Hand-rolled rather than counterfeiter's FakeClaimReleaser: this is an internal
 // test (package pkg) and it drives unexported watcher state, while mocks/ carries
@@ -109,15 +110,27 @@ var _ = Describe("jobWatcher succeeded Job before the namespace caches sync", fu
 // import cycle. Every internal test in pkg/ follows the same rule; the generated
 // fakes are for the pkg_test external suite.
 type recordingClaimReleaser struct {
-	mu       sync.Mutex
-	records  []recordedSuccess
-	releases int
+	mu        sync.Mutex
+	records   []recordedSuccess
+	releases  int
+	lockCalls []recordedLockRelease
+	lockErr   error
 }
 
 type recordedSuccess struct {
 	taskID      lib.TaskIdentifier
 	phase       string
 	completedAt time.Time
+}
+
+type recordedLockRelease struct {
+	taskID         lib.TaskIdentifier
+	lockID         string
+	lockValidUntil time.Time
+	takeStatus     string
+	takePhase      string
+	succeeded      bool
+	completedAt    time.Time
 }
 
 func (r *recordingClaimReleaser) ReleaseTaskClaim(context.Context, lib.TaskIdentifier) {
@@ -142,12 +155,56 @@ func (r *recordingClaimReleaser) ReleaseTaskClaimAfterSuccess(
 	return nil
 }
 
+func (r *recordingClaimReleaser) ReleaseTaskLock(
+	_ context.Context,
+	taskID lib.TaskIdentifier,
+	lockID string,
+	lockValidUntil time.Time,
+	takeStatus string,
+	takePhase string,
+	succeeded bool,
+	completedAt time.Time,
+) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lockCalls = append(r.lockCalls, recordedLockRelease{
+		taskID:         taskID,
+		lockID:         lockID,
+		lockValidUntil: lockValidUntil,
+		takeStatus:     takeStatus,
+		takePhase:      takePhase,
+		succeeded:      succeeded,
+		completedAt:    completedAt,
+	})
+	return r.lockErr
+}
+
 func (r *recordingClaimReleaser) successRecords() []recordedSuccess {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]recordedSuccess, len(r.records))
 	copy(out, r.records)
 	return out
+}
+
+func (r *recordingClaimReleaser) lockReleases() []recordedLockRelease {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]recordedLockRelease, len(r.lockCalls))
+	copy(out, r.lockCalls)
+	return out
+}
+
+func (r *recordingClaimReleaser) claimReleaseCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.releases
+}
+
+func (r *recordingClaimReleaser) setLockErr(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lockErr = err
 }
 
 // succeededJob builds a terminal succeeded Job as the Job informer delivers it.

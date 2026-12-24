@@ -31,9 +31,9 @@ const parkWriteAttempts = 3
 const parkWriteRetryDelay = 200 * time.Millisecond
 
 // leaseManager returns this process's single lease manager, constructing it on
-// first use. Only the two claim-taking modes construct one, so a zero-value or
-// otherwise unparsed mode fails closed instead of building a manager nothing
-// asked for.
+// first use. Only the two claim-taking modes construct one; lock mode and a
+// zero-value or otherwise unparsed mode fail closed instead of building a
+// manager nothing asked for.
 //
 // A construction failure is cached for the process lifetime. That is deliberate:
 // the inputs are fixed at startup (the injected factory and the cluster name),
@@ -41,6 +41,12 @@ const parkWriteRetryDelay = 200 * time.Millisecond
 // In `on` the cached error fails closed; in `shadow` it fails open, which is the
 // mode's contract.
 func (h *taskEventHandler) leaseManager(ctx context.Context) (claim.LeaseManager, error) {
+	if h.lockEnabled {
+		return nil, errors.Errorf(
+			ctx,
+			"lock mode takes no claim: no lease manager constructed",
+		)
+	}
 	if !h.claimMode.TakesClaim() {
 		return nil, errors.Errorf(
 			ctx,
@@ -246,7 +252,7 @@ func (h *taskEventHandler) spawnClaimKey(
 // the marker only leaves the peer with the evidence it had before. Failing the
 // spawn over it would strand work that is in fact in flight.
 func (h *taskEventHandler) markClaimSpawned(ctx context.Context, task lib.Task) {
-	if h.claimMode == pkg.ClaimModeOff {
+	if h.lockEnabled || h.claimMode == pkg.ClaimModeOff {
 		return
 	}
 	manager, err := h.leaseManager(ctx)

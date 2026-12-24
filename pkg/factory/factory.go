@@ -28,6 +28,7 @@ import (
 	pkg "github.com/bborbe/agent-task-executor/pkg"
 	"github.com/bborbe/agent-task-executor/pkg/claim"
 	"github.com/bborbe/agent-task-executor/pkg/handler"
+	"github.com/bborbe/agent-task-executor/pkg/lock"
 	"github.com/bborbe/agent-task-executor/pkg/probe"
 	"github.com/bborbe/agent-task-executor/pkg/spawner"
 )
@@ -199,6 +200,16 @@ func CreateClaimClientFactory(
 	}
 }
 
+// CreateLockManager returns the task-file lock manager backed by client. It
+// owns this executor's held locks, the unresolved-take cleanup and the release
+// retry loop for one process.
+func CreateLockManager(
+	client lock.Client,
+	currentDateTimeGetter libtime.CurrentDateTimeGetter,
+) lock.Manager {
+	return lock.NewManager(client, currentDateTimeGetter, libtime.NewWaiterDuration())
+}
+
 // CreateJobSpawner returns the K8s Job spawner every consumer and reconcile
 // loop dispatches through. It carries no logic beyond construction.
 func CreateJobSpawner(
@@ -219,6 +230,34 @@ func CreateJobSpawner(
 		kafkaBrokers,
 		string(branch),
 		string(topicPrefix),
+		currentDateTimeGetter,
+		jobTTLSecondsAfterFinished,
+		jobKafkaClientCertSecret,
+		jobKafkaCaCertSecret,
+		jobFsGroup,
+	)
+}
+
+// newConsumerJobSpawner builds the Job spawner CreateConsumer wires into the
+// handler. It exists so CreateConsumer stays under the function-length limit.
+func newConsumerJobSpawner(
+	kubeClient kubernetes.Interface,
+	namespace libk8s.Namespace,
+	kafkaBrokers string,
+	branch base.Branch,
+	topicPrefix base.TopicPrefix,
+	currentDateTimeGetter libtime.CurrentDateTimeGetter,
+	jobTTLSecondsAfterFinished int32,
+	jobKafkaClientCertSecret string,
+	jobKafkaCaCertSecret string,
+	jobFsGroup int64,
+) spawner.JobSpawner {
+	return CreateJobSpawner(
+		kubeClient,
+		namespace,
+		kafkaBrokers,
+		branch,
+		topicPrefix,
 		currentDateTimeGetter,
 		jobTTLSecondsAfterFinished,
 		jobKafkaClientCertSecret,
@@ -259,18 +298,11 @@ func CreateConsumer(
 	claimMode pkg.ClaimMode, claimRefClientFactory pkg.ClaimRefClientFactory,
 	claimClientFactory pkg.ClaimClientFactory, vaultIndexClient claim.VaultAPIIndexClient,
 	startWorkers int, reconcileCandidateTimeout time.Duration,
+	lockEnabled bool, lockManager lock.Manager, lockBaseURL, lockSecretName string,
 ) (libkafka.Consumer, handler.ClaimLifecycleEventHandler) {
-	jobSpawner := CreateJobSpawner(
-		kubeClient,
-		namespace,
-		kafkaBrokers,
-		branch,
-		topicPrefix,
-		currentDateTimeGetter,
-		jobTTLSecondsAfterFinished,
-		jobKafkaClientCertSecret,
-		jobKafkaCaCertSecret,
-		jobFsGroup,
+	jobSpawner := newConsumerJobSpawner(
+		kubeClient, namespace, kafkaBrokers, branch, topicPrefix, currentDateTimeGetter,
+		jobTTLSecondsAfterFinished, jobKafkaClientCertSecret, jobKafkaCaCertSecret, jobFsGroup,
 	)
 	taskEventHandler := handler.NewTaskEventHandler(
 		jobSpawner,
@@ -303,6 +335,10 @@ func CreateConsumer(
 			currentDateTimeGetter,
 			startWorkers,
 			reconcileCandidateTimeout,
+			lockEnabled,
+			lockManager,
+			lockBaseURL,
+			lockSecretName,
 		)...,
 	)
 	return CreateTaskEventConsumer(
@@ -507,6 +543,10 @@ func CreateTaskEventHandlerOptions(
 	currentDateTimeGetter libtime.CurrentDateTimeGetter,
 	startWorkers int,
 	reconcileCandidateTimeout time.Duration,
+	lockEnabled bool,
+	lockManager lock.Manager,
+	lockBaseURL string,
+	lockSecretName string,
 ) []handler.HandlerOption {
 	return []handler.HandlerOption{
 		handler.WithClaimClientFactory(claimClientFactory),
@@ -521,5 +561,7 @@ func CreateTaskEventHandlerOptions(
 		handler.WithDeadLetterPublisher(newDeadLetterPublisher(syncProducer, topicPrefix)),
 		handler.WithStartWorkers(startWorkers),
 		handler.WithCandidateTimeout(reconcileCandidateTimeout),
+		handler.WithLockManager(lockManager),
+		handler.WithLockConfig(lockBaseURL, lockSecretName, lockEnabled),
 	}
 }

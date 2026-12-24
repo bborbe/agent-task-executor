@@ -152,7 +152,7 @@ var _ = Describe("terminal gate divergence", func() {
 	terminalGateSpawnedIDs := func() []string {
 		ids := make([]string, 0, fakeSpawner.SpawnJobCallCount())
 		for i := 0; i < fakeSpawner.SpawnJobCallCount(); i++ {
-			_, task, _, _ := fakeSpawner.SpawnJobArgsForCall(i)
+			_, task, _, _, _ := fakeSpawner.SpawnJobArgsForCall(i)
 			ids = append(ids, string(task.TaskIdentifier))
 		}
 		return ids
@@ -181,7 +181,7 @@ var _ = Describe("terminal gate divergence", func() {
 			fakeSpawner.SpawnJobCallCount(),
 		).To(Equal(1), "spawned ids: %v", terminalGateSpawnedIDs())
 		Expect(terminalGateSpawnedIDs()).To(Equal([]string{"tid-a"}))
-		_, spawned, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
+		_, spawned, _, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
 		Expect(spawned.Frontmatter.Status()).To(Equal(domain.TaskStatusInProgress))
 		Expect(spawned.Frontmatter.Phase()).NotTo(BeNil())
 		Expect(*spawned.Frontmatter.Phase()).To(Equal(domain.TaskPhaseExecution))

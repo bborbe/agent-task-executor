@@ -30,6 +30,46 @@ var _ = Describe("Metrics", func() {
 		Expect(names).To(HaveKey("executor_claim_total"))
 		Expect(names).To(HaveKey("executor_claim_mismatch_total"))
 		Expect(names).To(HaveKey("executor_claim_key_fallback_total"))
+		Expect(names).To(HaveKey("executor_lock_total"))
+	})
+
+	It("pre-initializes all 12 lock result series at zero", func() {
+		mfs, err := prometheus.DefaultGatherer.Gather()
+		Expect(err).NotTo(HaveOccurred())
+
+		results := []string{
+			"taken",
+			"refused",
+			"failed",
+			"stale_task",
+			"phase_moved",
+			"expired_before_start",
+			"unresolved_released",
+			"unresolved_dropped",
+			"released",
+			"release_mismatch",
+			"release_pending",
+			"expired",
+		}
+		Expect(gatherLabels(mfs, "executor_lock_total", "result")).To(ConsistOf(
+			"taken",
+			"refused",
+			"failed",
+			"stale_task",
+			"phase_moved",
+			"expired_before_start",
+			"unresolved_released",
+			"unresolved_dropped",
+			"released",
+			"release_mismatch",
+			"release_pending",
+			"expired",
+		))
+		for _, result := range results {
+			Expect(testutil.ToFloat64(metrics.LockTotal(result))).To(
+				Equal(float64(0)), "result=%s", result,
+			)
+		}
 	})
 
 	It("pre-initializes the claim-key fallback counter at zero", func() {

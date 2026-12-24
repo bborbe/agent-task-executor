@@ -56,7 +56,11 @@ type startEntry struct {
 	// fromReconcile marks an entry queued by the reconcile pass, so the starter
 	// counts the redrive only once the spawn actually happened.
 	fromReconcile bool
-	queuedAt      time.Time
+	// fromDeferred marks an entry queued by the deferred-respawn loop in lock
+	// mode, so the starter clears the queued_at stamp and emits the
+	// respawn_after_grace_window signal once the spawn actually happened.
+	fromDeferred bool
+	queuedAt     time.Time
 }
 
 func newStartQueue(now libtime.CurrentDateTimeGetter) *startQueue {
@@ -80,11 +84,33 @@ func (q *startQueue) enqueue(
 	claim *deferredClaim,
 	fromReconcile bool,
 ) {
+	q.enqueueEntry(task, config, claim, fromReconcile, false)
+}
+
+// enqueueDeferred queues a due deferred-respawn entry in lock mode, carrying
+// the fromDeferred flag so the starter clears the queued_at stamp and emits the
+// respawn_after_grace_window signal when the spawn succeeds.
+func (q *startQueue) enqueueDeferred(
+	task lib.Task,
+	config *pkg.AgentConfiguration,
+	claim *deferredClaim,
+) {
+	q.enqueueEntry(task, config, claim, false, true)
+}
+
+func (q *startQueue) enqueueEntry(
+	task lib.Task,
+	config *pkg.AgentConfiguration,
+	claim *deferredClaim,
+	fromReconcile bool,
+	fromDeferred bool,
+) {
 	q.mu.Lock()
 	id := task.TaskIdentifier
 	queuedAt := q.now.Now().Time()
 	if prev, ok := q.pending[id]; ok {
 		queuedAt = prev.queuedAt
+		fromDeferred = fromDeferred || prev.fromDeferred
 	} else {
 		q.order = append(q.order, id)
 	}
@@ -93,6 +119,7 @@ func (q *startQueue) enqueue(
 		config:        config,
 		claim:         claim,
 		fromReconcile: fromReconcile,
+		fromDeferred:  fromDeferred,
 		queuedAt:      queuedAt,
 	}
 	metrics.StartQueueLength.Set(float64(len(q.pending)))
@@ -281,6 +308,11 @@ func (h *taskEventHandler) RunStartWorker(ctx context.Context) error {
 		if timeout <= 0 {
 			timeout = defaultCandidateTimeout
 		}
+		if h.lockEnabled && timeout < lockStartBudget {
+			// The lock take needs its own 70 s call plus resolution checks and the
+			// pre-take floor, so the start context must outlive lockStartBudget.
+			timeout = lockStartBudget
+		}
 		driveCtx, cancel := context.WithTimeout(ctx, timeout)
 		started := h.runQueuedStart(driveCtx, entry)
 		cancel()
@@ -295,6 +327,9 @@ func (h *taskEventHandler) RunStartWorker(ctx context.Context) error {
 func (h *taskEventHandler) runQueuedStart(ctx context.Context, entry startEntry) bool {
 	task, ok := h.freshStartTask(entry.task)
 	if !ok {
+		if entry.fromDeferred {
+			h.clearQueuedAtStampIfNotDeferred(entry.task.TaskIdentifier)
+		}
 		return false
 	}
 	outcome, err := h.spawnIfNeededClaimed(ctx, task, entry.config, entry.claim)
@@ -304,9 +339,27 @@ func (h *taskEventHandler) runQueuedStart(ctx context.Context, entry startEntry)
 			task.TaskIdentifier, err,
 		)
 		metrics.TaskEventsTotal.WithLabelValues("error").Inc()
+		if entry.fromDeferred {
+			h.clearQueuedAtStampIfNotDeferred(task.TaskIdentifier)
+		}
 		return false
 	}
 	started := outcome == spawnOutcomeSpawned
+	if entry.fromDeferred {
+		// The queued replay ended the deferral: clear the stamp unless the task
+		// was re-parked, and keep the respawn_after_grace_window signal that the
+		// synchronous deferred path emits.
+		h.clearQueuedAtStampIfNotDeferred(task.TaskIdentifier)
+		if started {
+			jobStartedAt, _ := entry.task.Frontmatter.JobStartedAt()
+			elapsed := h.currentDateTime.Now().Time().Sub(jobStartedAt)
+			glog.V(1).Infof(
+				"event=respawn_after_grace_window task=%s current_job=%s elapsed=%.0fs",
+				entry.task.TaskIdentifier, entry.task.Frontmatter.CurrentJob(), elapsed.Seconds(),
+			)
+			metrics.TaskEventsTotal.WithLabelValues("respawn_after_grace_window").Inc()
+		}
+	}
 	if started && entry.fromReconcile {
 		metrics.ReconcileRedrivenTotal.Inc()
 		glog.Infof("event=reconcile_redrive task=%s", task.TaskIdentifier)

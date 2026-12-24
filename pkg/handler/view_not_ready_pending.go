@@ -195,6 +195,7 @@ func (h *taskEventHandler) driveViewNotReadyPending(ctx context.Context) {
 		return
 	}
 	spawned := 0
+	queued := 0
 	for _, entry := range entries {
 		if h.passDone(ctx) {
 			glog.Warningf(
@@ -203,6 +204,15 @@ func (h *taskEventHandler) driveViewNotReadyPending(ctx context.Context) {
 				spawned,
 			)
 			return
+		}
+		if h.lockEnabled {
+			// Lock mode routes the drain through the start queue so the spawn runs
+			// under the raised start budget; the drain does not wait for the
+			// outcome, so the spawned counter stays at zero and the next pass
+			// reconciles.
+			h.startQueue.enqueue(entry.task, entry.config, nil, false)
+			queued++
+			continue
 		}
 		ok, err := h.spawnIfNeeded(ctx, entry.task, entry.config)
 		if err != nil {
@@ -218,8 +228,9 @@ func (h *taskEventHandler) driveViewNotReadyPending(ctx context.Context) {
 		}
 	}
 	glog.Infof(
-		"event=task_view_not_ready_drained pending=%d spawned=%d",
+		"event=task_view_not_ready_drained pending=%d spawned=%d queued=%d",
 		len(entries),
 		spawned,
+		queued,
 	)
 }

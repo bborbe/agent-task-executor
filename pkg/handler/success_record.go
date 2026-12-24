@@ -38,7 +38,7 @@ func (h *taskEventHandler) successStore() claim.SuccessStore {
 		if h.successRecordStore != nil {
 			return
 		}
-		if !h.claimMode.TakesClaim() || h.claimRefClientFactory == nil {
+		if h.lockEnabled || !h.claimMode.TakesClaim() || h.claimRefClientFactory == nil {
 			return
 		}
 		refClient := h.claimRefClientFactory()

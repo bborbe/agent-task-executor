@@ -35,6 +35,19 @@ type slowClaimReleaser struct {
 
 func (r *slowClaimReleaser) ReleaseTaskClaim(context.Context, lib.TaskIdentifier) {}
 
+func (r *slowClaimReleaser) ReleaseTaskLock(
+	context.Context,
+	lib.TaskIdentifier,
+	string,
+	time.Time,
+	string,
+	string,
+	bool,
+	time.Time,
+) error {
+	return nil
+}
+
 func (r *slowClaimReleaser) ReleaseTaskClaimAfterSuccess(
 	_ context.Context,
 	taskID lib.TaskIdentifier,

@@ -506,15 +506,57 @@ func (w *jobWatcher) podListerForNamespace(
 // ~5 min). Releasing there would delete the claim taken for the job that is
 // still running, leaving it unclaimed for a peer to take over. An absent entry
 // is not stale — after a restart the claim must still be released.
+//
+// A Job carrying a lock id releases its task-file lock from the Job's
+// annotations instead; a Job without one keeps the claim release path
+// unchanged. The returned error is the lock release's retry signal for the
+// job-end worker; the claim release never returns one.
 func (w *jobWatcher) releaseClaim(
 	ctx context.Context,
 	taskID lib.TaskIdentifier,
-	jobName string,
-) {
-	if !w.claimReleaseAllowed(taskID, jobName) {
-		return
+	job *batchv1.Job,
+) error {
+	if !w.claimReleaseAllowed(taskID, job.Name) {
+		return nil
+	}
+	if lockID := job.Annotations[LockIDAnnotationKey]; lockID != "" {
+		return w.releaseJobLock(ctx, taskID, job, false)
 	}
 	w.claimReleaser.ReleaseTaskClaim(ctx, taskID)
+	return nil
+}
+
+// releaseJobLock releases (or holds, when succeeded) the task-file lock using
+// the four lock annotations on the Job. lock-valid-until is parsed as RFC3339;
+// an empty or unparseable value is passed as the zero time, which the lock
+// manager treats as an unknown end. completedAt is the Job's CompletionTime, or
+// the zero time when it has none.
+func (w *jobWatcher) releaseJobLock(
+	ctx context.Context,
+	taskID lib.TaskIdentifier,
+	job *batchv1.Job,
+	succeeded bool,
+) error {
+	var lockValidUntil time.Time
+	if raw := job.Annotations[LockValidUntilAnnotationKey]; raw != "" {
+		if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+			lockValidUntil = parsed.UTC()
+		}
+	}
+	var completedAt time.Time
+	if job.Status.CompletionTime != nil {
+		completedAt = job.Status.CompletionTime.Time
+	}
+	return w.claimReleaser.ReleaseTaskLock(
+		ctx,
+		taskID,
+		job.Annotations[LockIDAnnotationKey],
+		lockValidUntil,
+		job.Annotations[LockTakeStatusAnnotationKey],
+		job.Annotations[LockTakePhaseAnnotationKey],
+		succeeded,
+		completedAt,
+	)
 }
 
 // releaseClaimAfterSuccess holds the claim for the success grace window rather
@@ -548,9 +590,14 @@ func (w *jobWatcher) releaseSucceededJobClaim(
 	taskID lib.TaskIdentifier,
 	job *batchv1.Job,
 ) error {
-	if job.Status.CompletionTime == nil {
-		w.releaseClaim(ctx, taskID, job.Name)
+	if !w.claimReleaseAllowed(taskID, job.Name) {
 		return nil
+	}
+	if lockID := job.Annotations[LockIDAnnotationKey]; lockID != "" {
+		return w.releaseJobLock(ctx, taskID, job, true)
+	}
+	if job.Status.CompletionTime == nil {
+		return w.releaseClaim(ctx, taskID, job)
 	}
 	return w.releaseClaimAfterSuccess(
 		ctx,
@@ -779,9 +826,16 @@ func (w *jobWatcher) processJob(ctx context.Context, job *batchv1.Job) error {
 			"job %s/%s failed (task %s): reason=%s condition=%s waiting_reason=%s waiting_message=%q",
 			job.Namespace, job.Name, taskID, reason, condition, waiting.Reason, waiting.Message,
 		)
-		w.releaseClaim(ctx, taskID, job.Name)
+		releaseErr := w.releaseClaim(ctx, taskID, job)
 		err := w.handleTerminal(ctx, taskID, job, reason, true)
 		w.releaseLogCapture(job.Name)
+		if releaseErr != nil {
+			// Returned after handleTerminal and releaseLogCapture so a failed lock
+			// release never suppresses the failure publish. The job-end worker
+			// retries the release with backoff; when both failed, the release error
+			// is the one returned.
+			return releaseErr
+		}
 		if err != nil {
 			return err
 		}

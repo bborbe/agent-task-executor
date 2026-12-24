@@ -21,6 +21,7 @@ import (
 	pkg "github.com/bborbe/agent-task-executor/pkg"
 	"github.com/bborbe/agent-task-executor/pkg/claim"
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
+	"github.com/bborbe/agent-task-executor/pkg/spawner"
 )
 
 // readOnlyClaimClient is a claim.ClaimClient whose Read is the test's, and whose
@@ -64,7 +65,7 @@ func (readOnlyClaimClient) Release(context.Context, claim.ClaimTarget, string) e
 type inactiveSpawner struct{}
 
 func (inactiveSpawner) SpawnJob(
-	context.Context, lib.Task, pkg.AgentConfiguration, string,
+	context.Context, lib.Task, pkg.AgentConfiguration, string, *spawner.LockInfo,
 ) (string, error) {
 	return "", nil
 }

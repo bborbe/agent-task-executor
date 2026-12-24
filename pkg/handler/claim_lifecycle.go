@@ -9,6 +9,7 @@ import (
 	"time"
 
 	lib "github.com/bborbe/agent"
+	"github.com/bborbe/errors"
 	libtime "github.com/bborbe/time"
 	"github.com/golang/glog"
 
@@ -37,7 +38,7 @@ type ClaimLifecycleEventHandler interface {
 // A failed delete is logged and left to the lease loop's retryPendingReleases;
 // this function never retries and never returns an error.
 func (h *taskEventHandler) ReleaseTaskClaim(ctx context.Context, taskID lib.TaskIdentifier) {
-	if h.claimMode == pkg.ClaimModeOff {
+	if h.lockEnabled || h.claimMode == pkg.ClaimModeOff {
 		return
 	}
 	// The pending check, the HeldClaims snapshot and the deletes all run under
@@ -69,6 +70,11 @@ func (h *taskEventHandler) ReleaseTaskClaimAfterSuccess(
 	phase string,
 	completedAt time.Time,
 ) error {
+	if h.lockEnabled {
+		// Lock mode holds no claim lease and writes no success record: the task
+		// file is the record, and the Job's lock annotations drive the release.
+		return nil
+	}
 	// Recorded first, and in every claim-taking mode. The hold below covers the peer
 	// window; the record covers the restart — a fresh pod has never heard of the
 	// success, so without it the suppression is lost on every deploy. The two are
@@ -87,6 +93,49 @@ func (h *taskEventHandler) ReleaseTaskClaimAfterSuccess(
 		},
 	)
 	return recordErr
+}
+
+// ReleaseTaskLock releases (or holds) the task-file lock using the values from
+// the Job's annotations. In lock mode it delegates to the lock manager's
+// ReleaseFromJob; with the lock off it is a no-op returning nil, because the
+// job watcher only calls it for a Job carrying a lock id, which a lock-off Job
+// never has.
+//
+// Unlike the claim release path there is no spawn-pending guard: a task-file
+// lock is identified by the Job's own lock_id, so releasing it cannot touch a
+// replacement Job's lock (which carries a different lock_id, and the server
+// answers 409 LOCK_ID_MISMATCH to an id that is no longer current). Skipping
+// the release while a spawn is in flight would strand the old lock until
+// lock_valid_until, and the replacement spawn's own take would keep conflicting
+// with it.
+func (h *taskEventHandler) ReleaseTaskLock(
+	ctx context.Context,
+	taskID lib.TaskIdentifier,
+	lockID string,
+	lockValidUntil time.Time,
+	takeStatus string,
+	takePhase string,
+	succeeded bool,
+	completedAt time.Time,
+) error {
+	if !h.lockEnabled || h.lockManager == nil {
+		return nil
+	}
+	unlockClaim := h.lockClaimRelease(taskID)
+	defer unlockClaim()
+	if err := h.lockManager.ReleaseFromJob(
+		ctx,
+		string(taskID),
+		lockID,
+		lockValidUntil,
+		takeStatus,
+		takePhase,
+		succeeded,
+		completedAt,
+	); err != nil {
+		return errors.Wrapf(ctx, err, "release lock for task %s", taskID)
+	}
+	return nil
 }
 
 // releaseTaskClaimLocked is ReleaseTaskClaim's body for a caller that already
@@ -112,6 +161,10 @@ func (h *taskEventHandler) releaseTaskClaimLockedWith(
 	taskID lib.TaskIdentifier,
 	release func(manager claim.LeaseManager, key string) error,
 ) {
+	if h.lockEnabled {
+		// Lock mode holds no claim lease: the claim path is a no-op here.
+		return
+	}
 	// A spawn in flight for this task holds the claim for the replacement Job:
 	// the store still names the previous Job, so a terminal event arriving here
 	// is about work that has already been superseded. Skipping is the safe
@@ -149,11 +202,11 @@ func (h *taskEventHandler) releaseTaskClaimLockedWith(
 }
 
 // ClaimLeaseManager returns this executor's lease manager, or nil in claim mode
-// off, where no manager is constructed.
+// off or in lock mode, where no manager is constructed.
 func (h *taskEventHandler) ClaimLeaseManager(
 	ctx context.Context,
 ) (claim.LeaseManager, error) {
-	if h.claimMode == pkg.ClaimModeOff {
+	if h.lockEnabled || h.claimMode == pkg.ClaimModeOff {
 		return nil, nil
 	}
 	return h.leaseManager(ctx)

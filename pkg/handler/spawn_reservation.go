@@ -16,6 +16,7 @@ import (
 
 	pkg "github.com/bborbe/agent-task-executor/pkg"
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
+	"github.com/bborbe/agent-task-executor/pkg/spawner"
 )
 
 // spawnReservation is a place held for one task's start between admission and
@@ -288,14 +289,22 @@ func (h *taskEventHandler) spawnWithReservation(
 	task lib.Task,
 	config *pkg.AgentConfiguration,
 	claim *deferredClaim,
+	lock *spawner.LockInfo,
+	onJobCreated func(jobName string),
 ) (string, bool, error) {
 	// Generated once per spawn and threaded through the Job env and the
 	// frontmatter notification.
 	sessionID := uuid.NewString()
 	spawnAt := h.currentDateTime.Now().Time()
 
-	jobName, spawned, err := h.createJobWithLock(ctx, task, config, claim, sessionID)
+	jobName, spawned, err := h.createJobWithLock(ctx, task, config, claim, sessionID, lock)
 	if jobName != "" {
+		// The Job exists now; a lock-mode caller disarms its release before any
+		// later step (reservation bookkeeping, claim marker, spawn notification)
+		// can panic, so a panic cannot delete the lock of a running Job.
+		if onJobCreated != nil {
+			onJobCreated(jobName)
+		}
 		h.markSpawnReservationSpawned(task.TaskIdentifier, jobName)
 	}
 	if err != nil || !spawned {
@@ -308,8 +317,10 @@ func (h *taskEventHandler) spawnWithReservation(
 	// claim a Job that does not exist, which is the defect the guard's own
 	// evidence rule exists to reject. Both run outside the per-assignee lock,
 	// which is held only around the active-Job re-check, the cap re-check and
-	// SpawnJob.
-	h.markClaimSpawned(ctx, task)
+	// SpawnJob. Lock mode writes no claim ref, so it skips the marker.
+	if !h.lockEnabled {
+		h.markClaimSpawned(ctx, task)
+	}
 	if err := h.finishSpawn(ctx, task, config, jobName, sessionID, spawnAt); err != nil {
 		return jobName, false, err
 	}
@@ -324,6 +335,7 @@ func (h *taskEventHandler) createJobWithLock(
 	config *pkg.AgentConfiguration,
 	claim *deferredClaim,
 	sessionID string,
+	lock *spawner.LockInfo,
 ) (string, bool, error) {
 	if config != nil {
 		defer h.lockAssigneeSpawn(config.Assignee)()
@@ -345,7 +357,7 @@ func (h *taskEventHandler) createJobWithLock(
 		return "", false, nil
 	}
 
-	return h.createJob(ctx, task, config, sessionID)
+	return h.createJob(ctx, task, config, sessionID, lock)
 }
 
 // releaseSpawnClaim releases the lease claim of a spawn that ended without a
@@ -375,12 +387,13 @@ func (h *taskEventHandler) createJob(
 	task lib.Task,
 	config *pkg.AgentConfiguration,
 	sessionID string,
+	lock *spawner.LockInfo,
 ) (string, bool, error) {
 	// The Job deadline is capped by the window that admitted the task, so a task
 	// with its own window is not cut off at the agent's window close.
 	spawnConfig := *config
 	spawnConfig.RunWindow = pkg.EffectiveRunWindow(task, config.RunWindow)
-	jobName, err := h.jobSpawner.SpawnJob(ctx, task, spawnConfig, sessionID)
+	jobName, err := h.jobSpawner.SpawnJob(ctx, task, spawnConfig, sessionID, lock)
 	if err != nil {
 		metrics.TaskEventsTotal.WithLabelValues("error").Inc()
 		// Every SpawnJob error but one precedes the Job create, and an
