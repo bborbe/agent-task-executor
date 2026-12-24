@@ -86,6 +86,11 @@ clobber, not an update.
 | Field | Written when | Format | Meaning |
 |---|---|---|---|
 | `queued_at` | The task is first deferred behind an agent's `maxConcurrentJobs` cap. | RFC3339, `2006-01-02T15:04:05Z07:00` | When the task started waiting. A re-deferral on a later reconcile cycle keeps the first value, so the field marks the queue entry and not the last retry. |
+| `lock_cluster` | The task-file lock take commits in lock mode (`LOCK_ENABLED=true`). | Cluster name (`CLUSTER`) | The cluster that holds the task-file lock. |
+| `lock_job` | The task-file lock take commits in lock mode. | Job name | The Job the holder will create; the created Job carries exactly this name. |
+| `lock_id` | The task-file lock take commits in lock mode. | UUID | The lock identity; the holder releases by this id and workers check it before an outside effect. |
+| `lock_valid_until` | The task-file lock take commits in lock mode. | RFC3339 UTC | When the lock ends (take instant + run deadline + 120 s); never renewed. |
+| `lock_keys` | The task-file lock take commits in lock mode. | List of lock keys | The `task/`, `pr/` and `repo/` scopes the take claims. |
 
 `queued_at` is stamped from the executor's injected clock through the same
 `UpdateFrontmatterCommand` CQRS path `PublishSpawnNotification` uses, and only
