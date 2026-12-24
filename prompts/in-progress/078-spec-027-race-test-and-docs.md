@@ -1,7 +1,8 @@
 ---
-spec: ["027-task-file-lock"]
-status: draft
+status: approved
+spec: [027-task-file-lock]
 created: "2026-12-24T00:20:00Z"
+queued: "2026-12-24T08:48:15Z"
 ---
 
 # Prove the lock race and document the task-file lock
