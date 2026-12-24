@@ -64,14 +64,14 @@ func (h *taskEventHandler) ReleaseTaskClaimAfterSuccess(
 	taskID lib.TaskIdentifier,
 	phase string,
 	completedAt time.Time,
-) {
+) error {
 	// Recorded first, and in every claim-taking mode. The hold below covers the peer
 	// window; the record covers the restart — a fresh pod has never heard of the
 	// success, so without it the suppression is lost on every deploy. The two are
 	// written through one end point rather than a second parallel path.
-	h.recordTaskSuccess(ctx, taskID, phase, completedAt)
+	recordErr := h.recordTaskSuccess(ctx, taskID, phase, completedAt)
 	if h.claimMode == pkg.ClaimModeOff {
-		return
+		return recordErr
 	}
 	unlockClaim := h.lockClaimRelease(taskID)
 	defer unlockClaim()
@@ -82,6 +82,7 @@ func (h *taskEventHandler) ReleaseTaskClaimAfterSuccess(
 			return manager.ReleaseAfterSuccess(ctx, key, libtime.DateTime(completedAt))
 		},
 	)
+	return recordErr
 }
 
 // releaseTaskClaimLocked is ReleaseTaskClaim's body for a caller that already

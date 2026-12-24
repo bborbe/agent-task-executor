@@ -131,7 +131,7 @@ func (r *recordingClaimReleaser) ReleaseTaskClaimAfterSuccess(
 	taskID lib.TaskIdentifier,
 	phase string,
 	completedAt time.Time,
-) {
+) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.records = append(r.records, recordedSuccess{
@@ -139,6 +139,7 @@ func (r *recordingClaimReleaser) ReleaseTaskClaimAfterSuccess(
 		phase:       phase,
 		completedAt: completedAt,
 	})
+	return nil
 }
 
 func (r *recordingClaimReleaser) successRecords() []recordedSuccess {
