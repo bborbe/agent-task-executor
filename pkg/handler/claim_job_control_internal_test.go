@@ -120,6 +120,32 @@ func TestKubeJobControlDeleteJob(t *testing.T) {
 	}
 }
 
+// TestKubeJobControlUnlabelableTaskID pins the stop condition for a task id
+// that cannot be a Kubernetes label value (longer than 63 bytes). No Job can
+// carry the label, and the API server rejects the label selector with a 400 on
+// every list — the fence read that error as "the Job may be running" and the
+// pending-deletion retry counted it as an error on every tick, so one claim
+// stayed pending for good (measured on nuke dev 2026-12-24 with the 65-byte
+// task id verify-the-strategy-prototype-agent-opens-a-pr-via-its-github-app).
+func TestKubeJobControlUnlabelableTaskID(t *testing.T) {
+	ctx := context.Background()
+	const longTaskID = "verify-the-strategy-prototype-agent-opens-a-pr-via-its-github-app"
+
+	client := fake.NewClientset(testJob("job-1", "task-1"))
+	control := NewKubeJobControl(client, "test-ns", nil, nil)
+
+	running, err := control.IsJobRunning(ctx, longTaskID)
+	if err != nil {
+		t.Fatalf("IsJobRunning for an unlabelable task id: %v", err)
+	}
+	if running {
+		t.Fatal("IsJobRunning = true for an unlabelable task id, want false")
+	}
+	if err := control.DeleteJob(ctx, longTaskID); err != nil {
+		t.Fatalf("DeleteJob for an unlabelable task id: %v", err)
+	}
+}
+
 // staticResolver is a ConfigResolver that answers every lookup with one Config.
 type staticResolver struct{ config pkg.AgentConfiguration }
 

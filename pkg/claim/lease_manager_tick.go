@@ -101,6 +101,13 @@ func (m *leaseManager) retryPendingDeletions(ctx context.Context) {
 			}
 			if err := m.jobControl.DeleteJob(ctx, taskID); err != nil {
 				countClaim("error")
+				glog.Warningf(
+					"event=claim_fence_pending_retry_failed key=%s task=%s path=%s error=%v",
+					key,
+					taskID,
+					path,
+					err,
+				)
 				return
 			}
 			switch path {
