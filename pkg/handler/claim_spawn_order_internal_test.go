@@ -21,6 +21,7 @@ import (
 	pkg "github.com/bborbe/agent-task-executor/pkg"
 	"github.com/bborbe/agent-task-executor/pkg/claim"
 	"github.com/bborbe/agent-task-executor/pkg/claim/claimtest"
+	"github.com/bborbe/agent-task-executor/pkg/spawner"
 )
 
 // stubJobSpawner satisfies spawner.JobSpawner without importing the mocks
@@ -34,7 +35,7 @@ type stubJobSpawner struct {
 }
 
 func (s *stubJobSpawner) SpawnJob(
-	context.Context, lib.Task, pkg.AgentConfiguration, string,
+	context.Context, lib.Task, pkg.AgentConfiguration, string, *spawner.LockInfo,
 ) (string, error) {
 	s.spawned++
 	return "job-1", nil

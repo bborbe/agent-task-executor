@@ -32,7 +32,7 @@ func (h *taskEventHandler) parkStore() claim.ParkStore {
 		if h.parkRecordStore != nil {
 			return
 		}
-		if !h.claimMode.TakesClaim() || h.claimRefClientFactory == nil {
+		if h.lockEnabled || !h.claimMode.TakesClaim() || h.claimRefClientFactory == nil {
 			return
 		}
 		refClient := h.claimRefClientFactory()

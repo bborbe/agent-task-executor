@@ -29,6 +29,7 @@ import (
 	"github.com/bborbe/agent-task-executor/pkg/claim"
 	"github.com/bborbe/agent-task-executor/pkg/handler"
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
+	"github.com/bborbe/agent-task-executor/pkg/spawner"
 )
 
 var _ = Describe("TaskEventHandler reconcile loop", func() {
@@ -721,7 +722,7 @@ var _ = Describe("TaskEventHandler reconcile loop", func() {
 			return activeJobs(running), nil
 		}
 		fakeSpawner.SpawnJobStub = func(
-			context.Context, lib.Task, pkg.AgentConfiguration, string,
+			context.Context, lib.Task, pkg.AgentConfiguration, string, *spawner.LockInfo,
 		) (string, error) {
 			running = 1
 			return "job-newer", nil
@@ -730,7 +731,7 @@ var _ = Describe("TaskEventHandler reconcile loop", func() {
 		err := h.ReconcileOnce(ctx)
 		Expect(err).To(BeNil())
 		Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
-		_, spawnedTask, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
+		_, spawnedTask, _, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
 		Expect(spawnedTask.TaskIdentifier).To(Equal(lib.TaskIdentifier("tid-newer")))
 	})
 
@@ -887,6 +888,7 @@ var _ = Describe("TaskEventHandler reconcile loop", func() {
 				_ lib.Task,
 				_ pkg.AgentConfiguration,
 				_ string,
+				_ *spawner.LockInfo,
 			) (string, error) {
 				spawned.Add(1)
 				return "job-name", nil
@@ -1430,7 +1432,7 @@ var _ = Describe("TaskEventHandler reconcile loop", func() {
 		Eventually(passDone).Should(Receive(BeNil()))
 		spawned := make([]lib.TaskIdentifier, 0, fakeSpawner.SpawnJobCallCount())
 		for i := range fakeSpawner.SpawnJobCallCount() {
-			_, spawnedTask, _, _ := fakeSpawner.SpawnJobArgsForCall(i)
+			_, spawnedTask, _, _, _ := fakeSpawner.SpawnJobArgsForCall(i)
 			spawned = append(spawned, spawnedTask.TaskIdentifier)
 		}
 		// The event path read the live 4/6 and admitted; the frozen 6/6 would defer it.
@@ -1501,6 +1503,7 @@ var _ = Describe("TaskEventHandler reconcile loop", func() {
 			task lib.Task,
 			config pkg.AgentConfiguration,
 			sessionID string,
+			_ *spawner.LockInfo,
 		) (string, error) {
 			if config.Assignee == "claude" {
 				mu.Lock()
@@ -1656,7 +1659,7 @@ var _ = Describe("TaskEventHandler reconcile loop", func() {
 
 			Expect(h.ReconcileOnce(ctx)).To(Succeed())
 			Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
-			_, spawnedTask, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
+			_, spawnedTask, _, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
 			Expect(spawnedTask.TaskIdentifier).To(Equal(lib.TaskIdentifier("tid-owned")))
 		})
 
@@ -1875,7 +1878,7 @@ var _ = Describe("TaskEventHandler reconcile loop", func() {
 			Expect(h.EvalDeferredRespawns(ctx)).To(Succeed())
 
 			Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
-			_, spawnedTask, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
+			_, spawnedTask, _, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
 			queuedAt, ok := spawnedTask.Frontmatter.String("queued_at")
 			Expect(ok).To(BeTrue())
 			Expect(queuedAt).To(Equal(viewQueuedAt))

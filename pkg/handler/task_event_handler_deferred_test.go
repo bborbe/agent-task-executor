@@ -29,6 +29,7 @@ import (
 	"github.com/bborbe/agent-task-executor/pkg/claim"
 	"github.com/bborbe/agent-task-executor/pkg/handler"
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
+	"github.com/bborbe/agent-task-executor/pkg/spawner"
 )
 
 // buildQueueTask is the minimal eligible task the admission-ordering specs defer
@@ -453,8 +454,8 @@ var _ = Describe("TaskEventHandler", func() {
 				Expect(err).To(BeNil())
 				Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(2))
 
-				_, spawnedTask0, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
-				_, spawnedTask1, _, _ := fakeSpawner.SpawnJobArgsForCall(1)
+				_, spawnedTask0, _, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
+				_, spawnedTask1, _, _, _ := fakeSpawner.SpawnJobArgsForCall(1)
 				Expect([]lib.TaskIdentifier{
 					spawnedTask0.TaskIdentifier,
 					spawnedTask1.TaskIdentifier,
@@ -494,7 +495,7 @@ var _ = Describe("TaskEventHandler", func() {
 					return activeJobs(running), nil
 				}
 				fakeSpawner.SpawnJobStub = func(
-					context.Context, lib.Task, pkg.AgentConfiguration, string,
+					context.Context, lib.Task, pkg.AgentConfiguration, string, *spawner.LockInfo,
 				) (string, error) {
 					running = 1
 					return "job-admitted", nil
@@ -513,7 +514,7 @@ var _ = Describe("TaskEventHandler", func() {
 				Expect(h.EvalDeferredRespawns(ctx)).To(Succeed())
 
 				Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
-				_, spawnedTask, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
+				_, spawnedTask, _, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
 				Expect(spawnedTask.TaskIdentifier).To(Equal(lib.TaskIdentifier("tid-fresh")))
 			})
 
@@ -570,7 +571,7 @@ var _ = Describe("TaskEventHandler", func() {
 					return activeJobs(running), nil
 				}
 				fakeSpawner.SpawnJobStub = func(
-					context.Context, lib.Task, pkg.AgentConfiguration, string,
+					context.Context, lib.Task, pkg.AgentConfiguration, string, *spawner.LockInfo,
 				) (string, error) {
 					running = 1
 					return "job-routed", nil
@@ -651,7 +652,7 @@ var _ = Describe("TaskEventHandler", func() {
 				Expect(routingHandler.EvalDeferredRespawns(ctx)).To(Succeed())
 
 				Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
-				_, spawnedTask, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
+				_, spawnedTask, _, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
 				Expect(spawnedTask.TaskIdentifier).To(Equal(lib.TaskIdentifier("tid-not-retagged")))
 			})
 
@@ -817,7 +818,7 @@ var _ = Describe("TaskEventHandler", func() {
 					return activeJobs(*running), nil
 				}
 				fakeSpawner.SpawnJobStub = func(
-					context.Context, lib.Task, pkg.AgentConfiguration, string,
+					context.Context, lib.Task, pkg.AgentConfiguration, string, *spawner.LockInfo,
 				) (string, error) {
 					*running = 1
 					return "job-claim", nil
@@ -985,7 +986,7 @@ var _ = Describe("TaskEventHandler", func() {
 
 				Expect(evictedOther).To(BeTrue())
 				Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
-				_, spawnedTask, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
+				_, spawnedTask, _, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
 				Expect(spawnedTask.TaskIdentifier).
 					To(Equal(lib.TaskIdentifier("tid-replay-control")))
 			})
@@ -1133,7 +1134,7 @@ var _ = Describe("TaskEventHandler", func() {
 					return activeJobs(running), nil
 				}
 				fakeSpawner.SpawnJobStub = func(
-					context.Context, lib.Task, pkg.AgentConfiguration, string,
+					context.Context, lib.Task, pkg.AgentConfiguration, string, *spawner.LockInfo,
 				) (string, error) {
 					return "job-reconcile", nil
 				}
@@ -1171,7 +1172,7 @@ var _ = Describe("TaskEventHandler", func() {
 					return activeJobs(running), nil
 				}
 				fakeSpawner.SpawnJobStub = func(
-					context.Context, lib.Task, pkg.AgentConfiguration, string,
+					context.Context, lib.Task, pkg.AgentConfiguration, string, *spawner.LockInfo,
 				) (string, error) {
 					return "job-reconcile", nil
 				}
@@ -1209,7 +1210,7 @@ var _ = Describe("TaskEventHandler", func() {
 					return activeJobs(running), nil
 				}
 				fakeSpawner.SpawnJobStub = func(
-					context.Context, lib.Task, pkg.AgentConfiguration, string,
+					context.Context, lib.Task, pkg.AgentConfiguration, string, *spawner.LockInfo,
 				) (string, error) {
 					running = 1
 					return "job-admitted", nil
@@ -1229,7 +1230,7 @@ var _ = Describe("TaskEventHandler", func() {
 				Expect(h.EvalDeferredRespawns(ctx)).To(Succeed())
 
 				Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
-				_, spawnedTask, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
+				_, spawnedTask, _, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
 				Expect(spawnedTask.TaskIdentifier).To(Equal(lib.TaskIdentifier("tid-early")))
 			})
 

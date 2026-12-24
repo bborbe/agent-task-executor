@@ -53,6 +53,7 @@ func (s *lockTestSpawner) SpawnJob(
 	task lib.Task,
 	config pkg.AgentConfiguration,
 	sessionID string,
+	_ *spawner.LockInfo,
 ) (string, error) {
 	s.mu.Lock()
 	s.spawnCalls = append(s.spawnCalls, task.TaskIdentifier)

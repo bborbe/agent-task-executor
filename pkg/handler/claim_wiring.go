@@ -41,6 +41,12 @@ const parkWriteRetryDelay = 200 * time.Millisecond
 // In `on` the cached error fails closed; in `shadow` it fails open, which is the
 // mode's contract.
 func (h *taskEventHandler) leaseManager(ctx context.Context) (claim.LeaseManager, error) {
+	if h.lockEnabled {
+		return nil, errors.Errorf(
+			ctx,
+			"lock mode takes no claim: no lease manager constructed",
+		)
+	}
 	if !h.claimMode.TakesClaim() {
 		return nil, errors.Errorf(
 			ctx,
@@ -246,7 +252,7 @@ func (h *taskEventHandler) spawnClaimKey(
 // the marker only leaves the peer with the evidence it had before. Failing the
 // spawn over it would strand work that is in fact in flight.
 func (h *taskEventHandler) markClaimSpawned(ctx context.Context, task lib.Task) {
-	if h.claimMode == pkg.ClaimModeOff {
+	if h.lockEnabled || h.claimMode == pkg.ClaimModeOff {
 		return
 	}
 	manager, err := h.leaseManager(ctx)

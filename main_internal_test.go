@@ -161,6 +161,76 @@ func TestClaimTransportFieldTags(t *testing.T) {
 	}
 }
 
+// TestValidateLockTransport pins the LOCK_ENABLED startup gate: off validates
+// nothing, while on requires CLUSTER, VAULT_API_URL and a valid http(s) URL.
+func TestValidateLockTransport(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		url     string
+		cluster string
+		want    string
+	}{
+		{"off needs nothing", false, "", "", ""},
+		{"off ignores bad url", false, "ftp://vault-api", "", ""},
+		{"on requires cluster", true, "http://vault-api", "", "CLUSTER"},
+		{"on requires url", true, "", "self", "VAULT_API_URL"},
+		{"on accepts url and cluster", true, "http://vault-api", "self", ""},
+		{"on accepts https", true, "https://vault-api", "self", ""},
+		{"on rejects no scheme", true, "vault-api", "self", "VAULT_API_URL"},
+		{"on rejects non-http scheme", true, "ftp://vault-api", "self", "http or https"},
+		{"on rejects missing host", true, "http://", "self", "VAULT_API_URL"},
+		{"on rejects port-only host", true, "http://:9090", "self", "must carry a host"},
+		{"on redacts userinfo", true, "ftp://u:s3cret@vault-api", "self", "http or https"},
+		{"on rejects unparseable url", true, "http://vault-api:bad port", "self", "not a valid URL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &application{
+				LockEnabled: tc.enabled,
+				VaultAPIURL: tc.url,
+				Cluster:     tc.cluster,
+			}
+			err := a.validateLockTransport(ctx)
+			if tc.want == "" && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.want != "" && err == nil {
+				t.Fatal("expected an error")
+			}
+			if tc.want != "" && !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error to contain %q, got %q", tc.want, err.Error())
+			}
+			if err != nil && strings.Contains(err.Error(), "s3cret") {
+				t.Fatalf("error leaked URL userinfo: %q", err.Error())
+			}
+		})
+	}
+}
+
+// TestLockEnabledFieldTags pins the flag's env name, arg, default and optional
+// required tag.
+func TestLockEnabledFieldTags(t *testing.T) {
+	typ := reflect.TypeOf(application{})
+	f, ok := typ.FieldByName("LockEnabled")
+	if !ok {
+		t.Fatal("LockEnabled field missing")
+	}
+	if f.Type.Kind() != reflect.Bool {
+		t.Fatalf("LockEnabled must be a bool, got %s", f.Type.Kind())
+	}
+	for tag, want := range map[string]string{
+		"env":      "LOCK_ENABLED",
+		"arg":      "lock-enabled",
+		"required": "false",
+		"default":  "false",
+	} {
+		if got := f.Tag.Get(tag); got != want {
+			t.Fatalf("LockEnabled %s = %q, want %q", tag, got, want)
+		}
+	}
+}
+
 // TestSkipCRCCorruptionFieldTags pins the escape hatch's env name and its
 // default. The default is the load-bearing half: the skip loses the messages
 // inside the corrupt batch, so it must never be on unless a deployment says so.

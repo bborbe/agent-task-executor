@@ -21,10 +21,12 @@ import (
 	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/golang/glog"
+	"github.com/google/uuid"
 
 	agentv1 "github.com/bborbe/agent-task-executor/k8s/apis/agent.benjamin-borbe.de/v1"
 	pkg "github.com/bborbe/agent-task-executor/pkg"
 	"github.com/bborbe/agent-task-executor/pkg/claim"
+	"github.com/bborbe/agent-task-executor/pkg/lock"
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
 	"github.com/bborbe/agent-task-executor/pkg/spawner"
 )
@@ -397,6 +399,17 @@ type taskEventHandler struct {
 	// produces one line per interval, not one per task per pass; only the log is throttled.
 	jobLookupDeniedMu       sync.Mutex
 	jobLookupDeniedLoggedAt map[string]time.Time
+	// lockEnabled turns on the task-file lock spawn path (LOCK_ENABLED). When
+	// false the claim path runs exactly as before.
+	lockEnabled bool
+	// lockManager is the process's task-file lock manager; nil when lock mode is
+	// off.
+	lockManager lock.Manager
+	// lockBaseURL is the vault-api base URL the Job's LOCK_CHECK_URL is built
+	// from, and lockSecretName is the NAME of the K8s Secret the Job's
+	// LOCK_CHECK_SECRET references.
+	lockBaseURL    string
+	lockSecretName string
 }
 
 // lockAssigneeSpawn serializes the admission count-then-reserve sequence for one
@@ -621,12 +634,14 @@ func (h *taskEventHandler) ConsumeMessage(ctx context.Context, msg *sarama.Consu
 		)
 		return nil
 	}
-	if h.startWorkers > 0 {
+	if h.startWorkers > 0 || h.lockEnabled {
 		// The consumer only queues the task: the spawn path (claim + Job create)
 		// runs in a starter (RunStartWorker) outside this goroutine, so a slow
 		// claim never stops the consumer reading the next event. The queue is
 		// keyed by task identifier, so only the newest snapshot is kept. A spawn
 		// failure is logged by the starter; the reconcile pass re-drives the task.
+		// Lock mode always queues, because a direct call has no start-budget
+		// deadline and would refuse at the pre-take check.
 		h.startQueue.enqueue(task, config, nil, false)
 		return nil
 	}
@@ -1013,6 +1028,32 @@ func (h *taskEventHandler) spawnIfNeededClaimed(
 	// function returns, i.e. past storeSpawnedJob.
 	h.markSpawnPending(task.TaskIdentifier)
 	defer h.clearSpawnPending(task.TaskIdentifier)
+	if h.lockEnabled {
+		// Lock mode replaces the claim step with the task-file lock take.
+		lockID := uuid.NewString()
+		releaseLock := false
+		lockRes := h.takeTaskFileLockLocked(ctx, task, config, lockID)
+		if lockRes == nil {
+			return spawnOutcomeSuppressed, nil
+		}
+		releaseLock = true
+		// One blanket defer releases every non-Job outcome after the take on a
+		// fresh context, so a cancelled start cannot leak the lock.
+		defer func() {
+			if !releaseLock {
+				return
+			}
+			rctx, cancel := context.WithTimeout(
+				context.WithoutCancel(ctx),
+				lockReleaseTimeout,
+			)
+			defer cancel()
+			_ = h.lockManager.ReleaseByID(rctx, string(task.TaskIdentifier), lockID)
+		}()
+		return h.spawnLockedOutcome(
+			ctx, task, config, claim, lockRes, lockID, &keepReservation, &releaseLock,
+		)
+	}
 
 	// Lease claim: taken outside the per-assignee spawn lock, after every
 	// existing gate and immediately before the Job is created. Taken earlier it
@@ -1045,7 +1086,7 @@ func (h *taskEventHandler) spawnIfNeededClaimed(
 	// Re-take the per-assignee spawn lock for the active-Job and admission
 	// re-check and the Job create itself; the claim marker and the spawn
 	// notification run outside it.
-	jobName, spawned, err := h.spawnWithReservation(ctx, task, config, claim)
+	jobName, spawned, err := h.spawnWithReservation(ctx, task, config, claim, nil)
 	if jobName != "" {
 		keepReservation = true
 		keepClaim = true
@@ -1581,13 +1622,15 @@ func (h *taskEventHandler) driveCandidate(
 	candidate reconcileCandidate,
 ) reconcileOutcome {
 	glog.Infof("event=reconcile_drive task=%s", candidate.task.TaskIdentifier)
-	if h.startWorkers > 0 {
+	if h.startWorkers > 0 || h.lockEnabled {
 		// Hand the candidate to the start queue: the starter runs the claim with
 		// its own deadline (RECONCILE_CANDIDATE_TIMEOUT), so neither the pass
 		// deadline nor a slow claim stops the pass evaluating the rest of its
 		// candidates. The queue coalesces by task id and carries the candidate's
 		// deferredClaim epoch pin, so an evicted task cannot start under it. The
 		// redrive is counted by the starter once the spawn actually happened.
+		// Lock mode always queues, because a direct call has no start-budget
+		// deadline and would refuse at the pre-take check.
 		h.startQueue.enqueue(candidate.task, candidate.config, &candidate.claim, true)
 		glog.Infof("event=reconcile_queued task=%s", candidate.task.TaskIdentifier)
 		return reconcileOutcomeQueued
@@ -1809,91 +1852,6 @@ func (h *taskEventHandler) RunReconcileLoop(ctx context.Context) error {
 				glog.Errorf("event=reconcile tick failed: %v", err)
 			}
 		}
-	}
-}
-
-// triggerScopeRefLen is how much of the ref is kept in a scope key. A short prefix
-// is enough to distinguish commits while keeping the frontmatter value readable in
-// the task file, where an operator has to be able to eyeball it.
-const triggerScopeRefLen = 8
-
-// triggerScope keys the spawn budget to the work being attempted rather than to the
-// task's whole lifetime.
-//
-// A re-dispatch that represents real progress — a new lifecycle phase, or a new
-// commit on the target repo — produces a different scope and earns a fresh budget.
-// A deterministic failure retried against the same phase and the same ref keeps the
-// same scope and burns the budget down. That difference is what lets the cap run by
-// default instead of opt-in.
-//
-// Phase comes from the normalizing accessor, so a phase alias does not split a scope
-// and silently hand out a second budget. ref is absent on human-authored tasks
-// (it is written by the agents that clone a repo, alongside clone_url and base_ref);
-// those tasks scope on phase alone, which is the correct degradation — there is no
-// commit for them to make progress against.
-func triggerScope(fm lib.TaskFrontmatter) string {
-	var phase string
-	if p := fm.Phase(); p != nil {
-		phase = string(*p)
-	}
-	ref, _ := fm.String("ref")
-	if len(ref) > triggerScopeRefLen {
-		ref = ref[:triggerScopeRefLen]
-	}
-	return phase + ":" + ref
-}
-
-// recordTriggerSpawn publishes the counter write that charges one spawn against
-// the task's scoped budget. Called only after SpawnJob succeeded.
-//
-// Exactly one publish per spawn in every branch. Splitting "write the scope"
-// and "count the spawn" into two commands would emit two writes for one spawn
-// and let them interleave with a concurrent write.
-func (h *taskEventHandler) recordTriggerSpawn(ctx context.Context, task lib.Task) error {
-	currentScope := triggerScope(task.Frontmatter)
-	storedScope, hasScope := task.Frontmatter.String("trigger_scope")
-	scopeChanged := hasScope && storedScope != currentScope
-
-	count, useScopeWrite := triggerBudgetWrite(task.Frontmatter, scopeChanged, hasScope)
-	if !useScopeWrite {
-		if err := h.resultPublisher.PublishIncrementTriggerCount(ctx, task); err != nil {
-			return errors.Wrapf(
-				ctx, err, "publish increment trigger_count for task %s", task.TaskIdentifier,
-			)
-		}
-		return nil
-	}
-
-	glog.V(2).Infof("task %s: trigger scope %q -> %q, trigger_count -> %d",
-		task.TaskIdentifier, storedScope, currentScope, count,
-	)
-	if err := h.resultPublisher.PublishSetTriggerScope(ctx, task, currentScope, count); err != nil {
-		return errors.Wrapf(
-			ctx, err, "publish set trigger scope for task %s", task.TaskIdentifier,
-		)
-	}
-	return nil
-}
-
-// triggerBudgetWrite decides which counter write a spawn needs. useScopeWrite
-// reports whether the scope itself must be persisted alongside the count.
-//
-//   - scope changed: fresh budget at 1, counting the spawn about to happen.
-//   - scope absent: adopt at count+1 — carry the existing attempts forward rather
-//     than resetting, so the migration to this field grants nobody a free budget.
-//   - scope unchanged: no scope write; the ordinary increment path applies.
-func triggerBudgetWrite(
-	fm lib.TaskFrontmatter,
-	scopeChanged bool,
-	hasScope bool,
-) (int, bool) {
-	switch {
-	case scopeChanged:
-		return 1, true
-	case !hasScope:
-		return fm.TriggerCount() + 1, true
-	default:
-		return 0, false
 	}
 }
 

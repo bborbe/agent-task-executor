@@ -110,7 +110,7 @@ var _ = Describe("TaskEventHandler task run window", func() {
 		consume(task)
 
 		Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
-		_, _, spawnConfig, _ := fakeSpawner.SpawnJobArgsForCall(0)
+		_, _, spawnConfig, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
 		// The Job is spawned with the task's window, so its deadline is not cut
 		// at the agent's window close.
 		Expect(spawnConfig.RunWindow).NotTo(BeNil())
@@ -171,7 +171,7 @@ var _ = Describe("TaskEventHandler task run window", func() {
 		currentDateTime.SetNow(libtimetest.ParseDateTime("2026-12-21T19:05:00Z"))
 		consume(buildQueueTask("tid-plain-night", ""))
 		Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
-		_, _, spawnConfig, _ := fakeSpawner.SpawnJobArgsForCall(0)
+		_, _, spawnConfig, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
 		Expect(spawnConfig.RunWindow).To(BeIdenticalTo(agentWindow))
 	})
 })

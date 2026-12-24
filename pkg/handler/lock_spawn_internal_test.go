@@ -1,0 +1,365 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package handler
+
+// Plain Go tests, not Ginkgo: specs declared in an internal test package of
+// this repository are not discovered by the package-external suite.
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	lib "github.com/bborbe/agent"
+	libk8s "github.com/bborbe/k8s"
+	libtime "github.com/bborbe/time"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	pkg "github.com/bborbe/agent-task-executor/pkg"
+	"github.com/bborbe/agent-task-executor/pkg/lock"
+	"github.com/bborbe/agent-task-executor/pkg/metrics"
+	"github.com/bborbe/agent-task-executor/pkg/spawner"
+)
+
+type internalReleaseCall struct {
+	ctx         context.Context
+	taskID      string
+	lockID      string
+	ctxErr      error
+	deadline    time.Time
+	hasDeadline bool
+}
+
+type internalLockManager struct {
+	mu               sync.Mutex
+	takeCalls        []lock.Lock
+	releaseByIDCalls []internalReleaseCall
+	takeHook         func(ctx context.Context, taskID string, l lock.Lock) (*lock.HeldLock, error)
+}
+
+func (m *internalLockManager) Take(
+	ctx context.Context,
+	taskID string,
+	l lock.Lock,
+) (*lock.HeldLock, error) {
+	m.mu.Lock()
+	m.takeCalls = append(m.takeCalls, l)
+	hook := m.takeHook
+	m.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, taskID, l)
+	}
+	return &lock.HeldLock{
+		TaskID: taskID, LockID: l.ID, ValidUntil: l.ValidUntil, JobName: l.Job,
+		TakeStatus: "in_progress", TakePhase: "execution",
+	}, nil
+}
+
+func (m *internalLockManager) Check(context.Context, string) (*lock.State, error) {
+	return &lock.State{}, nil
+}
+
+func (m *internalLockManager) Release(context.Context, string) error { return nil }
+
+func (m *internalLockManager) ReleaseByID(
+	ctx context.Context,
+	taskID string,
+	lockID string,
+) error {
+	deadline, hasDeadline := ctx.Deadline()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.releaseByIDCalls = append(m.releaseByIDCalls, internalReleaseCall{
+		ctx: ctx, taskID: taskID, lockID: lockID,
+		ctxErr: ctx.Err(), deadline: deadline, hasDeadline: hasDeadline,
+	})
+	return nil
+}
+
+func (m *internalLockManager) ReleaseFromJob(
+	context.Context, string, string, time.Time, string, string, bool, time.Time,
+) error {
+	return nil
+}
+
+func (m *internalLockManager) AddUnresolved(string, string, time.Time, time.Time) {}
+
+func (m *internalLockManager) Held(string) (lock.HeldLock, bool) {
+	return lock.HeldLock{}, false
+}
+
+func (m *internalLockManager) Tick(context.Context) error { return nil }
+
+func (m *internalLockManager) Run(context.Context) error { return nil }
+
+func (m *internalLockManager) takeCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.takeCalls)
+}
+
+func (m *internalLockManager) takeLock(i int) lock.Lock {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.takeCalls[i]
+}
+
+func (m *internalLockManager) releaseByIDCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.releaseByIDCalls)
+}
+
+func (m *internalLockManager) releaseByIDCall(i int) internalReleaseCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.releaseByIDCalls[i]
+}
+
+type internalLockSpawner struct {
+	mu         sync.Mutex
+	spawnCalls int
+	spawnHook  func(
+		ctx context.Context,
+		task lib.Task,
+		config pkg.AgentConfiguration,
+		sessionID string,
+		lockInfo *spawner.LockInfo,
+	) (string, error)
+}
+
+func (s *internalLockSpawner) SpawnJob(
+	ctx context.Context,
+	task lib.Task,
+	config pkg.AgentConfiguration,
+	sessionID string,
+	lockInfo *spawner.LockInfo,
+) (string, error) {
+	s.mu.Lock()
+	s.spawnCalls++
+	hook := s.spawnHook
+	s.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, task, config, sessionID, lockInfo)
+	}
+	if lockInfo != nil {
+		return lockInfo.JobName, nil
+	}
+	return "job-1", nil
+}
+
+func (s *internalLockSpawner) IsJobActive(
+	context.Context, libk8s.Namespace, lib.TaskIdentifier,
+) (bool, error) {
+	return false, nil
+}
+
+func (s *internalLockSpawner) CountActiveJobs(
+	context.Context, libk8s.Namespace, string,
+) (int, error) {
+	return 0, nil
+}
+
+func (s *internalLockSpawner) ListActiveJobs(
+	context.Context, libk8s.Namespace, string,
+) (map[lib.TaskIdentifier]bool, error) {
+	return map[lib.TaskIdentifier]bool{}, nil
+}
+
+func (s *internalLockSpawner) JobExists(
+	context.Context, libk8s.Namespace, string,
+) (bool, error) {
+	return true, nil
+}
+
+func (s *internalLockSpawner) spawned() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.spawnCalls
+}
+
+func internalLockInt32(v int32) *int32 { return &v }
+
+func newInternalLockHandler(
+	jobSpawner spawner.JobSpawner,
+	manager lock.Manager,
+) *taskEventHandler {
+	built := NewTaskEventHandler(
+		jobSpawner,
+		"dev",
+		"prod",
+		"self",
+		true,
+		true,
+		nil,
+		stubResultPublisher{},
+		pkg.NewTaskStore(),
+		libtime.NewCurrentDateTime(),
+		nil,
+		"v",
+		DefaultReconcilePassTimeout,
+		DefaultReconcileInterval,
+		pkg.ClaimModeOff,
+		nil,
+		WithLockManager(manager),
+		WithLockConfig("http://vault-api", "vault-api-gateway", true),
+	)
+	h, ok := built.(*taskEventHandler)
+	if !ok {
+		panic("expected *taskEventHandler")
+	}
+	return h
+}
+
+func internalLockTask(id string) lib.Task {
+	return lib.Task{
+		TaskIdentifier: lib.TaskIdentifier(id),
+		Vault:          "v",
+		Frontmatter: lib.TaskFrontmatter{
+			"status":    "in_progress",
+			"phase":     "execution",
+			"assignee":  "claude",
+			"stage":     "prod",
+			"task_type": "build-fix",
+			"repo":      "acme/app",
+		},
+		Content: lib.TaskContent("do the work"),
+	}
+}
+
+func internalLockConfig() *pkg.AgentConfiguration {
+	return &pkg.AgentConfiguration{
+		Assignee:                "claude",
+		Image:                   "img",
+		ZombieJobTimeoutSeconds: internalLockInt32(900),
+	}
+}
+
+func TestLockPreTakeDeadlineRefusesWithoutTake(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ctx  func() (context.Context, context.CancelFunc)
+	}{
+		{
+			name: "deadline below 210s",
+			ctx: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 200*time.Second)
+			},
+		},
+		{
+			name: "no deadline",
+			ctx: func() (context.Context, context.CancelFunc) {
+				return context.WithCancel(context.Background())
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := &internalLockManager{}
+			jobSpawner := &internalLockSpawner{}
+			h := newInternalLockHandler(jobSpawner, manager)
+			ctx, cancel := tc.ctx()
+			defer cancel()
+
+			before := testutil.ToFloat64(metrics.LockTotal("failed"))
+			out := captureInternalStderr(func() {
+				_, _ = h.spawnIfNeededClaimed(
+					ctx, internalLockTask("tid-deadline"), internalLockConfig(), nil,
+				)
+			})
+			if !strings.Contains(out, "event=lock_take_failed") {
+				t.Fatalf("expected lock_take_failed log, got %q", out)
+			}
+			if manager.takeCount() != 0 {
+				t.Fatalf("take calls = %d, want 0", manager.takeCount())
+			}
+			if jobSpawner.spawned() != 0 {
+				t.Fatalf("spawn calls = %d, want 0", jobSpawner.spawned())
+			}
+			if got := testutil.ToFloat64(metrics.LockTotal("failed")) - before; got != 1 {
+				t.Fatalf("failed metric delta = %v, want 1", got)
+			}
+		})
+	}
+}
+
+func TestLockCancelledContextRefusesBeforeTake(t *testing.T) {
+	manager := &internalLockManager{}
+	jobSpawner := &internalLockSpawner{}
+	h := newInternalLockHandler(jobSpawner, manager)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	before := testutil.ToFloat64(metrics.LockTotal("failed"))
+	out := captureInternalStderr(func() {
+		_, _ = h.spawnIfNeededClaimed(
+			ctx, internalLockTask("tid-cancelled"), internalLockConfig(), nil,
+		)
+	})
+	if !strings.Contains(out, "event=lock_take_failed") {
+		t.Fatalf("expected lock_take_failed log, got %q", out)
+	}
+	if manager.takeCount() != 0 {
+		t.Fatalf("take calls = %d, want 0", manager.takeCount())
+	}
+	if jobSpawner.spawned() != 0 {
+		t.Fatalf("spawn calls = %d, want 0", jobSpawner.spawned())
+	}
+	if got := testutil.ToFloat64(metrics.LockTotal("failed")) - before; got != 1 {
+		t.Fatalf("failed metric delta = %v, want 1", got)
+	}
+}
+
+func TestLockPanicAfterTakeReleasesOnceOnFreshContext(t *testing.T) {
+	manager := &internalLockManager{}
+	jobSpawner := &internalLockSpawner{}
+	jobSpawner.spawnHook = func(
+		context.Context,
+		lib.Task,
+		pkg.AgentConfiguration,
+		string,
+		*spawner.LockInfo,
+	) (string, error) {
+		panic("boom")
+	}
+	h := newInternalLockHandler(jobSpawner, manager)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	func() {
+		defer func() {
+			if recovered := recover(); recovered == nil {
+				t.Fatal("expected the spawn panic to propagate")
+			}
+		}()
+		_, _ = h.spawnIfNeededClaimed(
+			ctx, internalLockTask("tid-panic"), internalLockConfig(), nil,
+		)
+	}()
+
+	if manager.takeCount() != 1 {
+		t.Fatalf("take calls = %d, want 1", manager.takeCount())
+	}
+	if manager.releaseByIDCount() != 1 {
+		t.Fatalf("release calls = %d, want 1", manager.releaseByIDCount())
+	}
+	release := manager.releaseByIDCall(0)
+	if release.lockID != manager.takeLock(0).ID {
+		t.Fatalf("released lock id = %q, want %q", release.lockID, manager.takeLock(0).ID)
+	}
+	if release.ctxErr != nil {
+		t.Fatalf("release context must survive the cancelled start, got %v", release.ctxErr)
+	}
+	if !release.hasDeadline {
+		t.Fatal("release context must carry a deadline")
+	}
+	if remaining := time.Until(release.deadline); remaining <= 0 || remaining > 10*time.Second {
+		t.Fatalf("release deadline remaining = %s, want within (0, 10s]", remaining)
+	}
+	if len(h.taskStore.Snapshot()) != 0 {
+		t.Fatalf("expected no stored Job after panic, got %d", len(h.taskStore.Snapshot()))
+	}
+}

@@ -72,13 +72,14 @@ type FakeJobSpawner struct {
 		result1 map[lib.TaskIdentifier]bool
 		result2 error
 	}
-	SpawnJobStub        func(context.Context, lib.Task, pkg.AgentConfiguration, string) (string, error)
+	SpawnJobStub        func(context.Context, lib.Task, pkg.AgentConfiguration, string, *spawner.LockInfo) (string, error)
 	spawnJobMutex       sync.RWMutex
 	spawnJobArgsForCall []struct {
 		arg1 context.Context
 		arg2 lib.Task
 		arg3 pkg.AgentConfiguration
 		arg4 string
+		arg5 *spawner.LockInfo
 	}
 	spawnJobReturns struct {
 		result1 string
@@ -356,7 +357,7 @@ func (fake *FakeJobSpawner) ListActiveJobsReturnsOnCall(i int, result1 map[lib.T
 	}{result1, result2}
 }
 
-func (fake *FakeJobSpawner) SpawnJob(arg1 context.Context, arg2 lib.Task, arg3 pkg.AgentConfiguration, arg4 string) (string, error) {
+func (fake *FakeJobSpawner) SpawnJob(arg1 context.Context, arg2 lib.Task, arg3 pkg.AgentConfiguration, arg4 string, arg5 *spawner.LockInfo) (string, error) {
 	fake.spawnJobMutex.Lock()
 	ret, specificReturn := fake.spawnJobReturnsOnCall[len(fake.spawnJobArgsForCall)]
 	fake.spawnJobArgsForCall = append(fake.spawnJobArgsForCall, struct {
@@ -364,13 +365,14 @@ func (fake *FakeJobSpawner) SpawnJob(arg1 context.Context, arg2 lib.Task, arg3 p
 		arg2 lib.Task
 		arg3 pkg.AgentConfiguration
 		arg4 string
-	}{arg1, arg2, arg3, arg4})
+		arg5 *spawner.LockInfo
+	}{arg1, arg2, arg3, arg4, arg5})
 	stub := fake.SpawnJobStub
 	fakeReturns := fake.spawnJobReturns
-	fake.recordInvocation("SpawnJob", []interface{}{arg1, arg2, arg3, arg4})
+	fake.recordInvocation("SpawnJob", []interface{}{arg1, arg2, arg3, arg4, arg5})
 	fake.spawnJobMutex.Unlock()
 	if stub != nil {
-		return stub(arg1, arg2, arg3, arg4)
+		return stub(arg1, arg2, arg3, arg4, arg5)
 	}
 	if specificReturn {
 		return ret.result1, ret.result2
@@ -384,17 +386,17 @@ func (fake *FakeJobSpawner) SpawnJobCallCount() int {
 	return len(fake.spawnJobArgsForCall)
 }
 
-func (fake *FakeJobSpawner) SpawnJobCalls(stub func(context.Context, lib.Task, pkg.AgentConfiguration, string) (string, error)) {
+func (fake *FakeJobSpawner) SpawnJobCalls(stub func(context.Context, lib.Task, pkg.AgentConfiguration, string, *spawner.LockInfo) (string, error)) {
 	fake.spawnJobMutex.Lock()
 	defer fake.spawnJobMutex.Unlock()
 	fake.SpawnJobStub = stub
 }
 
-func (fake *FakeJobSpawner) SpawnJobArgsForCall(i int) (context.Context, lib.Task, pkg.AgentConfiguration, string) {
+func (fake *FakeJobSpawner) SpawnJobArgsForCall(i int) (context.Context, lib.Task, pkg.AgentConfiguration, string, *spawner.LockInfo) {
 	fake.spawnJobMutex.RLock()
 	defer fake.spawnJobMutex.RUnlock()
 	argsForCall := fake.spawnJobArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4, argsForCall.arg5
 }
 
 func (fake *FakeJobSpawner) SpawnJobReturns(result1 string, result2 error) {

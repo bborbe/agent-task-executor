@@ -44,6 +44,41 @@ const volumeNameAgentData = "agent-data"
 // volumeNameAgentConfig is the Pod volume name for the optional ConfigMap mount.
 const volumeNameAgentConfig = "agent-config"
 
+// LockInfo carries the task-file lock values a Job created under lock mode
+// must carry: the pre-computed Job name, the lock identity, the deadline the
+// Job may run, and the vault-api check endpoint the Job reports against.
+type LockInfo struct {
+	JobName         string
+	ID              string
+	ValidUntil      time.Time
+	TakeStatus      string
+	TakePhase       string
+	CheckURL        string
+	SecretName      string
+	DeadlineSeconds int64
+}
+
+// Lock annotation keys stamped onto a Job created under lock mode. They are
+// literal because the job watcher (prompt 077) reads the same strings.
+const (
+	LockIDAnnotationKey         = "agent.benjamin-borbe.de/lock-id"
+	LockValidUntilAnnotationKey = "agent.benjamin-borbe.de/lock-valid-until"
+	LockTakeStatusAnnotationKey = "agent.benjamin-borbe.de/lock-take-status"
+	LockTakePhaseAnnotationKey  = "agent.benjamin-borbe.de/lock-take-phase"
+)
+
+// Lock environment variable names stamped onto a Job created under lock mode.
+const (
+	LockCheckURLEnvKey = "LOCK_CHECK_URL"
+	LockIDEnvKey       = "LOCK_ID"
+	//nolint:gosec // this is the env var name, not a credential value.
+	LockCheckSecretEnvKey = "LOCK_CHECK_SECRET"
+)
+
+// lockCheckSecretDataKey is the data key inside the gateway secret the Job's
+// LOCK_CHECK_SECRET secretKeyRef points at.
+const lockCheckSecretDataKey = "gateway-secret"
+
 //counterfeiter:generate -o ../../mocks/job_spawner.go --fake-name FakeJobSpawner . JobSpawner
 
 // JobSpawner creates a K8s Job for a task.
@@ -52,11 +87,14 @@ type JobSpawner interface {
 	// Returns the job name even when the job already exists (idempotent).
 	// sessionID is stamped onto the Job as CLAUDE_SESSION_ID so the agent CLI
 	// runs under the same id the caller recorded in the task frontmatter.
+	// When lock is non-nil the Job is created under lock.JobName with the lock
+	// deadline, environment and annotations; nil keeps the claim-ref behaviour.
 	SpawnJob(
 		ctx context.Context,
 		task lib.Task,
 		config pkg.AgentConfiguration,
 		sessionID string,
+		lock *LockInfo,
 	) (string, error)
 	// IsJobActive returns true if an active (not completed/failed) K8s Job exists
 	// for the given task identifier in namespace. Uses the
@@ -145,6 +183,7 @@ func (s *jobSpawner) SpawnJob(
 	task lib.Task,
 	config pkg.AgentConfiguration,
 	sessionID string,
+	lock *LockInfo,
 ) (string, error) {
 	jobNamespace, err := pkg.ResolveJobNamespace(ctx, s.namespace, config.JobNamespace)
 	if err != nil {
@@ -153,7 +192,7 @@ func (s *jobSpawner) SpawnJob(
 
 	assignee := task.Frontmatter.Assignee().String()
 	now := s.currentDateTimeGetter.Now()
-	jobName := jobNameFromTask(assignee, task.TaskIdentifier, now)
+	jobName := jobNameForSpawn(assignee, task.TaskIdentifier, now, lock)
 
 	envBuilder, err := s.buildJobEnvBuilder(ctx, task, config, sessionID)
 	if err != nil {
@@ -199,11 +238,14 @@ func (s *jobSpawner) SpawnJob(
 	applyTaskIDLabel(task.TaskIdentifier, job)
 	applyAssigneeLabel(config.Assignee, job)
 	applyTaskPhaseAnnotation(taskPhaseString(task.Frontmatter), job)
+	applyLockAnnotations(lock, job)
+	applyLockCheckEnv(lock, job)
 	applySecretEnvFrom(config, job)
 	applyEphemeralStorage(config, job)
 	s.applyKafkaCertVolumes(job)
 	applyScheduling(config, job)
-	applyActiveDeadlineSeconds(
+	applySpawnDeadline(
+		lock,
 		config,
 		jobName,
 		task.TaskIdentifier,
@@ -559,6 +601,38 @@ func applyAssigneeLabel(assignee string, job *batchv1.Job) {
 	job.Spec.Template.Labels[assigneeLabelKey] = assignee
 }
 
+// jobNameForSpawn returns the Job name: the pre-computed lock name when a lock
+// is present, otherwise the name derived from the task and spawn instant.
+func jobNameForSpawn(
+	assignee string,
+	taskID lib.TaskIdentifier,
+	now libtime.DateTime,
+	lock *LockInfo,
+) string {
+	if lock != nil {
+		return lock.JobName
+	}
+	return jobNameFromTask(assignee, taskID, now)
+}
+
+// applySpawnDeadline stamps the Job deadline: the lock's capped deadline when a
+// lock is present, otherwise the effective zombie-timeout deadline.
+func applySpawnDeadline(
+	lock *LockInfo,
+	config pkg.AgentConfiguration,
+	jobName string,
+	taskID lib.TaskIdentifier,
+	job *batchv1.Job,
+	now time.Time,
+) {
+	if lock != nil {
+		deadline := lock.DeadlineSeconds
+		job.Spec.ActiveDeadlineSeconds = &deadline
+		return
+	}
+	applyActiveDeadlineSeconds(config, jobName, taskID, job, now)
+}
+
 // applyTaskPhaseAnnotation stamps the task phase the Job was spawned for.
 func applyTaskPhaseAnnotation(phase string, job *batchv1.Job) {
 	if phase == "" {
@@ -568,6 +642,48 @@ func applyTaskPhaseAnnotation(phase string, job *batchv1.Job) {
 		job.Annotations = map[string]string{}
 	}
 	job.Annotations[pkg.TaskPhaseAnnotationKey] = phase
+}
+
+// applyLockAnnotations stamps the task-file lock identity, end time and
+// take-time state onto the Job so the job watcher can release the lock when
+// the Job ends, including after an executor restart.
+func applyLockAnnotations(lock *LockInfo, job *batchv1.Job) {
+	if lock == nil {
+		return
+	}
+	if job.Annotations == nil {
+		job.Annotations = map[string]string{}
+	}
+	job.Annotations[LockIDAnnotationKey] = lock.ID
+	job.Annotations[LockValidUntilAnnotationKey] = lock.ValidUntil.UTC().Format(time.RFC3339)
+	job.Annotations[LockTakeStatusAnnotationKey] = lock.TakeStatus
+	job.Annotations[LockTakePhaseAnnotationKey] = lock.TakePhase
+}
+
+// applyLockCheckEnv appends the lock check endpoint, lock id and optional
+// gateway-secret reference to the container env. The secret is always a
+// secretKeyRef, never a literal value.
+func applyLockCheckEnv(lock *LockInfo, job *batchv1.Job) {
+	if lock == nil {
+		return
+	}
+	container := &job.Spec.Template.Spec.Containers[0]
+	container.Env = append(container.Env,
+		corev1.EnvVar{Name: LockCheckURLEnvKey, Value: lock.CheckURL},
+		corev1.EnvVar{Name: LockIDEnvKey, Value: lock.ID},
+	)
+	if lock.SecretName == "" {
+		return
+	}
+	container.Env = append(container.Env, corev1.EnvVar{
+		Name: LockCheckSecretEnvKey,
+		ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: lock.SecretName},
+				Key:                  lockCheckSecretDataKey,
+			},
+		},
+	})
 }
 
 // applyScheduling stamps the config's scheduling constraints — priorityClassName,
@@ -718,6 +834,17 @@ func jobNameFromTask(assignee string, taskID lib.TaskIdentifier, now libtime.Dat
 		id = id[:8]
 	}
 	return strings.ToLower(assignee + "-" + id + "-" + now.UTC().Format("20060102150405"))
+}
+
+// JobName returns the K8s Job name for a task at now. It is exported so the
+// handler can compute the name once, before the lock take, and send it as
+// lock_job while the created Job carries the same name.
+func JobName(task lib.Task, now time.Time) string {
+	return jobNameFromTask(
+		task.Frontmatter.Assignee().String(),
+		task.TaskIdentifier,
+		libtime.DateTime(now),
+	)
 }
 
 // buildJobEnvBuilder constructs the env var set for the spawned Job's container.

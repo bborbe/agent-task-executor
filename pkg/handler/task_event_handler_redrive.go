@@ -91,7 +91,7 @@ type redriveStreak struct {
 func (h *taskEventHandler) redriveStreakStore(
 	ctx context.Context,
 ) (claim.RedriveStreakStore, error) {
-	if h.claimMode == pkg.ClaimModeOff {
+	if h.lockEnabled || h.claimMode == pkg.ClaimModeOff {
 		return nil, nil
 	}
 	if _, err := h.leaseManager(ctx); err != nil {
@@ -106,7 +106,7 @@ func (h *taskEventHandler) redriveStreakStore(
 func (h *taskEventHandler) redriveReasonStore(
 	ctx context.Context,
 ) (claim.RedriveReasonStore, error) {
-	if h.claimMode == pkg.ClaimModeOff {
+	if h.lockEnabled || h.claimMode == pkg.ClaimModeOff {
 		return nil, nil
 	}
 	if _, err := h.leaseManager(ctx); err != nil {

@@ -49,7 +49,9 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 			k8sinformers.WithNamespace("test-ns"),
 		)
 		for _, pod := range pods {
-			Expect(informerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod)).To(Succeed())
+			Expect(
+				informerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod),
+			).To(Succeed())
 		}
 		fakeJobWatcher.PodListerReturns(informerFactory.Core().V1().Pods().Lister())
 	}
@@ -102,7 +104,10 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 	}
 
 	notFound := func() error {
-		return apierrors.NewNotFound(schema.GroupResource{Group: "batch", Resource: "jobs"}, "job-1")
+		return apierrors.NewNotFound(
+			schema.GroupResource{Group: "batch", Resource: "jobs"},
+			"job-1",
+		)
 	}
 
 	jobWith := func(conditions ...batchv1.JobCondition) *batchv1.Job {
@@ -136,16 +141,19 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 		return job
 	}
 
-	It("enqueues a succeeded Job for the normal success path instead of publishing watch_lost", func() {
-		job := succeededJob()
-		fakeJobWatcher.GetJobReturns(job, nil)
+	It(
+		"enqueues a succeeded Job for the normal success path instead of publishing watch_lost",
+		func() {
+			job := succeededJob()
+			fakeJobWatcher.GetJobReturns(job, nil)
 
-		Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
+			Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
 
-		Expect(fakeJobWatcher.EnqueueJobEndCallCount()).To(Equal(1))
-		Expect(fakeJobWatcher.EnqueueJobEndArgsForCall(0)).To(Equal(job))
-		Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
-	})
+			Expect(fakeJobWatcher.EnqueueJobEndCallCount()).To(Equal(1))
+			Expect(fakeJobWatcher.EnqueueJobEndArgsForCall(0)).To(Equal(job))
+			Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
+		},
+	)
 
 	It("enqueues a failed Job for its own failure reason instead of watch_lost", func() {
 		job := failedJob()
@@ -167,32 +175,39 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 		Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
 	})
 
-	It("publishes pod_not_scheduled for a running Job whose pod is unschedulable past the arm window", func() {
-		job := runningJob()
-		fakeJobWatcher.GetJobReturns(job, nil)
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "pod-1",
-				Namespace:         "test-ns",
-				Labels:            map[string]string{"agent.benjamin-borbe.de/task-id": string(taskID)},
-				CreationTimestamp: metav1.Time{Time: time.Date(2026, 6, 1, 11, 40, 0, 0, time.UTC)},
-			},
-			Status: corev1.PodStatus{
-				Phase: corev1.PodPending,
-				Conditions: []corev1.PodCondition{{
-					Type:   corev1.PodScheduled,
-					Status: corev1.ConditionFalse,
-				}},
-			},
-		}
-		setPodLister(pod)
+	It(
+		"publishes pod_not_scheduled for a running Job whose pod is unschedulable past the arm window",
+		func() {
+			job := runningJob()
+			fakeJobWatcher.GetJobReturns(job, nil)
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pod-1",
+					Namespace: "test-ns",
+					Labels: map[string]string{
+						"agent.benjamin-borbe.de/task-id": string(taskID),
+					},
+					CreationTimestamp: metav1.Time{
+						Time: time.Date(2026, 6, 1, 11, 40, 0, 0, time.UTC),
+					},
+				},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodPending,
+					Conditions: []corev1.PodCondition{{
+						Type:   corev1.PodScheduled,
+						Status: corev1.ConditionFalse,
+					}},
+				},
+			}
+			setPodLister(pod)
 
-		Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
+			Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
 
-		Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
-		_, _, _, reason, _ := fakePublisher.PublishFailureArgsForCall(0)
-		Expect(reason).To(Equal("pod_not_scheduled"))
-	})
+			Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
+			_, _, _, reason, _ := fakePublisher.PublishFailureArgsForCall(0)
+			Expect(reason).To(Equal("pod_not_scheduled"))
+		},
+	)
 
 	It("publishes watch_lost for a Job that is really gone and has no result", func() {
 		fakeJobWatcher.GetJobReturns(nil, notFound())
@@ -204,18 +219,21 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 		Expect(reason).To(Equal("executor_watch_lost"))
 	})
 
-	It("does not call a gone Job lost when the shared success record exists, and converges the record", func() {
-		fakeJobWatcher.GetJobReturns(nil, notFound())
-		successLookup.LastSuccessReturns(pkg.SucceededJob{
-			Phase:       "planning",
-			CompletedAt: time.Date(2026, 6, 1, 11, 45, 0, 0, time.UTC),
-		}, true, nil)
+	It(
+		"does not call a gone Job lost when the shared success record exists, and converges the record",
+		func() {
+			fakeJobWatcher.GetJobReturns(nil, notFound())
+			successLookup.LastSuccessReturns(pkg.SucceededJob{
+				Phase:       "planning",
+				CompletedAt: time.Date(2026, 6, 1, 11, 45, 0, 0, time.UTC),
+			}, true, nil)
 
-		Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
+			Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
 
-		Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
-		Expect(fakePublisher.PublishClearCurrentJobCallCount()).To(Equal(1))
-	})
+			Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
+			Expect(fakePublisher.PublishClearCurrentJobCallCount()).To(Equal(1))
+		},
+	)
 
 	It("does not call a gone Job lost when the in-memory success record is from this run", func() {
 		fakeJobWatcher.GetJobReturns(nil, notFound())
@@ -238,52 +256,61 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 		Expect(reason).To(Equal("executor_watch_lost"))
 	})
 
-	It("does not call a gone Job lost when the task advanced past the spawned phase with a result", func() {
-		successLookup.SpawnPhaseReturns("planning")
-		task.Frontmatter["ref"] = "abc12345deadbeef000000000000000000000000"
-		task.Frontmatter["trigger_scope"] = "planning:abc12345"
-		task.Frontmatter["phase"] = "done"
-		task.Frontmatter["last_result_status"] = "done"
-		taskStore.Store(taskID, task)
-		fakeJobWatcher.GetJobReturns(nil, notFound())
+	It(
+		"does not call a gone Job lost when the task advanced past the spawned phase with a result",
+		func() {
+			successLookup.SpawnPhaseReturns("planning")
+			task.Frontmatter["ref"] = "abc12345deadbeef000000000000000000000000"
+			task.Frontmatter["trigger_scope"] = "planning:abc12345"
+			task.Frontmatter["phase"] = "done"
+			task.Frontmatter["last_result_status"] = "done"
+			taskStore.Store(taskID, task)
+			fakeJobWatcher.GetJobReturns(nil, notFound())
 
-		Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
+			Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
 
-		Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
-		Expect(fakePublisher.PublishClearCurrentJobCallCount()).To(Equal(1))
-	})
+			Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
+			Expect(fakePublisher.PublishClearCurrentJobCallCount()).To(Equal(1))
+		},
+	)
 
-	It("still calls a gone Job lost when last_result_status comes with a scope from another ref", func() {
-		successLookup.SpawnPhaseReturns("")
-		task.Frontmatter["ref"] = "ffffffffdeadbeef000000000000000000000000"
-		task.Frontmatter["trigger_scope"] = "planning:abc12345"
-		task.Frontmatter["phase"] = "done"
-		task.Frontmatter["last_result_status"] = "done"
-		taskStore.Store(taskID, task)
-		fakeJobWatcher.GetJobReturns(nil, notFound())
+	It(
+		"still calls a gone Job lost when last_result_status comes with a scope from another ref",
+		func() {
+			successLookup.SpawnPhaseReturns("")
+			task.Frontmatter["ref"] = "ffffffffdeadbeef000000000000000000000000"
+			task.Frontmatter["trigger_scope"] = "planning:abc12345"
+			task.Frontmatter["phase"] = "done"
+			task.Frontmatter["last_result_status"] = "done"
+			taskStore.Store(taskID, task)
+			fakeJobWatcher.GetJobReturns(nil, notFound())
 
-		Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
+			Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
 
-		Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
-		Expect(fakePublisher.PublishClearCurrentJobCallCount()).To(Equal(0))
-	})
+			Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
+			Expect(fakePublisher.PublishClearCurrentJobCallCount()).To(Equal(0))
+		},
+	)
 
-	It("still calls a gone Job lost when last_result_status is left over from an earlier run", func() {
-		// Same phase as the spawn (trigger_scope): the status belongs to an
-		// earlier run, not to this Job.
-		successLookup.SpawnPhaseReturns("planning")
-		task.Frontmatter["ref"] = "abc12345deadbeef000000000000000000000000"
-		task.Frontmatter["trigger_scope"] = "planning:abc12345"
-		task.Frontmatter["phase"] = "planning"
-		task.Frontmatter["last_result_status"] = "done"
-		taskStore.Store(taskID, task)
-		fakeJobWatcher.GetJobReturns(nil, notFound())
+	It(
+		"still calls a gone Job lost when last_result_status is left over from an earlier run",
+		func() {
+			// Same phase as the spawn (trigger_scope): the status belongs to an
+			// earlier run, not to this Job.
+			successLookup.SpawnPhaseReturns("planning")
+			task.Frontmatter["ref"] = "abc12345deadbeef000000000000000000000000"
+			task.Frontmatter["trigger_scope"] = "planning:abc12345"
+			task.Frontmatter["phase"] = "planning"
+			task.Frontmatter["last_result_status"] = "done"
+			taskStore.Store(taskID, task)
+			fakeJobWatcher.GetJobReturns(nil, notFound())
 
-		Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
+			Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
 
-		Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
-		Expect(fakePublisher.PublishClearCurrentJobCallCount()).To(Equal(0))
-	})
+			Expect(fakePublisher.PublishFailureCallCount()).To(Equal(1))
+			Expect(fakePublisher.PublishClearCurrentJobCallCount()).To(Equal(0))
+		},
+	)
 
 	It("does not call a gone Job lost when the task is already terminal", func() {
 		task.Frontmatter["status"] = "completed"
@@ -311,7 +338,11 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 
 	It("never calls a Job lost when the shared success record read fails", func() {
 		fakeJobWatcher.GetJobReturns(nil, notFound())
-		successLookup.LastSuccessReturns(pkg.SucceededJob{}, false, errors.New("success store down"))
+		successLookup.LastSuccessReturns(
+			pkg.SucceededJob{},
+			false,
+			errors.New("success store down"),
+		)
 
 		Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
 

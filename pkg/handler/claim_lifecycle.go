@@ -37,7 +37,7 @@ type ClaimLifecycleEventHandler interface {
 // A failed delete is logged and left to the lease loop's retryPendingReleases;
 // this function never retries and never returns an error.
 func (h *taskEventHandler) ReleaseTaskClaim(ctx context.Context, taskID lib.TaskIdentifier) {
-	if h.claimMode == pkg.ClaimModeOff {
+	if h.lockEnabled || h.claimMode == pkg.ClaimModeOff {
 		return
 	}
 	// The pending check, the HeldClaims snapshot and the deletes all run under
@@ -74,7 +74,7 @@ func (h *taskEventHandler) ReleaseTaskClaimAfterSuccess(
 	// success, so without it the suppression is lost on every deploy. The two are
 	// written through one end point rather than a second parallel path.
 	recordErr := h.recordTaskSuccess(ctx, taskID, phase, completedAt)
-	if h.claimMode == pkg.ClaimModeOff {
+	if h.lockEnabled || h.claimMode == pkg.ClaimModeOff {
 		return recordErr
 	}
 	unlockClaim := h.lockClaimRelease(taskID)
@@ -112,6 +112,10 @@ func (h *taskEventHandler) releaseTaskClaimLockedWith(
 	taskID lib.TaskIdentifier,
 	release func(manager claim.LeaseManager, key string) error,
 ) {
+	if h.lockEnabled {
+		// Lock mode holds no claim lease: the claim path is a no-op here.
+		return
+	}
 	// A spawn in flight for this task holds the claim for the replacement Job:
 	// the store still names the previous Job, so a terminal event arriving here
 	// is about work that has already been superseded. Skipping is the safe
@@ -153,7 +157,7 @@ func (h *taskEventHandler) releaseTaskClaimLockedWith(
 func (h *taskEventHandler) ClaimLeaseManager(
 	ctx context.Context,
 ) (claim.LeaseManager, error) {
-	if h.claimMode == pkg.ClaimModeOff {
+	if h.lockEnabled || h.claimMode == pkg.ClaimModeOff {
 		return nil, nil
 	}
 	return h.leaseManager(ctx)

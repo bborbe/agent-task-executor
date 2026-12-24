@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [027-task-file-lock]
+summary: 'Added LOCK_ENABLED task-file lock spawn path: vault-api take/resolution, lock-capped Job deadline and lock env/annotations, single blanket release, start-queue routing with 240s budget, lock-mode claim bypass, config validation, tests, and changelog.'
+execution_id: 13916528-6e4d-520a-807d-a85a50cc2a0b-exec-076-spec-027-spawn-gate
+dark-factory-version: dev
 created: "2026-12-24T00:20:00Z"
 queued: "2026-12-24T08:47:53Z"
+started: "2026-12-24T13:01:58Z"
+completed: "2026-12-24T13:29:58Z"
 ---
 
 # Take the lock before a Job and start only when it is on the remote

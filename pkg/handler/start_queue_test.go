@@ -18,13 +18,13 @@ import (
 	"github.com/bborbe/vault-cli/pkg/domain"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/bborbe/agent-task-executor/mocks"
 	pkg "github.com/bborbe/agent-task-executor/pkg"
 	"github.com/bborbe/agent-task-executor/pkg/handler"
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
+	"github.com/bborbe/agent-task-executor/pkg/spawner"
 )
 
 var _ = Describe("start queue", func() {
@@ -103,7 +103,7 @@ var _ = Describe("start queue", func() {
 	It("keeps consuming events while one start hangs", func() {
 		unblock := make(chan struct{})
 		fakeSpawner.SpawnJobCalls(func(
-			ctx context.Context, task lib.Task, config pkg.AgentConfiguration, sessionID string,
+			ctx context.Context, task lib.Task, config pkg.AgentConfiguration, sessionID string, _ *spawner.LockInfo,
 		) (string, error) {
 			<-unblock
 			return "job-1", nil
@@ -134,7 +134,7 @@ var _ = Describe("start queue", func() {
 	It("starts a task once when the same event arrives twice", func() {
 		unblock := make(chan struct{})
 		fakeSpawner.SpawnJobCalls(func(
-			ctx context.Context, task lib.Task, config pkg.AgentConfiguration, sessionID string,
+			ctx context.Context, task lib.Task, config pkg.AgentConfiguration, sessionID string, _ *spawner.LockInfo,
 		) (string, error) {
 			<-unblock
 			return "job-1", nil
@@ -158,7 +158,7 @@ var _ = Describe("start queue", func() {
 		unblock := make(chan struct{})
 		var calls atomic.Int32
 		fakeSpawner.SpawnJobCalls(func(
-			ctx context.Context, task lib.Task, config pkg.AgentConfiguration, sessionID string,
+			ctx context.Context, task lib.Task, config pkg.AgentConfiguration, sessionID string, _ *spawner.LockInfo,
 		) (string, error) {
 			if calls.Add(1) == 1 {
 				<-unblock
@@ -183,7 +183,7 @@ var _ = Describe("start queue", func() {
 	It("runs starts of different assignees in parallel", func() {
 		unblock := make(chan struct{})
 		fakeSpawner.SpawnJobCalls(func(
-			ctx context.Context, task lib.Task, config pkg.AgentConfiguration, sessionID string,
+			ctx context.Context, task lib.Task, config pkg.AgentConfiguration, sessionID string, _ *spawner.LockInfo,
 		) (string, error) {
 			<-unblock
 			return "job-1", nil
@@ -213,7 +213,7 @@ var _ = Describe("start queue", func() {
 	It("gives each candidate its own deadline, not the pass deadline", func() {
 		deadlines := make(chan time.Time, 1)
 		fakeSpawner.SpawnJobCalls(func(
-			ctx context.Context, task lib.Task, config pkg.AgentConfiguration, sessionID string,
+			ctx context.Context, task lib.Task, config pkg.AgentConfiguration, sessionID string, _ *spawner.LockInfo,
 		) (string, error) {
 			deadline, _ := ctx.Deadline()
 			deadlines <- deadline
@@ -261,42 +261,45 @@ var _ = Describe("start queue", func() {
 		Consistently(fakeSpawner.SpawnJobCallCount, 300*time.Millisecond).Should(Equal(0))
 	})
 
-	It("skips an old planning event without last_result_status when the view shows the task completed", func() {
-		// The old event is at planning with no
-		// last_result_status; the task is completed/done in the view; the vault
-		// index is unreadable (no index client here, fail-open). The starter's
-		// re-check must skip the start before the spawn path runs.
-		stale := lib.Task{
-			TaskIdentifier: "03582aa8-50be-5cb8-adf9-50bef8dcd051",
-			Vault:          testTaskVault,
-			Frontmatter: lib.TaskFrontmatter{
-				"status":   "in_progress",
-				"phase":    string(domain.TaskPhasePlanning),
-				"assignee": "claude",
-				"stage":    "prod",
-			},
-		}
-		fresh := lib.Task{
-			TaskIdentifier: stale.TaskIdentifier,
-			Vault:          testTaskVault,
-			Frontmatter: lib.TaskFrontmatter{
-				"status":             "completed",
-				"phase":              string(domain.TaskPhaseDone),
-				"assignee":           "claude",
-				"stage":              "prod",
-				"last_result_status": "done",
-			},
-		}
-		fakeView.GetReturns(fresh, true)
-		h := newHandler(handler.WithStartWorkers(1))
+	It(
+		"skips an old planning event without last_result_status when the view shows the task completed",
+		func() {
+			// The old event is at planning with no
+			// last_result_status; the task is completed/done in the view; the vault
+			// index is unreadable (no index client here, fail-open). The starter's
+			// re-check must skip the start before the spawn path runs.
+			stale := lib.Task{
+				TaskIdentifier: "03582aa8-50be-5cb8-adf9-50bef8dcd051",
+				Vault:          testTaskVault,
+				Frontmatter: lib.TaskFrontmatter{
+					"status":   "in_progress",
+					"phase":    string(domain.TaskPhasePlanning),
+					"assignee": "claude",
+					"stage":    "prod",
+				},
+			}
+			fresh := lib.Task{
+				TaskIdentifier: stale.TaskIdentifier,
+				Vault:          testTaskVault,
+				Frontmatter: lib.TaskFrontmatter{
+					"status":             "completed",
+					"phase":              string(domain.TaskPhaseDone),
+					"assignee":           "claude",
+					"stage":              "prod",
+					"last_result_status": "done",
+				},
+			}
+			fakeView.GetReturns(fresh, true)
+			h := newHandler(handler.WithStartWorkers(1))
 
-		Expect(h.ConsumeMessage(ctx, buildMsg(stale))).To(BeNil())
-		workerCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		go func() { _ = h.RunStartWorker(workerCtx) }()
+			Expect(h.ConsumeMessage(ctx, buildMsg(stale))).To(BeNil())
+			workerCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			go func() { _ = h.RunStartWorker(workerCtx) }()
 
-		Consistently(fakeSpawner.SpawnJobCallCount, 300*time.Millisecond).Should(Equal(0))
-	})
+			Consistently(fakeSpawner.SpawnJobCallCount, 300*time.Millisecond).Should(Equal(0))
+		},
+	)
 
 	It("does not count a queued reconcile candidate as redriven until it is started", func() {
 		task := lib.Task{
@@ -406,7 +409,7 @@ var _ = Describe("start queue", func() {
 		defer cancel()
 		go func() { _ = h.RunStartWorker(workerCtx) }()
 		Eventually(fakeSpawner.SpawnJobCallCount).Should(Equal(1))
-		_, spawnedTask, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
+		_, spawnedTask, _, _, _ := fakeSpawner.SpawnJobArgsForCall(0)
 		Expect(string(spawnedTask.TaskIdentifier)).To(Equal("d70c5307-198f-5801-9dd3-36fde1f4681d"))
 	})
 })

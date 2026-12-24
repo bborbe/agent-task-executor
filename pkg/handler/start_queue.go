@@ -281,6 +281,11 @@ func (h *taskEventHandler) RunStartWorker(ctx context.Context) error {
 		if timeout <= 0 {
 			timeout = defaultCandidateTimeout
 		}
+		if h.lockEnabled && timeout < lockStartBudget {
+			// The lock take needs its own 70 s call plus resolution checks and the
+			// pre-take floor, so the start context must outlive lockStartBudget.
+			timeout = lockStartBudget
+		}
 		driveCtx, cancel := context.WithTimeout(ctx, timeout)
 		started := h.runQueuedStart(driveCtx, entry)
 		cancel()
