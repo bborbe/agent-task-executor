@@ -131,8 +131,6 @@ func (q *startQueue) next(ctx context.Context) (startEntry, bool) {
 		case <-ctx.Done():
 			return startEntry{}, false
 		case <-q.wake:
-		case <-time.After(startQueueMetricsInterval):
-			q.refreshMetrics()
 		}
 	}
 }
@@ -174,6 +172,26 @@ func (q *startQueue) signal() {
 	}
 }
 
+// refreshMetricsLoop republishes the oldest-age gauge every
+// startQueueMetricsInterval until ctx is cancelled.
+//
+// It runs on its own ticker rather than from next(): next() returns immediately
+// while entries are pending and the starter is busy, which is exactly when the
+// oldest-age gauge matters, so a refresh driven by next() only ever ran while
+// the queue was empty and the gauge stayed at 0 under a backlog.
+func (q *startQueue) refreshMetricsLoop(ctx context.Context) {
+	ticker := time.NewTicker(startQueueMetricsInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			q.refreshMetrics()
+		}
+	}
+}
+
 // refreshMetrics republishes the oldest-age gauge. It walks the pending map,
 // so it runs on the metrics tick and never on the enqueue/next hot path.
 func (q *startQueue) refreshMetrics() {
@@ -202,9 +220,9 @@ func (q *startQueue) refreshMetrics() {
 // until the assignee lock is narrowed to the admission count.
 const DefaultStartWorkers = 1
 
-// startQueueMetricsInterval is how often the queue gauges are refreshed while
-// the queue is idle.
-const startQueueMetricsInterval = 5 * time.Second
+// startQueueMetricsInterval is how often the oldest-age gauge is refreshed. A
+// var, not a const, so a test can shrink the tick.
+var startQueueMetricsInterval = 5 * time.Second
 
 // defaultCandidateTimeout bounds one candidate drive when no
 // RECONCILE_CANDIDATE_TIMEOUT is configured. It is independent of the reconcile
@@ -218,15 +236,24 @@ func (h *taskEventHandler) RunStartWorkers(ctx context.Context) error {
 	if n < 1 {
 		n = 1
 	}
-	funcs := make([]run.Func, 0, n)
+	funcs := make([]run.Func, 0, n+1)
 	for i := 0; i < n; i++ {
 		funcs = append(funcs, h.RunStartWorker)
 	}
+	funcs = append(funcs, h.RunStartQueueMetrics)
 	for err := range run.Run(ctx, funcs...) {
 		if err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// RunStartQueueMetrics republishes the queue gauges on a ticker while the
+// starters run. Without it the oldest-age gauge is only refreshed when the
+// queue is empty, so it stays at 0 while entries wait behind a slow start.
+func (h *taskEventHandler) RunStartQueueMetrics(ctx context.Context) error {
+	h.startQueue.refreshMetricsLoop(ctx)
 	return nil
 }
 
