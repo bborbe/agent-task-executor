@@ -6,7 +6,6 @@ package pkg
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	lib "github.com/bborbe/agent"
@@ -48,9 +47,14 @@ type ZombieSweeper interface {
 // is what the sweeper consults when a Job is already gone: a gone Job with a
 // success record for this run's phase is a finished run, not a lost watch.
 type SuccessLookup interface {
-	LastSuccess(ctx context.Context, task lib.Task) (SucceededJob, bool)
+	// LastSuccess returns the task's latest successful Job across every phase,
+	// from memory and the shared success store. A read error is returned, never
+	// treated as "no success": the sweeper must not call a run lost on a failed
+	// read.
+	LastSuccess(ctx context.Context, task lib.Task) (SucceededJob, bool, error)
 	// SpawnPhase returns the phase the task's current Job was spawned for,
-	// read from trigger_scope (the handler's spawnPhase).
+	// read from trigger_scope by the handler's spawnPhase, or "" when the scope
+	// was recorded for another ref (stale by one spawn).
 	SpawnPhase(task lib.Task) string
 }
 
@@ -247,7 +251,7 @@ func (s *zombieSweeper) sweepTask(
 
 	// The Job is really gone. A gone Job whose run already has a result is a
 	// finished run, not a lost watch: converge the record and do not publish.
-	if s.jobEndedWithResult(ctx, task, taskID, jobName, jobStartedAt) {
+	if !s.jobGoneAndLost(ctx, task, taskID, jobName, jobStartedAt) {
 		return
 	}
 
@@ -315,6 +319,27 @@ func (s *zombieSweeper) sweepRunningJob(
 	s.publishFailure(ctx, taskID, task, jobName, reason, elapsed)
 }
 
+// jobGoneAndLost reports whether a gone Job has no result and may be classified
+// as lost. A failed success-record read is logged and returns false: a failed
+// read is never "lost".
+func (s *zombieSweeper) jobGoneAndLost(
+	ctx context.Context,
+	task lib.Task,
+	taskID lib.TaskIdentifier,
+	jobName string,
+	jobStartedAt time.Time,
+) bool {
+	ended, err := s.jobEndedWithResult(ctx, task, taskID, jobName, jobStartedAt)
+	if err != nil {
+		glog.Errorf(
+			"zombie sweeper: read success record for task %s (job %s): %v",
+			taskID, jobName, err,
+		)
+		return false
+	}
+	return !ended
+}
+
 // jobEndedWithResult reports whether the task's run already produced a result,
 // so a gone Job must not be published as a lost watch. It checks the in-memory
 // success record, the shared success record, a terminal task status, and the
@@ -326,25 +351,29 @@ func (s *zombieSweeper) jobEndedWithResult(
 	taskID lib.TaskIdentifier,
 	jobName string,
 	jobStartedAt time.Time,
-) bool {
+) (bool, error) {
 	// A success recorded for THIS run: its completion is at or after the Job's
 	// start. The task snapshot's trigger_scope can be stale by one spawn, so the
 	// phase is not trusted to decide this; the completion time is.
 	if succeeded, ok := s.taskStore.LastSucceeded(taskID); ok &&
 		!succeeded.CompletedAt.Before(jobStartedAt) {
 		s.clearCurrentJob(ctx, task, taskID, jobName)
-		return true
+		return true, nil
 	}
 	if s.successLookup != nil {
-		if succeeded, ok := s.successLookup.LastSuccess(ctx, task); ok &&
-			!succeeded.CompletedAt.Before(jobStartedAt) {
+		succeeded, ok, err := s.successLookup.LastSuccess(ctx, task)
+		if err != nil {
+			// A failed shared-store read is never "lost".
+			return false, err
+		}
+		if ok && !succeeded.CompletedAt.Before(jobStartedAt) {
 			s.clearCurrentJob(ctx, task, taskID, jobName)
-			return true
+			return true, nil
 		}
 	}
 	if status, ok := task.Frontmatter.String("status"); ok &&
 		(status == "completed" || status == "aborted") {
-		return true
+		return true, nil
 	}
 	// last_result_status is cleared at spawn, but a stale snapshot can still
 	// carry an earlier run's value. Only trust it when the task's phase moved
@@ -352,9 +381,9 @@ func (s *zombieSweeper) jobEndedWithResult(
 	if result, ok := task.Frontmatter.String("last_result_status"); ok && result != "" &&
 		s.phaseAdvanced(task) {
 		s.clearCurrentJob(ctx, task, taskID, jobName)
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 // phaseAdvanced reports whether the task's phase moved past the phase its Job
@@ -366,19 +395,11 @@ func (s *zombieSweeper) phaseAdvanced(task lib.Task) bool {
 	if s.successLookup == nil {
 		return false
 	}
-	scope, ok := task.Frontmatter.String("trigger_scope")
-	if !ok || scope == "" {
+	spawnPhase := s.successLookup.SpawnPhase(task)
+	if spawnPhase == "" {
 		return false
 	}
-	scopePhase, scopeRef, found := strings.Cut(scope, ":")
-	if !found || scopePhase == "" {
-		return false
-	}
-	ref, _ := task.Frontmatter.String("ref")
-	if scopeRef != "" && ref != "" && scopeRef != ref {
-		return false
-	}
-	return taskPhaseString(task) != scopePhase
+	return taskPhaseString(task) != spawnPhase
 }
 
 // taskPhaseString returns the task's current phase, or "" when it carries none.

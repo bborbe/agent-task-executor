@@ -10,16 +10,18 @@ import (
 )
 
 type FakeSuccessLookup struct {
-	LastSuccessStub        func(context.Context, lib.Task) (pkg.SucceededJob, bool)
+	LastSuccessStub        func(context.Context, lib.Task) (pkg.SucceededJob, bool, error)
 	lastSuccessMutex       sync.RWMutex
 	lastSuccessArgsForCall []FakeSuccessLookupLastSuccessArgs
 	lastSuccessReturns     struct {
 		result1 pkg.SucceededJob
 		result2 bool
+		result3 error
 	}
 	lastSuccessReturnsOnCall map[int]struct {
 		result1 pkg.SucceededJob
 		result2 bool
+		result3 error
 	}
 	SpawnPhaseStub        func(lib.Task) string
 	spawnPhaseMutex       sync.RWMutex
@@ -46,7 +48,7 @@ type FakeSuccessLookupSpawnPhaseArgs struct {
 	Arg1 lib.Task
 }
 
-func (fake *FakeSuccessLookup) LastSuccess(arg1 context.Context, arg2 lib.Task) (pkg.SucceededJob, bool) {
+func (fake *FakeSuccessLookup) LastSuccess(arg1 context.Context, arg2 lib.Task) (pkg.SucceededJob, bool, error) {
 	fake.lastSuccessMutex.Lock()
 	ret, specificReturn := fake.lastSuccessReturnsOnCall[len(fake.lastSuccessArgsForCall)]
 	fake.lastSuccessArgsForCall = append(fake.lastSuccessArgsForCall, FakeSuccessLookupLastSuccessArgs{arg1, arg2})
@@ -58,9 +60,9 @@ func (fake *FakeSuccessLookup) LastSuccess(arg1 context.Context, arg2 lib.Task) 
 		return stub(arg1, arg2)
 	}
 	if specificReturn {
-		return ret.result1, ret.result2
+		return ret.result1, ret.result2, ret.result3
 	}
-	return fakeReturns.result1, fakeReturns.result2
+	return fakeReturns.result1, fakeReturns.result2, fakeReturns.result3
 }
 
 func (fake *FakeSuccessLookup) LastSuccessCallCount() int {
@@ -69,7 +71,7 @@ func (fake *FakeSuccessLookup) LastSuccessCallCount() int {
 	return len(fake.lastSuccessArgsForCall)
 }
 
-func (fake *FakeSuccessLookup) LastSuccessCalls(stub func(context.Context, lib.Task) (pkg.SucceededJob, bool)) {
+func (fake *FakeSuccessLookup) LastSuccessCalls(stub func(context.Context, lib.Task) (pkg.SucceededJob, bool, error)) {
 	fake.lastSuccessMutex.Lock()
 	defer fake.lastSuccessMutex.Unlock()
 	fake.LastSuccessStub = stub
@@ -90,17 +92,18 @@ func (fake *FakeSuccessLookup) LastSuccessArgs() []FakeSuccessLookupLastSuccessA
 	return args
 }
 
-func (fake *FakeSuccessLookup) LastSuccessReturns(result1 pkg.SucceededJob, result2 bool) {
+func (fake *FakeSuccessLookup) LastSuccessReturns(result1 pkg.SucceededJob, result2 bool, result3 error) {
 	fake.lastSuccessMutex.Lock()
 	defer fake.lastSuccessMutex.Unlock()
 	fake.LastSuccessStub = nil
 	fake.lastSuccessReturns = struct {
 		result1 pkg.SucceededJob
 		result2 bool
-	}{result1, result2}
+		result3 error
+	}{result1, result2, result3}
 }
 
-func (fake *FakeSuccessLookup) LastSuccessReturnsOnCall(i int, result1 pkg.SucceededJob, result2 bool) {
+func (fake *FakeSuccessLookup) LastSuccessReturnsOnCall(i int, result1 pkg.SucceededJob, result2 bool, result3 error) {
 	fake.lastSuccessMutex.Lock()
 	defer fake.lastSuccessMutex.Unlock()
 	fake.LastSuccessStub = nil
@@ -108,12 +111,14 @@ func (fake *FakeSuccessLookup) LastSuccessReturnsOnCall(i int, result1 pkg.Succe
 		fake.lastSuccessReturnsOnCall = make(map[int]struct {
 			result1 pkg.SucceededJob
 			result2 bool
+			result3 error
 		})
 	}
 	fake.lastSuccessReturnsOnCall[i] = struct {
 		result1 pkg.SucceededJob
 		result2 bool
-	}{result1, result2}
+		result3 error
+	}{result1, result2, result3}
 }
 
 func (fake *FakeSuccessLookup) SpawnPhase(arg1 lib.Task) string {

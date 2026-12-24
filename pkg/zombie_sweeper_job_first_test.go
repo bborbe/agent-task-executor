@@ -209,7 +209,7 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 		successLookup.LastSuccessReturns(pkg.SucceededJob{
 			Phase:       "planning",
 			CompletedAt: time.Date(2026, 6, 1, 11, 45, 0, 0, time.UTC),
-		}, true)
+		}, true, nil)
 
 		Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
 
@@ -239,6 +239,7 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 	})
 
 	It("does not call a gone Job lost when the task advanced past the spawned phase with a result", func() {
+		successLookup.SpawnPhaseReturns("planning")
 		task.Frontmatter["ref"] = "abc123"
 		task.Frontmatter["trigger_scope"] = "planning:abc123"
 		task.Frontmatter["phase"] = "done"
@@ -253,6 +254,7 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 	})
 
 	It("still calls a gone Job lost when last_result_status comes with a scope from another ref", func() {
+		successLookup.SpawnPhaseReturns("")
 		task.Frontmatter["ref"] = "newref"
 		task.Frontmatter["trigger_scope"] = "planning:oldref"
 		task.Frontmatter["phase"] = "done"
@@ -269,6 +271,7 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 	It("still calls a gone Job lost when last_result_status is left over from an earlier run", func() {
 		// Same phase as the spawn (trigger_scope): the status belongs to an
 		// earlier run, not to this Job.
+		successLookup.SpawnPhaseReturns("planning")
 		task.Frontmatter["ref"] = "abc123"
 		task.Frontmatter["trigger_scope"] = "planning:abc123"
 		task.Frontmatter["phase"] = "planning"
@@ -297,13 +300,23 @@ var _ = Describe("ZombieSweeper reads the Job first", func() {
 		successLookup.LastSuccessReturns(pkg.SucceededJob{
 			Phase:       "planning",
 			CompletedAt: time.Date(2026, 6, 1, 11, 45, 0, 0, time.UTC),
-		}, true)
+		}, true, nil)
 		fakePublisher.PublishClearCurrentJobReturns(errors.New("publish failed"))
 
 		Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
 
 		Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
 		Expect(fakePublisher.PublishClearCurrentJobCallCount()).To(Equal(1))
+	})
+
+	It("never calls a Job lost when the shared success record read fails", func() {
+		fakeJobWatcher.GetJobReturns(nil, notFound())
+		successLookup.LastSuccessReturns(pkg.SucceededJob{}, false, errors.New("success store down"))
+
+		Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
+
+		Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
+		Expect(fakePublisher.PublishClearCurrentJobCallCount()).To(Equal(0))
 	})
 
 	It("never calls a Job lost when the API read fails", func() {
