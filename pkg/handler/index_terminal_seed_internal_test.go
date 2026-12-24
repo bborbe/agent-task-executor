@@ -42,6 +42,10 @@ func (r indexTerminalSeedResolver) ResolveByTaskType(
 	return r.config, nil
 }
 
+func (r indexTerminalSeedResolver) Configs(context.Context) ([]pkg.AgentConfiguration, error) {
+	return []pkg.AgentConfiguration{r.config}, nil
+}
+
 // TestIndexTerminalSeedGate proves the startup seed refuses a task whose view
 // status is already terminal, so it is never parked and never re-spawned. The
 // map assertion is load-bearing: a status check placed inside

@@ -130,7 +130,7 @@ var _ = Describe("ZombieSweeper", func() {
 					"test-ns",
 					taskStore,
 					fakePublisher,
-					eventHandlerConfig,
+					pkg.NewConfigResolver(eventHandlerConfig, "dev", "personal"),
 					currentDateTime,
 				)
 
@@ -182,7 +182,7 @@ var _ = Describe("ZombieSweeper", func() {
 					"test-ns",
 					taskStore,
 					fakePublisher,
-					eventHandlerConfig,
+					pkg.NewConfigResolver(eventHandlerConfig, "dev", "personal"),
 					currentDateTime,
 				)
 
@@ -228,7 +228,7 @@ var _ = Describe("ZombieSweeper", func() {
 					"test-ns",
 					taskStore,
 					fakePublisher,
-					eventHandlerConfig,
+					pkg.NewConfigResolver(eventHandlerConfig, "dev", "personal"),
 					currentDateTime,
 				)
 
@@ -271,7 +271,7 @@ var _ = Describe("ZombieSweeper", func() {
 					"test-ns",
 					taskStore,
 					fakePublisher,
-					eventHandlerConfig,
+					pkg.NewConfigResolver(eventHandlerConfig, "dev", "personal"),
 					currentDateTime,
 				)
 
@@ -323,7 +323,7 @@ var _ = Describe("ZombieSweeper", func() {
 					"test-ns",
 					taskStore,
 					fakePublisher,
-					eventHandlerConfig,
+					pkg.NewConfigResolver(eventHandlerConfig, "dev", "personal"),
 					currentDateTime,
 				)
 
@@ -372,7 +372,7 @@ var _ = Describe("ZombieSweeper", func() {
 					"test-ns",
 					taskStore,
 					fakePublisher,
-					eventHandlerConfig,
+					pkg.NewConfigResolver(eventHandlerConfig, "dev", "personal"),
 					currentDateTime,
 				)
 
@@ -419,7 +419,7 @@ var _ = Describe("ZombieSweeper", func() {
 					"test-ns",
 					taskStore,
 					fakePublisher,
-					eventHandlerConfig,
+					pkg.NewConfigResolver(eventHandlerConfig, "dev", "personal"),
 					currentDateTime,
 				)
 
@@ -434,7 +434,7 @@ var _ = Describe("ZombieSweeper", func() {
 		// interval via the sweeper. We add an explicit test that exercises the default
 		// path through the interval resolver by using a task with no matching config.
 		Context(
-			"interval default: task with no matching config uses 1800s default deadline",
+			"interval default: a matching config without a timeout uses the 1800s default deadline",
 			func() {
 				It(
 					"does not publish failure when elapsed (29min) < default deadline (1800s)",
@@ -451,7 +451,12 @@ var _ = Describe("ZombieSweeper", func() {
 						)
 						taskStore.Store(taskID, task)
 
-						// No config added — uses default deadline of 1800s
+						// Config without ZombieJobTimeoutSeconds — uses the 1800s default.
+						cfg := agentv1.Config{
+							ObjectMeta: metav1.ObjectMeta{Name: "cfg-no-timeout"},
+							Spec:       agentv1.ConfigSpec{Assignee: "agent-no-config"},
+						}
+						_ = eventHandlerConfig.OnAdd(ctx, cfg)
 						fakeClient := fake.NewSimpleClientset()
 						informerFactory := k8sinformers.NewSharedInformerFactoryWithOptions(
 							fakeClient,
@@ -470,7 +475,7 @@ var _ = Describe("ZombieSweeper", func() {
 							"test-ns",
 							taskStore,
 							fakePublisher,
-							eventHandlerConfig,
+							pkg.NewConfigResolver(eventHandlerConfig, "dev", "personal"),
 							currentDateTime,
 						)
 
@@ -484,7 +489,7 @@ var _ = Describe("ZombieSweeper", func() {
 		)
 
 		// 6g: interval override — tested via 6a-6e which use configs with specific timeouts
-		// 6h: deadline default — verified by 6f (uses default when no config matches)
+		// 6h: deadline default — verified by 6f (a matching config without a timeout)
 
 		Context("task with no current_job is skipped", func() {
 			It("skips tasks without a current_job set", func() {
@@ -507,7 +512,7 @@ var _ = Describe("ZombieSweeper", func() {
 					"test-ns",
 					taskStore,
 					fakePublisher,
-					eventHandlerConfig,
+					pkg.NewConfigResolver(eventHandlerConfig, "dev", "personal"),
 					currentDateTime,
 				)
 
@@ -548,7 +553,7 @@ var _ = Describe("ZombieSweeper", func() {
 					"test-ns",
 					taskStore,
 					fakePublisher,
-					eventHandlerConfig,
+					pkg.NewConfigResolver(eventHandlerConfig, "dev", "personal"),
 					currentDateTime,
 				)
 
@@ -624,7 +629,7 @@ var _ = Describe("ZombieSweeper", func() {
 						"test-ns",
 						taskStore,
 						fakePublisher,
-						eventHandlerConfig,
+						pkg.NewConfigResolver(eventHandlerConfig, "dev", "personal"),
 						currentDateTime,
 					)
 
@@ -663,7 +668,7 @@ var _ = Describe("ZombieSweeper", func() {
 					"test-ns",
 					taskStore,
 					fakePublisher,
-					eventHandlerConfig,
+					pkg.NewConfigResolver(eventHandlerConfig, "dev", "personal"),
 					currentDateTime,
 				)
 

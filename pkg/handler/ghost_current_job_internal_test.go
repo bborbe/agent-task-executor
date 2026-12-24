@@ -368,6 +368,10 @@ func (r *ghostResolver) ResolveByTaskType(
 	return r.typeConfig, r.typeErr
 }
 
+func (r *ghostResolver) Configs(context.Context) ([]pkg.AgentConfiguration, error) {
+	return []pkg.AgentConfiguration{r.config}, nil
+}
+
 var _ = Describe("ghost current_job config resolution", func() {
 	var (
 		ctx       context.Context

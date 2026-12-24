@@ -134,7 +134,7 @@ func CreateZombieSweeper(
 	namespace libk8s.Namespace,
 	taskStore *pkg.TaskStore,
 	publisher pkg.ResultPublisher,
-	configProvider pkg.EventHandlerConfig,
+	resolver pkg.ConfigResolver,
 	successLookup pkg.SuccessLookup,
 	currentDateTime libtime.CurrentDateTimeGetter,
 ) pkg.ZombieSweeper {
@@ -143,7 +143,7 @@ func CreateZombieSweeper(
 		namespace,
 		taskStore,
 		publisher,
-		configProvider,
+		resolver,
 		currentDateTime,
 		pkg.WithZombieSweeperSuccessLookup(successLookup),
 	)

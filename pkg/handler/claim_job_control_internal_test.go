@@ -135,6 +135,10 @@ func (r staticResolver) ResolveByTaskType(
 	return r.config, nil
 }
 
+func (r staticResolver) Configs(context.Context) ([]pkg.AgentConfiguration, error) {
+	return []pkg.AgentConfiguration{r.config}, nil
+}
+
 // resolverFor returns a resolver whose every Config carries jobNamespace.
 func resolverFor(jobNamespace string) pkg.ConfigResolver {
 	return staticResolver{config: pkg.AgentConfiguration{JobNamespace: jobNamespace}}
@@ -153,6 +157,10 @@ func (failingResolver) ResolveByTaskType(
 	string,
 ) (pkg.AgentConfiguration, error) {
 	return pkg.AgentConfiguration{}, stderrors.New("resolver unavailable")
+}
+
+func (failingResolver) Configs(context.Context) ([]pkg.AgentConfiguration, error) {
+	return nil, stderrors.New("resolver unavailable")
 }
 
 // fakeTaskView is a TaskView holding a fixed task set. It stands in for the
@@ -309,6 +317,10 @@ func (r clearedAssigneeResolver) ResolveByTaskType(
 		return pkg.AgentConfiguration{}, r.taskTypeErr
 	}
 	return r.config, nil
+}
+
+func (r clearedAssigneeResolver) Configs(context.Context) ([]pkg.AgentConfiguration, error) {
+	return []pkg.AgentConfiguration{r.config}, nil
 }
 
 // viewWithClearedAssignee returns a view holding one task whose assignee has

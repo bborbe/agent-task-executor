@@ -58,6 +58,11 @@ type ConfigResolver interface {
 		taskType string,
 		preferAssignee string,
 	) (AgentConfiguration, error)
+	// Configs returns every Config the resolver sees, converted, in the
+	// provider's order. The zombie sweeper reads its tick interval from the
+	// Configs here, so it depends on the resolver alone rather than on the raw
+	// Config provider too.
+	Configs(ctx context.Context) ([]AgentConfiguration, error)
 }
 
 // NewConfigResolver returns a ConfigResolver backed by the given
@@ -219,6 +224,29 @@ func (r *configResolver) ResolveByTaskType(
 	}
 }
 
+// Configs returns every Config the resolver sees, converted, in the provider's
+// order.
+func (r *configResolver) Configs(ctx context.Context) ([]AgentConfiguration, error) {
+	items, err := r.provider.Get(ctx)
+	if err != nil {
+		return nil, errors.Wrapf(ctx, err, "list agent configs")
+	}
+	configs := make([]AgentConfiguration, 0, len(items))
+	for _, it := range items {
+		select {
+		case <-ctx.Done():
+			return nil, errors.Wrapf(ctx, ctx.Err(), "list agent configs cancelled")
+		default:
+		}
+		cfg, err := convert(ctx, it, r.branch.String())
+		if err != nil {
+			return nil, errors.Wrapf(ctx, err, "convert config %q", it.Spec.Assignee)
+		}
+		configs = append(configs, cfg)
+	}
+	return configs, nil
+}
+
 // narrowByAssignee picks the single match Resolve would pick for assignee, in
 // Resolve's own order: the composed {assignee}-{vaultName} Config first, then
 // the plain assignee. It reports false when assignee is empty or the candidate
@@ -273,32 +301,33 @@ func convert(ctx context.Context, obj agentv1.Config, branch string) (AgentConfi
 		return AgentConfiguration{}, errors.Wrapf(ctx, err, "convert config %q", obj.Spec.Assignee)
 	}
 	return AgentConfiguration{
-		Assignee:                obj.Spec.Assignee,
-		Type:                    obj.Spec.Type,
-		TaskType:                obj.Spec.TaskType,
-		TaskTypes:               append([]string(nil), obj.Spec.TaskTypes...),
-		DefaultForTaskTypes:     append([]string(nil), obj.Spec.DefaultForTaskTypes...),
-		Image:                   appendBranchTag(obj.Spec.Image, branch),
-		Env:                     env,
-		SecretName:              obj.Spec.SecretName,
-		VolumeClaim:             obj.Spec.VolumeClaim,
-		VolumeMountPath:         obj.Spec.VolumeMountPath,
-		ConfigMapName:           obj.Spec.ConfigMapName,
-		ConfigMapMountPath:      obj.Spec.ConfigMapMountPath,
-		ConfigMapItems:          obj.Spec.ConfigMapItems,
-		Resources:               obj.Spec.Resources.DeepCopy(),
-		MaxConcurrentJobs:       obj.Spec.MaxConcurrentJobs,
-		PriorityClassName:       obj.Spec.PriorityClassName,
-		NodeSelector:            maps.Clone(obj.Spec.NodeSelector),
-		Tolerations:             slices.Clone(obj.Spec.Tolerations),
-		JobNamespace:            obj.Spec.JobNamespace,
-		ServiceNamespace:        obj.Spec.ServiceNamespace,
-		Trigger:                 obj.Spec.Trigger,
-		RerunOnLostClaim:        obj.Spec.RerunOnLostClaim,
-		ZombieJobTimeoutSeconds: obj.Spec.ZombieJobTimeoutSeconds,
-		RunWindow:               obj.Spec.RunWindow,
-		RunBudgetSeconds:        obj.Spec.RunBudgetSeconds,
-		TokenCeiling:            obj.Spec.TokenCeiling,
+		Assignee:                     obj.Spec.Assignee,
+		Type:                         obj.Spec.Type,
+		TaskType:                     obj.Spec.TaskType,
+		TaskTypes:                    append([]string(nil), obj.Spec.TaskTypes...),
+		DefaultForTaskTypes:          append([]string(nil), obj.Spec.DefaultForTaskTypes...),
+		Image:                        appendBranchTag(obj.Spec.Image, branch),
+		Env:                          env,
+		SecretName:                   obj.Spec.SecretName,
+		VolumeClaim:                  obj.Spec.VolumeClaim,
+		VolumeMountPath:              obj.Spec.VolumeMountPath,
+		ConfigMapName:                obj.Spec.ConfigMapName,
+		ConfigMapMountPath:           obj.Spec.ConfigMapMountPath,
+		ConfigMapItems:               obj.Spec.ConfigMapItems,
+		Resources:                    obj.Spec.Resources.DeepCopy(),
+		MaxConcurrentJobs:            obj.Spec.MaxConcurrentJobs,
+		PriorityClassName:            obj.Spec.PriorityClassName,
+		NodeSelector:                 maps.Clone(obj.Spec.NodeSelector),
+		Tolerations:                  slices.Clone(obj.Spec.Tolerations),
+		JobNamespace:                 obj.Spec.JobNamespace,
+		ServiceNamespace:             obj.Spec.ServiceNamespace,
+		Trigger:                      obj.Spec.Trigger,
+		RerunOnLostClaim:             obj.Spec.RerunOnLostClaim,
+		ZombieJobTimeoutSeconds:      obj.Spec.ZombieJobTimeoutSeconds,
+		ZombieSweeperIntervalSeconds: obj.Spec.ZombieSweeperIntervalSeconds,
+		RunWindow:                    obj.Spec.RunWindow,
+		RunBudgetSeconds:             obj.Spec.RunBudgetSeconds,
+		TokenCeiling:                 obj.Spec.TokenCeiling,
 	}, nil
 }
 

@@ -807,9 +807,10 @@ func (h *taskEventHandler) resolveConfig(
 }
 
 // resolveConfigForReconcile resolves the agent Config for a task on the reconcile
-// floor's recovery path. It calls resolveConfig first (which resolves by assignee
-// only) and falls back to a lookup by the task's declared task_type when the
-// assignee is empty and the task_type is non-empty.
+// floor's recovery path. It uses pkg.ResolveConfigForTask — the same rule the
+// zombie sweeper resolves a task's Config (and so its jobNamespace) with: the
+// assignee's Config, else the Config declaring the task's task_type, narrowed by
+// previous_assignee when several declare it.
 //
 // It exists separately from resolveConfig because resolveConfig is also called by
 // parseAndFilter — the Kafka consumer path. That path must NOT gain this fallback:
@@ -820,49 +821,48 @@ func (h *taskEventHandler) resolveConfig(
 // Returns (nil, true, nil) when neither the assignee nor the declared task_type
 // resolves to a Config: the task carries no routing information this executor can
 // use. The skip is attributed to the existing skipped_unknown_assignee label on
-// TaskEventsTotal; SkippedUnknownAssigneeTotal is deliberately NOT incremented,
-// because that counter is keyed on a routing value and there is none.
+// TaskEventsTotal; SkippedUnknownAssigneeTotal is incremented only when an
+// assignee was named, because that counter is keyed on a routing value.
 // ErrConfigAmbiguous and any other error are returned unchanged so the caller can
 // log them with the task in hand.
 func (h *taskEventHandler) resolveConfigForReconcile(
 	ctx context.Context,
 	task lib.Task,
 ) (*pkg.AgentConfiguration, bool, error) {
-	config, skip, err := h.resolveConfig(ctx, task)
-	if err != nil || skip || config != nil {
-		return config, skip, err
+	config, ok, err := pkg.ResolveConfigForTask(ctx, h.resolver, task)
+	if err != nil {
+		return nil, false, err
 	}
+	if ok {
+		return &config, false, nil
+	}
+	// No Config matched. A task with neither an assignee nor a declared
+	// task_type carries no routing information at all: the old assignee-only
+	// resolveConfig returned (nil, false, nil) for it and the floor moved on
+	// without counting a skip.
+	assignee := string(task.Frontmatter.Assignee())
 	taskType := task.Frontmatter.TaskType()
-	if taskType == "" {
+	if assignee == "" && taskType == "" {
 		return nil, false, nil
 	}
-	// previous_assignee (written at escalation) only breaks a tie between several
-	// Configs declaring this task_type; it never routes a task on its own. It is
-	// passed on only when the Config it names actually declares this type — see
-	// inTypePreviousAssignee.
-	rawPreviousAssignee, _ := task.Frontmatter.String("previous_assignee")
-	previousAssignee, err := h.inTypePreviousAssignee(
-		ctx,
-		rawPreviousAssignee,
-		string(taskType),
-	)
-	if err != nil {
-		return nil, false, err
+	if assignee != "" {
+		// Not a warning: this fires once per event addressed to any other assignee, and
+		// the metrics below carry the signal. V(4) so a V(3) session does not flood on it.
+		glog.V(4).Infof(
+			"skip task %s: unknown assignee %s",
+			task.TaskIdentifier,
+			assignee,
+		)
+		metrics.SkippedUnknownAssigneeTotal.WithLabelValues(assignee).Inc()
+	} else {
+		glog.V(2).Infof(
+			"skip task %s: task_type %s resolves to no config",
+			task.TaskIdentifier,
+			taskType,
+		)
 	}
-	resolved, err := h.resolver.ResolveByTaskType(ctx, string(taskType), previousAssignee)
-	if err != nil {
-		if stderrors.Is(err, pkg.ErrConfigNotFound) {
-			glog.V(2).Infof(
-				"skip task %s: task_type %s resolves to no config",
-				task.TaskIdentifier,
-				taskType,
-			)
-			metrics.TaskEventsTotal.WithLabelValues("skipped_unknown_assignee").Inc()
-			return nil, true, nil
-		}
-		return nil, false, err
-	}
-	return &resolved, false, nil
+	metrics.TaskEventsTotal.WithLabelValues("skipped_unknown_assignee").Inc()
+	return nil, true, nil
 }
 
 // taskTypeMismatchReason returns a non-empty reason string when the task's task_type is not in the
