@@ -891,7 +891,7 @@ func (m *leaseManager) createPrimary(
 			err,
 		)
 	}
-	if m.recoveredOwnClaim(listed, "") {
+	if m.recoveredOwnClaim(listed, existing, claimTaskID(target, taskID)) {
 		return listed, true, nil
 	}
 	countClaim("error")
@@ -1296,7 +1296,7 @@ func (m *leaseManager) TakeoverPair(
 		return nil, err
 	}
 	primaryClaim, recoveredPrimary, err := m.acquireForTakeover(
-		ctx, primaryTarget, taskID, listed.LeaseToken,
+		ctx, primaryTarget, taskID, listed,
 	)
 	if err != nil {
 		return nil, err
@@ -1429,15 +1429,14 @@ func takeoverRefusal(now libtime.DateTime, listed *Claim, primary string) error 
 // write — and reading it back is what keeps a taken-over claim from being
 // reported as an error and re-run.
 //
-// priorToken is the lease token of the claim read before the acquire. A
-// read-back with that same token is the claim that was already there, not the
-// write this call made: the server issues a fresh token on every write, so an
-// unchanged token means the acquire did not land.
+// prior is the claim read before the acquire. A read-back that still carries
+// the prior token, or a lease no later than the prior's, is the claim that was
+// already there, not the write this call made.
 func (m *leaseManager) acquireForTakeover(
 	ctx context.Context,
 	target ClaimTarget,
 	taskID string,
-	priorToken string,
+	prior *Claim,
 ) (*Claim, bool, error) {
 	claim, err := m.claimClient.Acquire(
 		ctx,
@@ -1454,7 +1453,7 @@ func (m *leaseManager) acquireForTakeover(
 		return nil, false, ErrLeaseConflict
 	}
 	recovered, readErr := m.readBackRecovery(ctx, target)
-	if readErr != nil || !m.recoveredOwnClaim(recovered, priorToken) {
+	if readErr != nil || !m.recoveredOwnClaim(recovered, prior, claimTaskID(target, taskID)) {
 		countClaim("error")
 		return nil, false, err
 	}
@@ -1462,33 +1461,70 @@ func (m *leaseManager) acquireForTakeover(
 	return recovered, true, nil
 }
 
+// claimTaskID is the TaskID a claim write for target carries and a read-back
+// returns: the addressed task for a task claim, the claiming run's task id for
+// a repository or per-PR claim.
+func claimTaskID(target ClaimTarget, taskID string) string {
+	if target.TaskID != "" {
+		return target.TaskID
+	}
+	return taskID
+}
+
+// recoveryLeaseSkew is how far a recovered lease may sit from now +
+// LeaseDuration and still count as the fresh lease this call wrote. The server
+// stamps lease_until from its own clock, so a few seconds of skew are expected.
+const recoveryLeaseSkew = 30 * libtime.Second
+
 // recoveredOwnClaim reports whether a claim read back after a failed acquire is
 // the write this call made, rather than a claim that was already there.
 //
-// heldByUs compares the holder only, and this cluster's holder name is shared
-// by every executor and every earlier pod of the cluster: an expired claim left
-// by this cluster reads as ours. Two things separate the write that landed from
-// the claim the caller already knew about:
+// The holder alone proves nothing: this cluster's holder name is shared by every
+// executor and every earlier pod of the cluster, so an old claim of this cluster
+// reads as ours. Three checks together do:
 //
-//   - the lease token: the server issues a fresh token on every write, so a
-//     read-back carrying priorToken is the old claim, unchanged;
-//   - the lease: a write that just landed carries a fresh lease, while an old
-//     claim is at or past its lease end. An unreadable lease is never ours.
+//   - the task: a read-back whose TaskID is not the claimant this call sent is
+//     another run's claim, not this write;
+//   - the lease: a write that just landed carries a lease ending about now +
+//     LeaseDuration, while an older claim's lease ends earlier and an expired
+//     one is already past. An unreadable lease is never ours;
+//   - the prior claim, when the key held one before the call: a read-back with
+//     the prior token, or a lease no later than the prior's, is the old claim
+//     unchanged.
 //
 // A read-back that fails any of these tests is treated as not recovered, so the
 // caller reports the original error and no Job starts on a claim this call did
 // not create.
-func (m *leaseManager) recoveredOwnClaim(claim *Claim, priorToken string) bool {
+func (m *leaseManager) recoveredOwnClaim(
+	claim *Claim,
+	prior *Claim,
+	expectedTaskID string,
+) bool {
 	if !m.heldByUs(claim) {
 		return false
 	}
-	if claim.LeaseToken == priorToken {
+	if claim.TaskID != expectedTaskID {
 		return false
 	}
 	if claim.LeaseUnreadable {
 		return false
 	}
-	return claim.LeaseUntil.After(m.currentDateTime.Now())
+	now := m.currentDateTime.Now()
+	if !claim.LeaseUntil.After(now) {
+		return false
+	}
+	if claim.LeaseUntil.Before(now.Add(LeaseDuration - recoveryLeaseSkew)) {
+		return false
+	}
+	if prior != nil {
+		if claim.LeaseToken == prior.LeaseToken {
+			return false
+		}
+		if !claim.LeaseUntil.After(prior.LeaseUntil) {
+			return false
+		}
+	}
+	return true
 }
 
 // HeldClaims returns a copy of the held claims sorted by key.
@@ -1604,8 +1640,7 @@ func (m *leaseManager) recoverGroup(ctx context.Context, primary Claim, secondar
 	if fenceDue(now, leaseUntil) {
 		return m.recoverFenceGroup(ctx, primary, secondary, leaseUntil)
 	}
-	m.recoverAdoptGroup(ctx, primary, secondary, leaseUntil, now)
-	return nil
+	return m.recoverAdoptGroup(ctx, primary, secondary, leaseUntil, now)
 }
 
 // recoveredLeaseUntil is the lease a recovered claim is judged by. A lease that
@@ -1789,37 +1824,49 @@ func secondTokenOf(claim *Claim) string {
 // recoverAdoptGroup holds, releases or re-checks the claim of a Job that may
 // still be running. A single-ref claim is adopted exactly as listed; a pair
 // recovered from an earlier release is adopted as a pair.
+//
+// Like the fence branch, it reads each claim again before acting on it: the
+// listing is a snapshot, and a claim this executor took for a new Job in the
+// meantime must not be adopted with its old token or released. A failed re-read
+// is returned so RecoverAtStartup retries the recovery.
 func (m *leaseManager) recoverAdoptGroup(
 	ctx context.Context,
 	primary Claim,
 	secondary *Claim,
 	leaseUntil libtime.DateTime,
 	now libtime.DateTime,
-) {
+) error {
+	unchanged, err := m.claimsUnchanged(ctx, primary, secondary)
+	if err != nil {
+		return err
+	}
+	if !unchanged {
+		return nil
+	}
 	running, runErr := m.jobControl.IsJobRunning(ctx, primary.TaskID)
 	if runErr != nil {
 		countClaim("error")
 		if secondary == nil {
 			m.repairOrAdoptSingle(primary, leaseUntil, now, true)
-			return
+			return nil
 		}
 		m.storeRecoveredPair(primary, *secondary, leaseUntil, now, true)
-		return
+		return nil
 	}
 	if running {
 		if secondary == nil {
 			m.repairOrAdoptSingle(primary, leaseUntil, now, false)
-			return
+			return nil
 		}
 		m.storeRecoveredPair(primary, *secondary, leaseUntil, now, false)
 		countClaim("adopted")
-		return
+		return nil
 	}
 	key := claimKeyOf(primary)
 	primaryResult, err := m.releaseRef(ctx, targetFor(primary), primary.LeaseToken)
 	if err != nil {
 		countClaim("error")
-		return
+		return nil
 	}
 	result := primaryResult
 	if secondary != nil {
@@ -1830,11 +1877,12 @@ func (m *leaseManager) recoverAdoptGroup(
 		)
 		if secondaryErr != nil {
 			countClaim("error")
-			return
+			return nil
 		}
 		result = pairRemovalResult(primaryResult, secondaryResult)
 	}
 	countClaimRemoval(key, primary.TaskID, result, primary.LeaseToken)
+	return nil
 }
 
 // storeRecoveredPair records both refs of an adopted claim.

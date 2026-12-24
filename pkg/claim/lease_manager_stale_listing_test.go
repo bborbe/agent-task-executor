@@ -135,6 +135,100 @@ var _ = Describe("LeaseManager startup recovery against a stale listing", func()
 		Expect(ok).To(BeFalse())
 	})
 
+	// The adopt branch acts on the listed claim too: it adopts a claim whose Job
+	// is running and releases one whose Job is not. A claim that changed since
+	// the listing must be left alone there as well.
+	It("does not adopt a claim that changed since the listing", func() {
+		key := "claims/task/old"
+		fake.Seed(
+			"refs/"+key,
+			"S-new",
+			"self",
+			"t-old",
+			rfc3339(leaseTestT0.Add(claim.LeaseDuration)),
+		)
+		job.SetRunning(map[string]bool{"t-old": true})
+		oldListing, err := json.Marshal([]claim.ClaimRef{{
+			Ref:        "refs/" + key,
+			Sha:        "S-old",
+			Cluster:    "self",
+			TaskID:     "t-old",
+			LeaseUntil: rfc3339(leaseTestT0.Add(claim.LeaseDuration)),
+		}})
+		Expect(err).NotTo(HaveOccurred())
+		var mu sync.Mutex
+		gets := 0
+		fake.SetFault(func(request fakeRequest) *fakeFault {
+			if request.Method != http.MethodGet {
+				return nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			gets++
+			if gets == 1 {
+				return &fakeFault{Status: http.StatusOK, Body: string(oldListing)}
+			}
+			return nil
+		})
+		mgr := newTestManager(
+			"self",
+			claim.NewClaimRefClient(fake.URL(), "", ""),
+			job,
+			clock,
+		)
+
+		Expect(mgr.Recover(ctx)).To(Succeed())
+
+		Expect(mgr.HeldClaims()).To(BeEmpty())
+	})
+
+	It("does not release a claim that changed since the listing", func() {
+		key := "claims/task/old"
+		fake.Seed(
+			"refs/"+key,
+			"S-new",
+			"self",
+			"t-old",
+			rfc3339(leaseTestT0.Add(claim.LeaseDuration)),
+		)
+		oldListing, err := json.Marshal([]claim.ClaimRef{{
+			Ref:        "refs/" + key,
+			Sha:        "S-old",
+			Cluster:    "self",
+			TaskID:     "t-old",
+			LeaseUntil: rfc3339(leaseTestT0.Add(claim.LeaseDuration)),
+		}})
+		Expect(err).NotTo(HaveOccurred())
+		var mu sync.Mutex
+		gets := 0
+		fake.SetFault(func(request fakeRequest) *fakeFault {
+			if request.Method != http.MethodGet {
+				return nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			gets++
+			if gets == 1 {
+				return &fakeFault{Status: http.StatusOK, Body: string(oldListing)}
+			}
+			return nil
+		})
+		mgr := newTestManager(
+			"self",
+			claim.NewClaimRefClient(fake.URL(), "", ""),
+			job,
+			clock,
+		)
+
+		Expect(mgr.Recover(ctx)).To(Succeed())
+
+		Expect(requestsMatching(fake.Requests(), http.MethodDelete, key)).To(BeEmpty())
+		stored, ok := fake.Ref("refs/" + key)
+		Expect(ok).To(BeTrue())
+		Expect(stored.Sha).To(Equal("S-new"))
+		Expect(mgr.HeldClaims()).To(BeEmpty())
+	})
+
 	// Negative control: an unchanged claim is still fenced and its Job deleted.
 	It("fences a claim that is still the one the listing showed", func() {
 		key := "claims/task/old"
