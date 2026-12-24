@@ -348,10 +348,28 @@ func (h *taskEventHandler) createJobWithLock(
 	return h.createJob(ctx, task, config, sessionID)
 }
 
+// releaseSpawnClaim releases the lease claim of a spawn that ended without a
+// Job. The caller has taken the claim and did not create a Job (a refused
+// re-check, an error, a cancelled context or a panic). The pending marker is
+// cleared first so the release is not skipped as spawn-pending, and the release
+// runs on a context that survives the caller's cancellation: a cancelled
+// reconcile pass must still drop its claim, or the task blocks its own retry
+// until the jobless grace expires (300 s).
+func (h *taskEventHandler) releaseSpawnClaim(ctx context.Context, taskID lib.TaskIdentifier) {
+	if h.claimMode == pkg.ClaimModeOff {
+		return
+	}
+	releaseCtx := context.WithoutCancel(ctx)
+	unlockRelease := h.lockClaimRelease(taskID)
+	h.clearSpawnPending(taskID)
+	h.releaseTaskClaimLocked(releaseCtx, taskID)
+	unlockRelease()
+}
+
 // createJob creates the K8s Job for a task whose claim is already held. The
 // caller holds the in-flight marker across this call and the per-assignee spawn
-// lock. A SpawnJob error releases the claim: a claim taken for a Job that was
-// never created must not stay held.
+// lock. A SpawnJob error releases the claim at once: a claim taken for a Job
+// that was never created must not stay held.
 func (h *taskEventHandler) createJob(
 	ctx context.Context,
 	task lib.Task,
@@ -368,12 +386,8 @@ func (h *taskEventHandler) createJob(
 		// Every SpawnJob error but one precedes the Job create, and an
 		// AlreadyExists answer is success; the accepted window is a lost Create
 		// response, where the Job exists and this release drops its claim until
-		// the lease expires. The pending marker is cleared first: this is the one
-		// release that must go through.
-		unlockRelease := h.lockClaimRelease(task.TaskIdentifier)
-		h.clearSpawnPending(task.TaskIdentifier)
-		h.releaseTaskClaimLocked(ctx, task.TaskIdentifier)
-		unlockRelease()
+		// the lease expires.
+		h.releaseSpawnClaim(ctx, task.TaskIdentifier)
 		return "", false, errors.Wrapf(
 			ctx,
 			&spawnJobError{err: err},

@@ -1030,12 +1030,25 @@ func (h *taskEventHandler) spawnIfNeededClaimed(
 		return spawnOutcomeSuppressed, nil
 	}
 
+	// A claim taken for a spawn that never creates a Job must be released at
+	// once: left held it blocks the task's own retry until the jobless grace
+	// expires (300 s). Every return after this point that did not create a Job
+	// releases the claim; a created Job sets keepClaim and leaves the release to
+	// the Job's terminal event.
+	keepClaim := false
+	defer func() {
+		if !keepClaim {
+			h.releaseSpawnClaim(ctx, task.TaskIdentifier)
+		}
+	}()
+
 	// Re-take the per-assignee spawn lock for the active-Job and admission
 	// re-check and the Job create itself; the claim marker and the spawn
 	// notification run outside it.
 	jobName, spawned, err := h.spawnWithReservation(ctx, task, config, claim)
 	if jobName != "" {
 		keepReservation = true
+		keepClaim = true
 	}
 	if err != nil || !spawned {
 		return spawnOutcomeSuppressed, err

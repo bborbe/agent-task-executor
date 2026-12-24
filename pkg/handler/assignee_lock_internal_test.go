@@ -4,12 +4,13 @@
 
 package handler
 
-// Plain Go tests, not Ginkgo: specs declared in an internal test package of
-// this repository are not discovered by the package-external suite.
+// Plain Go tests with testing.T, not Ginkgo: the concurrency assertions here
+// drive goroutines, channels and sync primitives directly.
 
 import (
 	"context"
 	stderrors "errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -157,6 +158,112 @@ func (c *lockTestClaimRefClient) Put(
 
 func (c *lockTestClaimRefClient) Delete(context.Context, string, string) error {
 	return nil
+}
+
+// lockTestClaimStore is an in-memory ClaimRefClient modelling the git-rest
+// compare-and-swap ref store: a released claim really frees the key for the
+// next claim. Calls on a cancelled context fail, as the real client does.
+type lockTestClaimStore struct {
+	mu      sync.Mutex
+	refs    map[string]claim.ClaimRef
+	nextSHA int
+	// afterPut runs after a successful write; a test cancels its context here
+	// to model a request cancelled just after the claim was taken.
+	afterPut func(ctx context.Context, key string)
+}
+
+func (s *lockTestClaimStore) List(ctx context.Context, prefix string) ([]claim.ClaimRef, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]claim.ClaimRef, 0, len(s.refs))
+	for key, ref := range s.refs {
+		if strings.HasPrefix(key, prefix) {
+			out = append(out, ref)
+		}
+	}
+	return out, nil
+}
+
+func (s *lockTestClaimStore) Put(
+	ctx context.Context,
+	key string,
+	expectedSha string,
+	cluster string,
+	taskID string,
+	leaseUntil libtime.DateTime,
+) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	ref, ok := s.refs[key]
+	if (ok && ref.Sha != expectedSha) || (!ok && expectedSha != "") {
+		s.mu.Unlock()
+		return "", claim.ErrLeaseConflict
+	}
+	s.nextSHA++
+	sha := fmt.Sprintf("sha-%d", s.nextSHA)
+	s.refs[key] = claim.ClaimRef{
+		Ref:        "refs/" + key,
+		Sha:        sha,
+		Cluster:    cluster,
+		TaskID:     taskID,
+		LeaseUntil: leaseUntil.UTC().Format(time.RFC3339),
+	}
+	hook := s.afterPut
+	s.mu.Unlock()
+	if hook != nil {
+		hook(ctx, key)
+	}
+	return sha, nil
+}
+
+func (s *lockTestClaimStore) Delete(ctx context.Context, key, expectedSha string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ref, ok := s.refs[key]
+	if !ok || ref.Sha != expectedSha {
+		return claim.ErrLeaseConflict
+	}
+	delete(s.refs, key)
+	return nil
+}
+
+// taskClaimKeys returns the task claim keys the store currently holds.
+func (s *lockTestClaimStore) taskClaimKeys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.refs))
+	for key := range s.refs {
+		if strings.HasPrefix(key, "claims/task/") {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
+// lockTestSetActive sets or clears ids in the active map under mu.
+func lockTestSetActive(
+	mu *sync.Mutex,
+	active map[lib.TaskIdentifier]bool,
+	ids []lib.TaskIdentifier,
+	on bool,
+) {
+	mu.Lock()
+	defer mu.Unlock()
+	for _, id := range ids {
+		if on {
+			active[id] = true
+			continue
+		}
+		delete(active, id)
+	}
 }
 
 // lockTestActiveLister returns a ListActiveJobs hook over a mutable active set.
@@ -361,7 +468,6 @@ func TestConcurrentStartsWithSlowClaimNeverExceedTheCap(t *testing.T) {
 	allIDs := []string{"tid-1", "tid-2", "tid-3", "tid-4", "tid-5"}
 	var wg sync.WaitGroup
 	for _, id := range allIDs {
-		id := id
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -377,37 +483,25 @@ func TestConcurrentStartsWithSlowClaimNeverExceedTheCap(t *testing.T) {
 	if got := claimEntered.Load(); got != 2 {
 		t.Fatalf("claims started = %d, want 2", got)
 	}
-
 	close(releaseClaims)
 	wg.Wait()
 	if got := spawner.spawnCount(); got != 2 {
 		t.Fatalf("SpawnJob calls = %d, want 2 (cap)", got)
 	}
-	if got := claimEntered.Load(); got != 2 {
-		t.Fatalf("claims started = %d, want 2", got)
-	}
 
 	firstBatch := spawner.spawnedIDs()
 	pending := lockTestPendingID(t, allIDs, firstBatch)
-
 	// Both Jobs appear in the active list: the cap is full from the active set
 	// alone, so the next task defers.
-	activeMu.Lock()
-	for _, id := range firstBatch {
-		active[id] = true
-	}
-	activeMu.Unlock()
+	lockTestSetActive(&activeMu, active, firstBatch, true)
 	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask(pending), config, nil); err != nil {
 		t.Fatalf("retry %s: %v", pending, err)
 	}
 	if got := spawner.spawnCount(); got != 2 {
 		t.Fatalf("SpawnJob calls = %d, want 2 while at cap", got)
 	}
-
 	// One Job finishes: the next task spawns into the free slot.
-	activeMu.Lock()
-	delete(active, firstBatch[0])
-	activeMu.Unlock()
+	lockTestSetActive(&activeMu, active, firstBatch[:1], false)
 	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask(pending), config, nil); err != nil {
 		t.Fatalf("retry %s after slot freed: %v", pending, err)
 	}
@@ -792,6 +886,149 @@ func TestRecheckRefusesWhenTheTaskBecomesActiveBeforeTheJobCreate(t *testing.T) 
 	}
 	if h.hasSpawnReservation("tid-a") {
 		t.Fatal("suppressed re-check left the reservation held")
+	}
+}
+
+// TestRefusedRecheckReleasesTheSpawnClaim pins the review finding: a spawn
+// claim taken before the pre-Job re-checks is released when those re-checks
+// refuse the spawn, so the task can claim again at once instead of blocking
+// its own retry for the 300 s jobless grace.
+func TestRefusedRecheckReleasesTheSpawnClaim(t *testing.T) {
+	ctx := context.Background()
+	store := &lockTestClaimStore{refs: map[string]claim.ClaimRef{}}
+	var refuse atomic.Bool
+	refuse.Store(true)
+	var listCalls atomic.Int32
+	spawner := &lockTestSpawner{
+		listActive: func(
+			context.Context, libk8s.Namespace, string,
+		) (map[lib.TaskIdentifier]bool, error) {
+			if refuse.Load() && listCalls.Add(1) >= 4 {
+				return map[lib.TaskIdentifier]bool{"tid-other": true}, nil
+			}
+			return map[lib.TaskIdentifier]bool{}, nil
+		},
+	}
+	h := newLockTestHandler(t, spawner, pkg.ClaimModeOn, store, nil)
+	config := lockTestConfig(1)
+
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-refused"), config, nil); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if got := spawner.spawnCount(); got != 0 {
+		t.Fatalf("SpawnJob calls = %d, want 0 after a refused re-check", got)
+	}
+	if keys := store.taskClaimKeys(); len(keys) != 0 {
+		t.Fatalf("claim left held after a refused re-check: %v", keys)
+	}
+	manager, err := h.ClaimLeaseManager(ctx)
+	if err != nil {
+		t.Fatalf("lease manager: %v", err)
+	}
+	if held := manager.HeldClaims(); len(held) != 0 {
+		t.Fatalf("HeldClaims = %v, want empty", held)
+	}
+
+	// Reload the claim state: the following try claims at once and spawns.
+	refuse.Store(false)
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-refused"), config, nil); err != nil {
+		t.Fatalf("following try: %v", err)
+	}
+	if got := spawner.spawnCount(); got != 1 {
+		t.Fatalf("following try did not spawn: %d", got)
+	}
+}
+
+// TestFailedRecheckReleasesTheSpawnClaim pins the error path: a pre-Job
+// re-check that errors releases the claim it was taken under.
+func TestFailedRecheckReleasesTheSpawnClaim(t *testing.T) {
+	ctx := context.Background()
+	store := &lockTestClaimStore{refs: map[string]claim.ClaimRef{}}
+	var failRecheck atomic.Bool
+	failRecheck.Store(true)
+	var listCalls atomic.Int32
+	spawner := &lockTestSpawner{
+		listActive: func(
+			context.Context, libk8s.Namespace, string,
+		) (map[lib.TaskIdentifier]bool, error) {
+			if failRecheck.Load() && listCalls.Add(1) >= 4 &&
+				failRecheck.CompareAndSwap(true, false) {
+				return nil, stderrors.New("list jobs failed")
+			}
+			return map[lib.TaskIdentifier]bool{}, nil
+		},
+	}
+	h := newLockTestHandler(t, spawner, pkg.ClaimModeOn, store, nil)
+	config := lockTestConfig(1)
+
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-error"), config, nil); err == nil {
+		t.Fatal("expected the re-check error to be returned")
+	}
+	if got := spawner.spawnCount(); got != 0 {
+		t.Fatalf("SpawnJob calls = %d, want 0 after a re-check error", got)
+	}
+	if keys := store.taskClaimKeys(); len(keys) != 0 {
+		t.Fatalf("claim left held after a re-check error: %v", keys)
+	}
+
+	// A following try claims at once and creates the Job.
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-error"), config, nil); err != nil {
+		t.Fatalf("following try: %v", err)
+	}
+	if got := spawner.spawnCount(); got != 1 {
+		t.Fatalf("following try did not spawn: %d", got)
+	}
+}
+
+// TestCancelledContextAfterClaimReleasesTheSpawnClaim pins the cancelled-context
+// path: a claim taken before the context is cancelled must still be released,
+// so the task can claim again at once.
+func TestCancelledContextAfterClaimReleasesTheSpawnClaim(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &lockTestClaimStore{refs: map[string]claim.ClaimRef{}}
+	store.afterPut = func(_ context.Context, key string) {
+		if strings.HasPrefix(key, "claims/task/") {
+			cancel()
+		}
+	}
+	spawner := &lockTestSpawner{
+		listActive: func(
+			ctx context.Context, _ libk8s.Namespace, _ string,
+		) (map[lib.TaskIdentifier]bool, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return map[lib.TaskIdentifier]bool{}, nil
+		},
+	}
+	h := newLockTestHandler(t, spawner, pkg.ClaimModeOn, store, nil)
+	config := lockTestConfig(1)
+
+	if _, err := h.spawnIfNeededClaimed(ctx, lockTestTask("tid-cancel"), config, nil); err == nil {
+		t.Fatal("expected the cancelled context to fail the start")
+	}
+	if got := spawner.spawnCount(); got != 0 {
+		t.Fatalf("SpawnJob calls = %d, want 0 after a cancelled context", got)
+	}
+	if keys := store.taskClaimKeys(); len(keys) != 0 {
+		t.Fatalf("claim left held after a cancelled context: %v", keys)
+	}
+	if h.spawnPendingFor("tid-cancel") {
+		t.Fatal("spawn-pending marker left set after the release")
+	}
+
+	// A fresh context claims at once and creates the Job.
+	if _, err := h.spawnIfNeededClaimed(
+		context.Background(), lockTestTask("tid-cancel"), config, nil,
+	); err != nil {
+		t.Fatalf("following try: %v", err)
+	}
+	if got := spawner.spawnCount(); got != 1 {
+		t.Fatalf("following try did not spawn: %d", got)
+	}
+	if keys := store.taskClaimKeys(); len(keys) != 1 {
+		t.Fatalf("following try claim keys = %v, want 1", keys)
 	}
 }
 
