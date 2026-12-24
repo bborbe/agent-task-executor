@@ -1671,6 +1671,10 @@ func (m *leaseManager) recoverTaskGroup(ctx context.Context, claims []Claim) err
 func (m *leaseManager) recoverGroup(ctx context.Context, primary Claim, secondary *Claim) error {
 	unlock := m.keyLocks.lock(claimKeyOf(primary), secondKeyOf(secondary))
 	defer unlock()
+	if key, held := m.recoverHeldKey(primary, secondary); held {
+		glog.V(2).Infof("event=claim_recovery_skipped key=%s task=%s", key, primary.TaskID)
+		return nil
+	}
 	now := m.currentDateTime.Now()
 	leaseUntil := recoveredLeaseUntil(now, primary)
 	if secondary != nil {

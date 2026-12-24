@@ -92,9 +92,23 @@ func (s *recoverStub) HeldClaims() []HeldClaim { return nil }
 
 func (s *recoverStub) AuditMismatch(context.Context, map[string]bool) {}
 
+// shrinkRecoverStartupPauses makes the retry pauses tiny for one test and
+// restores them afterwards.
+func shrinkRecoverStartupPauses(t *testing.T) {
+	t.Helper()
+	base, max := recoverStartupRetryBasePause, recoverStartupRetryMaxPause
+	recoverStartupRetryBasePause = time.Millisecond
+	recoverStartupRetryMaxPause = 4 * time.Millisecond
+	t.Cleanup(func() {
+		recoverStartupRetryBasePause = base
+		recoverStartupRetryMaxPause = max
+	})
+}
+
 // TestRecoverAtStartupRetriesThenSucceeds asserts a transient failure is retried
-// and the boot proceeds once recovery lands.
+// and recovery lands once the listing answers.
 func TestRecoverAtStartupRetriesThenSucceeds(t *testing.T) {
+	shrinkRecoverStartupPauses(t)
 	manager := newRecoverStub(2)
 
 	if err := RecoverAtStartup(context.Background(), manager, nil); err != nil {
@@ -105,24 +119,29 @@ func TestRecoverAtStartupRetriesThenSucceeds(t *testing.T) {
 	}
 }
 
-// TestRecoverAtStartupNeverFailsTheBoot asserts an executor that cannot reach
-// git-rest still starts: the claims lapse, which is the behaviour before this
-// step existed, rather than the pod crash-looping.
-func TestRecoverAtStartupNeverFailsTheBoot(t *testing.T) {
-	manager := newRecoverStub(recoverStartupAttempts)
+// TestRecoverAtStartupSucceedsAfterSixFailures asserts the retry keeps going
+// past the old five-attempt limit: the claim listing fails for one to two
+// minutes after a restart while git-rest rebuilds its claim mirror, and a fixed
+// handful of attempts gave up inside that window.
+func TestRecoverAtStartupSucceedsAfterSixFailures(t *testing.T) {
+	shrinkRecoverStartupPauses(t)
+	manager := newRecoverStub(6)
 
 	if err := RecoverAtStartup(context.Background(), manager, nil); err != nil {
 		t.Fatalf("RecoverAtStartup returned %v; want nil", err)
 	}
-	if got := manager.callCount(); got != recoverStartupAttempts {
-		t.Fatalf("Recover calls = %d; want %d", got, recoverStartupAttempts)
+	if got := manager.callCount(); got != 7 {
+		t.Fatalf("Recover calls = %d; want 7 (six failures, then success)", got)
 	}
 }
 
-// TestRecoverAtStartupStopsOnCancelledContext asserts the retry loop does not
-// outlive the service context.
+// TestRecoverAtStartupStopsOnCancelledContext asserts the retry loop makes one
+// attempt and stops when the service context is already done — the same
+// one-attempt contract the factory test pins (TestCreateClaimLifecycleRunFuncs
+// expects Recover called once on a cancelled context).
 func TestRecoverAtStartupStopsOnCancelledContext(t *testing.T) {
-	manager := newRecoverStub(recoverStartupAttempts)
+	shrinkRecoverStartupPauses(t)
+	manager := newRecoverStub(100)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cancel()
@@ -131,7 +150,62 @@ func TestRecoverAtStartupStopsOnCancelledContext(t *testing.T) {
 		t.Fatalf("RecoverAtStartup returned %v; want nil", err)
 	}
 	if got := manager.callCount(); got != 1 {
-		t.Fatalf("Recover calls = %d; want 1 before the context stops the retry", got)
+		t.Fatalf("Recover calls = %d; want 1 (one attempt, then the context stops the retry)", got)
+	}
+}
+
+// TestRecoverAtStartupStopsDuringRetries asserts a shutdown during the retries
+// ends the loop: the first call runs, the context is cancelled while the loop
+// waits, and no further attempt is made.
+func TestRecoverAtStartupStopsDuringRetries(t *testing.T) {
+	base, max := recoverStartupRetryBasePause, recoverStartupRetryMaxPause
+	recoverStartupRetryBasePause = 50 * time.Millisecond
+	recoverStartupRetryMaxPause = 50 * time.Millisecond
+	defer func() {
+		recoverStartupRetryBasePause = base
+		recoverStartupRetryMaxPause = max
+	}()
+	manager := newRecoverStub(100)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- RecoverAtStartup(ctx, manager, nil) }()
+	select {
+	case <-manager.recovered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Recover was never called")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RecoverAtStartup returned %v after cancel; want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RecoverAtStartup did not return after the context was cancelled")
+	}
+	if got := manager.callCount(); got != 1 {
+		t.Fatalf("Recover calls = %d; want 1 before the context stopped the retry", got)
+	}
+}
+
+// TestRecoverStartupRetryPauseGrowsAndCaps asserts the pause doubles per failed
+// attempt and stops at the cap.
+func TestRecoverStartupRetryPauseGrowsAndCaps(t *testing.T) {
+	want := []time.Duration{
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		30 * time.Second,
+		30 * time.Second,
+		30 * time.Second,
+	}
+	for i, expected := range want {
+		if got := recoverStartupRetryPause(i + 1); got != expected {
+			t.Errorf("recoverStartupRetryPause(%d) = %s; want %s", i+1, got, expected)
+		}
 	}
 }
 
