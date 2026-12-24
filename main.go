@@ -65,7 +65,6 @@ type application struct {
 	GitRestGatewaySecret       string            `required:"false" arg:"gitrest-gateway-secret"         env:"GITREST_GATEWAY_SECRET"         usage:"NAME of the K8s Secret carrying the git-rest gateway secret (data key gateway-secret) — never the secret value; empty disables gateway auth"`
 	VaultAPIURL                string            `required:"false" arg:"vault-api-url"                  env:"VAULT_API_URL"                  usage:"vault-api base URL the lease manager acquires, renews and releases claims through. REQUIRED when CLAIM_MODE takes a claim, so a claim-taking deployment without it fails closed at startup instead of holding nothing"`
 	VaultAPIGatewaySecret      string            `required:"false" arg:"vault-api-gateway-secret"       env:"VAULT_API_GATEWAY_SECRET"       usage:"NAME of the K8s Secret carrying the vault-api gateway secret (data key gateway-secret) — never the secret value; empty disables gateway auth"`
-	LockEnabled                bool              `required:"false" arg:"lock-enabled"                   env:"LOCK_ENABLED"                   usage:"Take the task-file lock through vault-api before a Job; off uses the claim-ref path"                                                                                                                                                                                                default:"false"`
 	BuildGitVersion            string            `required:"false" arg:"build-git-version"              env:"BUILD_GIT_VERSION"              usage:"Build Git version (git describe --tags --always --dirty)"                                                                                                                                                                                                                           default:"dev"`
 	BuildGitCommit             string            `required:"false" arg:"build-git-commit"               env:"BUILD_GIT_COMMIT"               usage:"Build Git commit hash"                                                                                                                                                                                                                                                              default:"none"`
 	BuildDate                  *libtime.DateTime `required:"false" arg:"build-date"                     env:"BUILD_DATE"                     usage:"Build timestamp (RFC3339)"`
@@ -112,6 +111,8 @@ type application struct {
 	// that will never age out (retention.ms=-1), where the alternative is a
 	// crash-loop that blocks every task on the cluster.
 	SkipCRCCorruption bool `required:"false" arg:"skip-crc-corruption"            env:"SKIP_CRC_CORRUPTION"            usage:"Skip corrupt Kafka record batches in the task-view reader instead of crashing; the skipped messages are lost"                                                                                                                                                                       default:"false"`
+
+	LockEnabled bool `required:"false" arg:"lock-enabled" env:"LOCK_ENABLED" usage:"Take the task-file lock through vault-api before a Job; off uses the claim-ref path" default:"false"`
 }
 
 // vaultSlugRegexp mirrors the controller's VAULT_NAME validation (pkg/routing):

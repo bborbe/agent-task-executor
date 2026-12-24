@@ -18,6 +18,7 @@ import (
 	"github.com/bborbe/vault-cli/pkg/domain"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/bborbe/agent-task-executor/mocks"
@@ -261,45 +262,42 @@ var _ = Describe("start queue", func() {
 		Consistently(fakeSpawner.SpawnJobCallCount, 300*time.Millisecond).Should(Equal(0))
 	})
 
-	It(
-		"skips an old planning event without last_result_status when the view shows the task completed",
-		func() {
-			// The old event is at planning with no
-			// last_result_status; the task is completed/done in the view; the vault
-			// index is unreadable (no index client here, fail-open). The starter's
-			// re-check must skip the start before the spawn path runs.
-			stale := lib.Task{
-				TaskIdentifier: "03582aa8-50be-5cb8-adf9-50bef8dcd051",
-				Vault:          testTaskVault,
-				Frontmatter: lib.TaskFrontmatter{
-					"status":   "in_progress",
-					"phase":    string(domain.TaskPhasePlanning),
-					"assignee": "claude",
-					"stage":    "prod",
-				},
-			}
-			fresh := lib.Task{
-				TaskIdentifier: stale.TaskIdentifier,
-				Vault:          testTaskVault,
-				Frontmatter: lib.TaskFrontmatter{
-					"status":             "completed",
-					"phase":              string(domain.TaskPhaseDone),
-					"assignee":           "claude",
-					"stage":              "prod",
-					"last_result_status": "done",
-				},
-			}
-			fakeView.GetReturns(fresh, true)
-			h := newHandler(handler.WithStartWorkers(1))
+	It("skips an old planning event without last_result_status when the view shows the task completed", func() {
+		// The old event is at planning with no
+		// last_result_status; the task is completed/done in the view; the vault
+		// index is unreadable (no index client here, fail-open). The starter's
+		// re-check must skip the start before the spawn path runs.
+		stale := lib.Task{
+			TaskIdentifier: "03582aa8-50be-5cb8-adf9-50bef8dcd051",
+			Vault:          testTaskVault,
+			Frontmatter: lib.TaskFrontmatter{
+				"status":   "in_progress",
+				"phase":    string(domain.TaskPhasePlanning),
+				"assignee": "claude",
+				"stage":    "prod",
+			},
+		}
+		fresh := lib.Task{
+			TaskIdentifier: stale.TaskIdentifier,
+			Vault:          testTaskVault,
+			Frontmatter: lib.TaskFrontmatter{
+				"status":             "completed",
+				"phase":              string(domain.TaskPhaseDone),
+				"assignee":           "claude",
+				"stage":              "prod",
+				"last_result_status": "done",
+			},
+		}
+		fakeView.GetReturns(fresh, true)
+		h := newHandler(handler.WithStartWorkers(1))
 
-			Expect(h.ConsumeMessage(ctx, buildMsg(stale))).To(BeNil())
-			workerCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			go func() { _ = h.RunStartWorker(workerCtx) }()
+		Expect(h.ConsumeMessage(ctx, buildMsg(stale))).To(BeNil())
+		workerCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() { _ = h.RunStartWorker(workerCtx) }()
 
-			Consistently(fakeSpawner.SpawnJobCallCount, 300*time.Millisecond).Should(Equal(0))
-		},
-	)
+		Consistently(fakeSpawner.SpawnJobCallCount, 300*time.Millisecond).Should(Equal(0))
+	})
 
 	It("does not count a queued reconcile candidate as redriven until it is started", func() {
 		task := lib.Task{
