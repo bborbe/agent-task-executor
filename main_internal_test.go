@@ -15,6 +15,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	libk8s "github.com/bborbe/k8s"
+	libtime "github.com/bborbe/time"
+	"k8s.io/client-go/kubernetes/fake"
+
 	"github.com/bborbe/agent-task-executor/pkg"
 )
 
@@ -401,3 +405,42 @@ var _ = Describe("application.Run startup validation", func() {
 		})
 	})
 })
+
+// TestCreateLockManagerOffReturnsNil pins the off-by-default invariant: with
+// LOCK_ENABLED=false no secret is read and no lock manager is constructed.
+func TestCreateLockManagerOffReturnsNil(t *testing.T) {
+	a := &application{LockEnabled: false}
+	mgr, err := a.createLockManager(context.Background(), nil, libtime.NewCurrentDateTime())
+	if err != nil {
+		t.Fatalf("createLockManager = %v, want nil", err)
+	}
+	if mgr != nil {
+		t.Fatalf("createLockManager = %v, want nil manager when lock is off", mgr)
+	}
+}
+
+// TestCreateLockManagerOnReadsSecret proves the enabled path reads the named
+// vault-api secret and fails when it is missing.
+func TestCreateLockManagerOnReadsSecret(t *testing.T) {
+	a := &application{
+		LockEnabled:           true,
+		VaultAPIURL:           "http://vault-api",
+		VaultAPIGatewaySecret: "missing-secret",
+		Namespace:             libk8s.Namespace("agent"),
+	}
+	_, err := a.createLockManager(
+		context.Background(), fake.NewSimpleClientset(), libtime.NewCurrentDateTime(),
+	)
+	if err == nil {
+		t.Fatal("createLockManager with a missing gateway secret = nil, want error")
+	}
+}
+
+// TestValidateClaimTransportLockEnabledSkips pins that lock mode does not
+// require the git-rest claim transport settings.
+func TestValidateClaimTransportLockEnabledSkips(t *testing.T) {
+	a := &application{LockEnabled: true, Cluster: ""}
+	if err := a.validateClaimTransport(context.Background(), pkg.ClaimModeOn); err != nil {
+		t.Fatalf("validateClaimTransport in lock mode = %v, want nil", err)
+	}
+}
