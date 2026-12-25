@@ -15,7 +15,7 @@ import (
 	lib "github.com/bborbe/agent"
 	"github.com/bborbe/cqrs/base"
 	libtime "github.com/bborbe/time"
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -544,15 +544,18 @@ var _ = Describe("the shared success record", func() {
 			Expect(ok).To(BeFalse())
 		})
 
-		It("SpawnPhase returns the scope phase for the current ref and empty for another ref", func() {
-			h := newHandlerWithStore(&mocks.FakeSuccessStore{})
-			task := eligibleTask(domain.TaskPhaseExecution)
-			// trigger_scope carries the short ref prefix; ref is the full SHA.
-			task.Frontmatter["ref"] = "abc12345deadbeef000000000000000000000000"
-			task.Frontmatter["trigger_scope"] = "planning:abc12345"
-			Expect(h.SpawnPhase(task)).To(Equal("planning"))
-			task.Frontmatter["ref"] = "ffffffffdeadbeef000000000000000000000000"
-			Expect(h.SpawnPhase(task)).To(Equal(""))
-		})
+		It(
+			"SpawnPhase returns the scope phase for the current ref and empty for another ref",
+			func() {
+				h := newHandlerWithStore(&mocks.FakeSuccessStore{})
+				task := eligibleTask(domain.TaskPhaseExecution)
+				// trigger_scope carries the short ref prefix; ref is the full SHA.
+				task.Frontmatter["ref"] = "abc12345deadbeef000000000000000000000000"
+				task.Frontmatter["trigger_scope"] = "planning:abc12345"
+				Expect(h.SpawnPhase(task)).To(Equal("planning"))
+				task.Frontmatter["ref"] = "ffffffffdeadbeef000000000000000000000000"
+				Expect(h.SpawnPhase(task)).To(Equal(""))
+			},
+		)
 	})
 })

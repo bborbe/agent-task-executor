@@ -300,7 +300,10 @@ func TestRecordRunFailureSkipsSuccessAtSpawnPhaseAfterTaskAdvanced(t *testing.T)
 	calls := store.recordFailureN
 	store.mu.Unlock()
 	if calls != 0 {
-		t.Fatalf("RecordFailure calls = %d; want 0 for a run that succeeded at its spawn phase", calls)
+		t.Fatalf(
+			"RecordFailure calls = %d; want 0 for a run that succeeded at its spawn phase",
+			calls,
+		)
 	}
 	if len(publisher.runFailures) != 0 {
 		t.Fatalf("run failure publishes = %d; want 0", len(publisher.runFailures))
@@ -431,7 +434,10 @@ func TestRecordRunFailurePublishesThePageOnceWhileTheStoreFails(t *testing.T) {
 			string(task.TaskIdentifier),
 			claim.RunFailureReasonFenced,
 		); err == nil {
-			t.Fatalf("attempt %d: RecordRunFailure = nil; want error so the lease manager retries", attempt)
+			t.Fatalf(
+				"attempt %d: RecordRunFailure = nil; want error so the lease manager retries",
+				attempt,
+			)
 		}
 	}
 	if len(publisher.runFailures) != 1 {
@@ -503,7 +509,10 @@ func TestRecordRunFailureClearsThePublishMarkerOnTheSkipPath(t *testing.T) {
 		t.Fatalf("retry returned %v; want nil", err)
 	}
 	if len(publisher.runFailures) != 1 {
-		t.Fatalf("run failure publishes after the skip path = %d; want 1", len(publisher.runFailures))
+		t.Fatalf(
+			"run failure publishes after the skip path = %d; want 1",
+			len(publisher.runFailures),
+		)
 	}
 	// A later failure of the same task and reason publishes its own page.
 	store.mu.Lock()
@@ -518,7 +527,10 @@ func TestRecordRunFailureClearsThePublishMarkerOnTheSkipPath(t *testing.T) {
 		t.Fatalf("later failure returned %v; want nil", err)
 	}
 	if len(publisher.runFailures) != 2 {
-		t.Fatalf("run failure publishes for a later failure = %d; want 2", len(publisher.runFailures))
+		t.Fatalf(
+			"run failure publishes for a later failure = %d; want 2",
+			len(publisher.runFailures),
+		)
 	}
 }
 
@@ -553,7 +565,10 @@ func TestRecordRunFailureClearsThePublishMarkerWhenTheTaskLeavesTheView(t *testi
 		t.Fatalf("retry returned %v; want nil", err)
 	}
 	if len(publisher.runFailures) != 1 {
-		t.Fatalf("run failure publishes after the missing-task retry = %d; want 1", len(publisher.runFailures))
+		t.Fatalf(
+			"run failure publishes after the missing-task retry = %d; want 1",
+			len(publisher.runFailures),
+		)
 	}
 	// A later failure of the same task and reason publishes its own page.
 	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{
@@ -571,7 +586,10 @@ func TestRecordRunFailureClearsThePublishMarkerWhenTheTaskLeavesTheView(t *testi
 		t.Fatalf("later failure returned %v; want nil", err)
 	}
 	if len(publisher.runFailures) != 2 {
-		t.Fatalf("run failure publishes for a later failure = %d; want 2", len(publisher.runFailures))
+		t.Fatalf(
+			"run failure publishes for a later failure = %d; want 2",
+			len(publisher.runFailures),
+		)
 	}
 }
 
@@ -590,7 +608,10 @@ func TestRecordRunFailureRetriesAPublishThatFailed(t *testing.T) {
 		t.Fatal("RecordRunFailure = nil; want error on a failed publish")
 	}
 	if len(publisher.runFailures) != 0 {
-		t.Fatalf("run failure publishes = %d; want 0 when the publish failed", len(publisher.runFailures))
+		t.Fatalf(
+			"run failure publishes = %d; want 0 when the publish failed",
+			len(publisher.runFailures),
+		)
 	}
 	publisher.failRunFailure = false
 	if err := h.RecordRunFailure(
@@ -611,7 +632,10 @@ func TestRecordRunFailureRetriesAPublishThatFailed(t *testing.T) {
 		t.Fatalf("later failure returned %v; want nil", err)
 	}
 	if len(publisher.runFailures) != 2 {
-		t.Fatalf("run failure publishes for a later failure = %d; want 2", len(publisher.runFailures))
+		t.Fatalf(
+			"run failure publishes for a later failure = %d; want 2",
+			len(publisher.runFailures),
+		)
 	}
 }
 
@@ -633,6 +657,9 @@ func TestRecordRunFailureRecordsFailureWhenTaskMissingFromView(t *testing.T) {
 		t.Fatal("no failure record written when the task was missing from the view")
 	}
 	if len(publisher.runFailures) != 0 {
-		t.Fatalf("run failure publishes = %d; want 0 without a task page", len(publisher.runFailures))
+		t.Fatalf(
+			"run failure publishes = %d; want 0 without a task page",
+			len(publisher.runFailures),
+		)
 	}
 }

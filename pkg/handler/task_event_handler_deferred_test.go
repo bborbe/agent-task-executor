@@ -18,7 +18,7 @@ import (
 	libk8s "github.com/bborbe/k8s"
 	libtime "github.com/bborbe/time"
 	libtimetest "github.com/bborbe/time/test"
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/prometheus/client_golang/prometheus/testutil"

@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## Unreleased
 
 - fix: **the lock check environment is opt-in per agent and its secret reference is optional.** Only an agent whose Config carries `LOCK_CHECK_ENABLED=true` receives `LOCK_CHECK_URL`, `LOCK_ID` and `LOCK_CHECK_SECRET`; other agents no longer receive the gateway secret reference, so a Job in a sandbox namespace without that Secret cannot fail `CreateContainerConfigError`, and the secret that allows writes to the openclaw vault is limited to the review agent. The `LOCK_CHECK_SECRET` secretKeyRef is marked `optional: true`, so a missing Secret never blocks the pod; the review agent then fails closed on the partial config instead. Change set: `pkg/spawner/job_spawner.go`, `pkg/spawner/job_spawner_lock_test.go`, `CHANGELOG.md`.
+- refactor: **switch vault domain types from github.com/bborbe/vault-cli/pkg/domain to github.com/bborbe/vault/pkg/domain and bump github.com/bborbe/agent to v0.159.1.** Change set: the 44 Go files listed in requirement 1, `go.mod`, `go.sum`, the regenerated `mocks/` files, `CHANGELOG.md`.
 
 ## v0.76.0
 

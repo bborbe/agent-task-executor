@@ -16,7 +16,7 @@ import (
 	lib "github.com/bborbe/agent"
 	"github.com/bborbe/cqrs/base"
 	libtime "github.com/bborbe/time"
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -487,7 +487,11 @@ var _ = Describe("claim gate", func() {
 		key := claimKeyFor(task)
 		harness.client.PutStub = conflictOnCreate()
 		harness.client.ListReturns([]claim.ClaimRef{
-			listedClaimRef(key, "expired-sha", time.Now().UTC().Add(-time.Duration(claim.TakeoverGrace)-time.Second)),
+			listedClaimRef(
+				key,
+				"expired-sha",
+				time.Now().UTC().Add(-time.Duration(claim.TakeoverGrace)-time.Second),
+			),
 		}, nil)
 		before := snapshotClaims()
 
@@ -522,7 +526,11 @@ var _ = Describe("claim gate", func() {
 		key := claimKeyFor(task)
 		harness.client.PutStub = conflictOnCreate()
 		harness.client.ListReturns([]claim.ClaimRef{
-			listedClaimRef(key, "expired-sha", time.Now().UTC().Add(-time.Duration(claim.TakeoverGrace)-time.Second)),
+			listedClaimRef(
+				key,
+				"expired-sha",
+				time.Now().UTC().Add(-time.Duration(claim.TakeoverGrace)-time.Second),
+			),
 		}, nil)
 		before := snapshotClaims()
 
