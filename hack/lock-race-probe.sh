@@ -182,6 +182,59 @@ done
 FIXTURES+=(race)
 start_pair race "$RACE" 19090 19091 19092 19093 "$WORKDIR/vault-api-v096"
 
+# 2b. old-run repro fixture: the old race test used one shared repo acme/app
+# for every build-fix task and returned the cumulative spawn counter, which
+# produced the old "started=2" line for two tasks of one pull request.
+OLD="$WORKDIR/old-repro"
+mkdir -p "$OLD"
+git init -q --bare "$OLD/origin.git"
+git init -q "$OLD/seed"
+git -C "$OLD/seed" config user.email probe@example.com
+git -C "$OLD/seed" config user.name probe
+git -C "$OLD/seed" checkout -q -b main
+mkdir -p "$OLD/seed/25 Tasks" "$OLD/seed/24 Goals"
+for i in 01 02; do
+  cat > "$OLD/seed/25 Tasks/old-task-$i.md" <<EOF
+---
+task_identifier: old-task-$i
+status: in_progress
+phase: execution
+assignee: claude
+stage: prod
+task_type: build-fix
+repo: acme/app
+---
+do the work
+EOF
+done
+for side in a b; do
+  cat > "$OLD/seed/25 Tasks/old-pr-$side-01.md" <<EOF
+---
+task_identifier: old-pr-$side-01
+status: in_progress
+phase: execution
+assignee: claude
+stage: prod
+task_type: pr-review
+repo: acme/app
+---
+review the pull request
+https://github.com/acme/app/pull/101
+EOF
+done
+git -C "$OLD/seed" add -A
+git -C "$OLD/seed" commit -q -m seed
+git -C "$OLD/seed" remote add origin "$OLD/origin.git"
+git -C "$OLD/seed" push -q origin main
+git -C "$OLD/origin.git" symbolic-ref HEAD refs/heads/main
+for side in A B; do
+  git clone -q "$OLD/origin.git" "$OLD/clone-$side"
+  git -C "$OLD/clone-$side" config user.email probe@example.com
+  git -C "$OLD/clone-$side" config user.name probe
+done
+FIXTURES+=(old-repro)
+start_pair old-repro "$OLD" 19140 19141 19142 19143 "$WORKDIR/vault-api-v096"
+
 # 3. slow (a) without the fix: first push sleeps 35 s
 HOOK_SLOW_A="$WORKDIR/hook-slow-a.sh"
 cat > "$HOOK_SLOW_A" <<'EOF'
@@ -232,6 +285,8 @@ log "run race + slow tests"
 (cd "$REPO_ROOT" && \
   LOCK_RACE_VAULT_A="http://127.0.0.1:19092" \
   LOCK_RACE_VAULT_B="http://127.0.0.1:19093" \
+  LOCK_OLD_REPRO_VAULT_A="http://127.0.0.1:19142" \
+  LOCK_OLD_REPRO_VAULT_B="http://127.0.0.1:19143" \
   LOCK_SLOW_A_WITHOUT_VAULT_A="http://127.0.0.1:19102" \
   LOCK_SLOW_A_WITHOUT_VAULT_B="http://127.0.0.1:19103" \
   LOCK_SLOW_A_WITHOUT_TASK="slow-a-01" \
@@ -245,6 +300,6 @@ log "run race + slow tests"
   LOCK_SLOW_B2_VAULT_B="http://127.0.0.1:19133" \
   LOCK_SLOW_B2_TASK="slow-b2-01" \
   go test -mod=mod -v -count=1 -timeout 20m ./pkg/handler \
-    -run 'TestLockRealRace$|TestLockRealSlowAWithout$|TestLockRealSlowAWith$|TestLockRealSlowBOrphan$|TestLockRealSlowBSecond$')
+    -run 'TestLockRealRace$|TestLockRealOldCounterRepro$|TestLockRealSlowAWithout$|TestLockRealSlowAWith$|TestLockRealSlowBOrphan$|TestLockRealSlowBSecond$')
 
 log "LOCK RACE PROBE PASSED"

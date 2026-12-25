@@ -145,6 +145,65 @@ func TestLockRealRace(t *testing.T) {
 	}
 }
 
+// TestLockRealOldCounterRepro brings back the old run's setup on purpose: the
+// old raceProbeBoth returned the cumulative spawn count and every build-fix
+// task shared repo acme/app. It logs both the new-start delta and the old
+// cumulative value so the old "started=2" line is explained by the numbers.
+func TestLockRealOldCounterRepro(t *testing.T) {
+	vaultA := os.Getenv("LOCK_OLD_REPRO_VAULT_A")
+	vaultB := os.Getenv("LOCK_OLD_REPRO_VAULT_B")
+	if vaultA == "" || vaultB == "" {
+		t.Skip("LOCK_OLD_REPRO_VAULT_A/B not set; run via hack/lock-race-probe.sh")
+	}
+	execA := newRaceProbeExecutor(t, vaultA)
+	execB := newRaceProbeExecutor(t, vaultB)
+	clientA := lock.NewClient(vaultA, "", "agent-task-executor")
+
+	for i := 1; i <= 2; i++ {
+		task := raceProbeTask(
+			fmt.Sprintf("old-task-%02d", i), "build-fix", "acme/app", "do the work",
+		)
+		started := raceProbeBoth(t, execA, execB, task, task)
+		cumulative := execA.spawner.spawned() + execB.spawner.spawned()
+		t.Logf(
+			"old-repro run=%d case=task newStarted=%d cumulative=%d oldWouldLog=%d",
+			i, started, cumulative, cumulative,
+		)
+	}
+
+	prURL := "review the pull request\nhttps://github.com/acme/app/pull/101\n"
+	taskA := raceProbeTask("old-pr-a-01", "pr-review", "acme/app", prURL)
+	taskB := raceProbeTask("old-pr-b-01", "pr-review", "acme/app", prURL)
+	keysA, fbA := raceProbeKeys(taskA)
+	keysB, fbB := raceProbeKeys(taskB)
+	before := execA.spawner.spawned() + execB.spawner.spawned()
+	started := raceProbeBoth(t, execA, execB, taskA, taskB)
+	after := execA.spawner.spawned() + execB.spawner.spawned()
+	t.Logf(
+		"old-repro run=1 case=pr keysA=%v fallbackA=%v keysB=%v fallbackB=%v newStarted=%d cumulativeBefore=%d cumulativeAfter=%d oldWouldLog=%d",
+		keysA, fbA, keysB, fbB, started, before, after, after,
+	)
+	if started != 1 {
+		t.Fatalf("old-repro: PR run newStarted=%d, want 1", started)
+	}
+	if before != 1 || after != 2 {
+		t.Fatalf("old-repro: cumulative %d -> %d, want 1 -> 2", before, after)
+	}
+	for _, taskID := range []string{"old-pr-a-01", "old-pr-b-01"} {
+		checkCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		state, err := clientA.Check(checkCtx, taskID)
+		cancel()
+		if err != nil {
+			t.Fatalf("old-repro: check %s: %v", taskID, err)
+		}
+		lockID := ""
+		if state != nil {
+			lockID = state.LockID
+		}
+		t.Logf("old-repro: lock state %s lock_id=%q", taskID, lockID)
+	}
+}
+
 func TestLockRealSlowPush(t *testing.T) {
 	vaultA := os.Getenv("LOCK_RACE_VAULT_A")
 	bare := os.Getenv("LOCK_RACE_BARE")
