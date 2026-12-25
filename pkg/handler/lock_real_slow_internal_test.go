@@ -160,8 +160,32 @@ func TestLockRealSlowAWithout(t *testing.T) {
 	if res.err != nil {
 		t.Fatalf("slow-a-without: A spawn error: %v", res.err)
 	}
-	if res.started != 0 {
-		t.Fatalf("slow-a-without: A started=%d, want 0", res.started)
+	if res.started > 1 {
+		t.Fatalf("slow-a-without: A started=%d, want at most 1", res.started)
+	}
+	if res.started == 1 {
+		// The lost answer was resolved by the 503 Check finding A's own lock.
+		watch.waitUntil(10*time.Second, func(seen, released time.Duration) bool {
+			return seen > 0
+		})
+		seen, _, lockID := watch.snapshot()
+		close(stop)
+		t.Logf(
+			"slow-a-without: A started one Job after the lost answer (lock seen=%v at %.1fs lock_id=%s)",
+			seen > 0, seen.Seconds(), lockID,
+		)
+		resB := <-startSlowSpawn(execB, task)
+		t.Logf(
+			"slow-a-without: B spawn while A holds the lock took %.1fs outcome=%v err=%v started=%d",
+			resB.elapsed.Seconds(), resB.outcome, resB.err, resB.started,
+		)
+		if resB.err != nil {
+			t.Fatalf("slow-a-without: B spawn error: %v", resB.err)
+		}
+		if resB.started != 0 {
+			t.Fatalf("slow-a-without: B started=%d while A held the lock, want 0", resB.started)
+		}
+		return
 	}
 	ok := watch.waitUntil(90*time.Second, func(seen, released time.Duration) bool {
 		return seen > 0 && released > 0
@@ -222,6 +246,9 @@ func TestLockRealSlowAWith(t *testing.T) {
 	if res.elapsed < 30*time.Second {
 		t.Fatalf("slow-a-with: A spawn took %.1fs, want >= 30s", res.elapsed.Seconds())
 	}
+	watch.waitUntil(10*time.Second, func(seen, released time.Duration) bool {
+		return seen > 0
+	})
 	seen, _, lockID := watch.snapshot()
 	t.Logf("slow-a-with: lock seen=%v at %.1fs lock_id=%s", seen > 0, seen.Seconds(), lockID)
 	close(stop)

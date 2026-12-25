@@ -46,7 +46,7 @@ new_fixture() {
     git -C "$dir/clone-$side" config user.name probe
   done
   FIXTURES+=("$name")
-  echo "$dir"
+  FIXTURE_DIR="$dir"
 }
 
 # install_hook <fixture dir> <hook file>
@@ -194,12 +194,14 @@ fi
 exit 0
 EOF
 chmod +x "$HOOK_SLOW_A"
-SLOW_A_WITHOUT="$(new_fixture slow-a-without slow-a-01 acme/slow-a build-fix)"
+new_fixture slow-a-without slow-a-01 acme/slow-a build-fix
+SLOW_A_WITHOUT="$FIXTURE_DIR"
 install_hook "$SLOW_A_WITHOUT" "$HOOK_SLOW_A"
 start_pair slow-a-without "$SLOW_A_WITHOUT" 19100 19101 19102 19103 "$WORKDIR/vault-api-v096"
 
 # 4. slow (a) with the vault-api write-deadline fix (db54fe64)
-SLOW_A_WITH="$(new_fixture slow-a-with slow-a-01 acme/slow-a build-fix)"
+new_fixture slow-a-with slow-a-01 acme/slow-a build-fix
+SLOW_A_WITH="$FIXTURE_DIR"
 install_hook "$SLOW_A_WITH" "$HOOK_SLOW_A"
 start_pair slow-a-with "$SLOW_A_WITH" 19110 19111 19112 19113 "$WORKDIR/vault-api-fix"
 
@@ -216,10 +218,12 @@ case "$n" in
 esac
 EOF
 chmod +x "$HOOK_SLOW_B"
-SLOW_B1="$(new_fixture slow-b1 slow-b1-01 acme/slow-b1 build-fix)"
+new_fixture slow-b1 slow-b1-01 acme/slow-b1 build-fix
+SLOW_B1="$FIXTURE_DIR"
 install_hook "$SLOW_B1" "$HOOK_SLOW_B"
 start_pair slow-b1 "$SLOW_B1" 19120 19121 19122 19123 "$WORKDIR/vault-api-v096"
-SLOW_B2="$(new_fixture slow-b2 slow-b2-01 acme/slow-b2 build-fix)"
+new_fixture slow-b2 slow-b2-01 acme/slow-b2 build-fix
+SLOW_B2="$FIXTURE_DIR"
 install_hook "$SLOW_B2" "$HOOK_SLOW_B"
 start_pair slow-b2 "$SLOW_B2" 19130 19131 19132 19133 "$WORKDIR/vault-api-v096"
 
