@@ -117,7 +117,12 @@ func TestLockRealRace(t *testing.T) {
 	const runs = 20
 	for i := 1; i <= runs; i++ {
 		taskID := fmt.Sprintf("race-task-%02d", i)
-		task := raceProbeTask(taskID, "build-fix", "acme/app", "do the work")
+		// A build-fix is repo-keyed, so each run gets its own repo: the two
+		// executors then share only this run's task key, and one run's live
+		// lock does not block the next run.
+		task := raceProbeTask(
+			taskID, "build-fix", fmt.Sprintf("acme/task-%02d", i), "do the work",
+		)
 		started := raceProbeBoth(t, execA, execB, task, task)
 		t.Logf("run=%d case=task started=%d", i, started)
 		if started != 1 {
