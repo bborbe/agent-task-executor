@@ -493,23 +493,14 @@ func TestLockReleaseOldLockWhileSpawnPending(t *testing.T) {
 
 	current, releases, _ := state.snapshot()
 	if current != "" || len(releases) != 1 || releases[0] != "lock-L1" {
-		t.Fatalf(
-			"after release: releases=%v current=%q, want [lock-L1] and empty",
-			releases,
-			current,
-		)
+		t.Fatalf("after release: releases=%v current=%q, want [lock-L1] and empty", releases, current)
 	}
 
 	spawnCtx, spawnCancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer spawnCancel()
 	outcome, err := h.spawnIfNeededClaimed(spawnCtx, task, internalLockConfig(), nil)
 	if err != nil || outcome != spawnOutcomeSpawned || jobSpawner.spawned() != 1 {
-		t.Fatalf(
-			"spawn outcome=%v err=%v spawns=%d, want spawned with 1",
-			outcome,
-			err,
-			jobSpawner.spawned(),
-		)
+		t.Fatalf("spawn outcome=%v err=%v spawns=%d, want spawned with 1", outcome, err, jobSpawner.spawned())
 	}
 	held, ok := mgr.Held(string(task.TaskIdentifier))
 	if !ok || held.LockID == "" || held.LockID == "lock-L1" {
@@ -629,19 +620,14 @@ func TestLockPanicAfterJobCreateKeepsLock(t *testing.T) {
 type terminalTaskView struct{ task lib.Task }
 
 func (v terminalTaskView) CaptureHighWaterMarks(context.Context) error { return nil }
-
 func (v terminalTaskView) ConsumeMessage(context.Context, *sarama.ConsumerMessage) error {
 	return nil
 }
-
-func (v terminalTaskView) Ready() bool { return true }
-
+func (v terminalTaskView) Ready() bool          { return true }
 func (v terminalTaskView) Snapshot() []lib.Task { return nil }
-
 func (v terminalTaskView) Get(lib.TaskIdentifier) (lib.Task, bool) {
 	return v.task, true
 }
-
 func (v terminalTaskView) Evict(lib.TaskIdentifier) {}
 
 func TestLockDeferredQueuedSkipClearsQueuedAtStamp(t *testing.T) {

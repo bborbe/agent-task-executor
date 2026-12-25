@@ -131,22 +131,19 @@ var _ = Describe("jobWatcher Lock release from the Job's annotations", func() {
 		Expect(releaser.claimReleaseCount()).To(Equal(0))
 	})
 
-	It(
-		"Lock: a succeeded Job with no CompletionTime passes a zero completedAt for immediate release",
-		func() {
-			job := lockJob("job-succeeded-no-time", batchv1.JobCondition{
-				Type:   batchv1.JobComplete,
-				Status: corev1.ConditionTrue,
-			})
+	It("Lock: a succeeded Job with no CompletionTime passes a zero completedAt for immediate release", func() {
+		job := lockJob("job-succeeded-no-time", batchv1.JobCondition{
+			Type:   batchv1.JobComplete,
+			Status: corev1.ConditionTrue,
+		})
 
-			Expect(watcher.processJob(ctx, job)).To(Succeed())
+		Expect(watcher.processJob(ctx, job)).To(Succeed())
 
-			calls := releaser.lockReleases()
-			Expect(calls).To(HaveLen(1))
-			Expect(calls[0].succeeded).To(BeTrue())
-			Expect(calls[0].completedAt.IsZero()).To(BeTrue())
-		},
-	)
+		calls := releaser.lockReleases()
+		Expect(calls).To(HaveLen(1))
+		Expect(calls[0].succeeded).To(BeTrue())
+		Expect(calls[0].completedAt.IsZero()).To(BeTrue())
+	})
 
 	It("Lock: an unparseable lock-valid-until passes the zero time", func() {
 		lockAnnotations[LockValidUntilAnnotationKey] = "not-a-time"
