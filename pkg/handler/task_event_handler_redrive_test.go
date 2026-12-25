@@ -519,4 +519,29 @@ var _ = Describe("redrive streak persistence", func() {
 			metrics.RedriveCappedTotal.WithLabelValues("", "execution"),
 		)).To(Equal(emptyBefore))
 	})
+
+	It("clears the redrive streak and reasons when the task reaches a terminal status", func() {
+		transport := newSharedClaimRefTransport()
+		client := new(mocks.FakeClaimRefClient)
+		transport.attach(client)
+		a := newRedriveHarness(pkg.ClaimModeShadow, client)
+		task := redriveTask("tid-redrive-terminal")
+		seedRedriveStreak(transport, "tid-redrive-terminal", "execution", 3)
+		transport.seed(
+			"claims/redrive-reason/tid-redrive-terminal/execution/deadline_exceeded/1",
+			"seed-reason-1",
+			claim.RedriveStreakCluster,
+			"tid-redrive-terminal",
+			"",
+		)
+		Expect(transport.countRefs("claims/redrive/tid-redrive-terminal/")).To(Equal(3))
+		Expect(transport.countRefs("claims/redrive-reason/tid-redrive-terminal/")).To(Equal(1))
+
+		task.Frontmatter["status"] = "completed"
+		task.Frontmatter["phase"] = "done"
+		Expect(a.consume(task)).To(Succeed())
+
+		Expect(transport.countRefs("claims/redrive/tid-redrive-terminal/")).To(Equal(0))
+		Expect(transport.countRefs("claims/redrive-reason/tid-redrive-terminal/")).To(Equal(0))
+	})
 })
