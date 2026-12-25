@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- chore(dockerbuild): declare dockerhub + internal destinations for release-triggered image builds
+
 ## v0.76.0
 
 - feat: **add the task-file lock core package `pkg/lock`.** The vault-api lock client takes, checks and releases a task-file lock with the lock's id, end time, keys and Job name; `DeriveKeys` derives the task, pull-request and repository lock keys from a task; and the held-lock manager keeps taken locks in memory, retries a failed release every 10 s until the lock's end, holds a succeeded Job's lock until the result lands (900 s success grace or the lock's end), and cleans up unresolved takes by polling until the lock is seen and released or a clear answer drops it. Adds `executor_lock_total{result}` with all 12 results pre-initialised. Change set: `pkg/lock/`, `pkg/metrics/metrics.go`, `pkg/metrics/metrics_test.go`, `mocks/lock_client.go`, `mocks/lock_manager.go`, `CHANGELOG.md`.
