@@ -30,7 +30,7 @@ jobs:
         shell: bash
         env:
           GIT_REST_REF: v0.51.0
-          VAULT_API_REF: v0.96.0
+          VAULT_API_REF: v0.97.2
           WORKDIR: ${{ runner.temp }}/lock-race-probe
         run: bash hack/lock-race-probe.sh 2>&1 | tee "$RUNNER_TEMP/lock-race-probe.log"
 

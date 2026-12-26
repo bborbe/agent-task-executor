@@ -11,7 +11,7 @@
 set -euo pipefail
 
 GIT_REST_REF="${GIT_REST_REF:-v0.51.0}"
-VAULT_API_REF="${VAULT_API_REF:-v0.96.0}"
+VAULT_API_REF="${VAULT_API_REF:-v0.97.2}"
 VAULT_API_FIX_REF="${VAULT_API_FIX_REF:-db54fe6486aaee7522a723dd4ccd7508426b9b81}"
 WORKDIR="${WORKDIR:-$(mktemp -d)}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -281,6 +281,7 @@ install_hook "$SLOW_B2" "$HOOK_SLOW_B"
 start_pair slow-b2 "$SLOW_B2" 19130 19131 19132 19133 "$WORKDIR/vault-api-v096"
 
 # 6. run the executor lock-path harness against the real services
+log "dev vault-api host: https://vault-api-openclaw.dev.nuke.benjamin-borbe.de (nuke dev deployed versions: vault-api v0.97.2, git-rest v0.51.0); harness local vault-api URL: http://127.0.0.1:19092"
 log "run race + slow tests"
 (cd "$REPO_ROOT" && \
   LOCK_RACE_VAULT_A="http://127.0.0.1:19092" \
