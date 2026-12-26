@@ -6,7 +6,7 @@
 package v1
 
 import (
-	domain "github.com/bborbe/vault-cli/pkg/domain"
+	domain "github.com/bborbe/vault/pkg/domain"
 )
 
 // TriggerApplyConfiguration represents a declarative configuration of the Trigger type for use

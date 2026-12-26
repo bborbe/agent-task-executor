@@ -9,7 +9,7 @@
 package v1
 
 import (
-	domain "github.com/bborbe/vault-cli/pkg/domain"
+	domain "github.com/bborbe/vault/pkg/domain"
 	corev1 "k8s.io/api/core/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 )
