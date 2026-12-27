@@ -246,49 +246,41 @@ func internalLockConfig() *pkg.AgentConfiguration {
 }
 
 func TestLockPreTakeDeadlineRefusesWithoutTake(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		ctx  func() (context.Context, context.CancelFunc)
-	}{
-		{
-			name: "deadline below 210s",
-			ctx: func() (context.Context, context.CancelFunc) {
-				return context.WithTimeout(context.Background(), 200*time.Second)
-			},
-		},
-		{
-			name: "no deadline",
-			ctx: func() (context.Context, context.CancelFunc) {
-				return context.WithCancel(context.Background())
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			manager := &internalLockManager{}
-			jobSpawner := &internalLockSpawner{}
-			h := newInternalLockHandler(jobSpawner, manager)
-			ctx, cancel := tc.ctx()
-			defer cancel()
+	t.Run("deadline below 210s", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Second)
+		defer cancel()
+		assertLockPreTakeRefused(t, ctx, "tid-deadline")
+	})
+	t.Run("no deadline", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		assertLockPreTakeRefused(t, ctx, "tid-no-deadline")
+	})
+}
 
-			before := testutil.ToFloat64(metrics.LockTotal("failed"))
-			out := captureInternalStderr(func() {
-				_, _ = h.spawnIfNeededClaimed(
-					ctx, internalLockTask("tid-deadline"), internalLockConfig(), nil,
-				)
-			})
-			if !strings.Contains(out, "event=lock_take_failed") {
-				t.Fatalf("expected lock_take_failed log, got %q", out)
-			}
-			if manager.takeCount() != 0 {
-				t.Fatalf("take calls = %d, want 0", manager.takeCount())
-			}
-			if jobSpawner.spawned() != 0 {
-				t.Fatalf("spawn calls = %d, want 0", jobSpawner.spawned())
-			}
-			if got := testutil.ToFloat64(metrics.LockTotal("failed")) - before; got != 1 {
-				t.Fatalf("failed metric delta = %v, want 1", got)
-			}
-		})
+func assertLockPreTakeRefused(t *testing.T, ctx context.Context, taskID string) {
+	t.Helper()
+	manager := &internalLockManager{}
+	jobSpawner := &internalLockSpawner{}
+	h := newInternalLockHandler(jobSpawner, manager)
+
+	before := testutil.ToFloat64(metrics.LockTotal("failed"))
+	out := captureInternalStderr(func() {
+		_, _ = h.spawnIfNeededClaimed(
+			ctx, internalLockTask(taskID), internalLockConfig(), nil,
+		)
+	})
+	if !strings.Contains(out, "event=lock_take_failed") {
+		t.Fatalf("expected lock_take_failed log, got %q", out)
+	}
+	if manager.takeCount() != 0 {
+		t.Fatalf("take calls = %d, want 0", manager.takeCount())
+	}
+	if jobSpawner.spawned() != 0 {
+		t.Fatalf("spawn calls = %d, want 0", jobSpawner.spawned())
+	}
+	if got := testutil.ToFloat64(metrics.LockTotal("failed")) - before; got != 1 {
+		t.Fatalf("failed metric delta = %v, want 1", got)
 	}
 }
 
@@ -634,7 +626,7 @@ func TestLockDeferredQueuedSkipClearsQueuedAtStamp(t *testing.T) {
 	manager := &internalLockManager{}
 	jobSpawner := &internalLockSpawner{}
 	task := internalLockTask("tid-deferred-skip")
-	terminal := task
+	terminal := internalLockTask("tid-deferred-skip")
 	terminal.Frontmatter["status"] = "completed"
 	clock := libtime.NewCurrentDateTime()
 	clock.SetNow(libtime.DateTime(time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)))
@@ -664,16 +656,28 @@ func TestLockDeferredQueuedSkipClearsQueuedAtStamp(t *testing.T) {
 	}
 	h.queuedAtStamps[task.TaskIdentifier] = "2026-12-24T11:00:00Z"
 	h.startQueue.enqueueDeferred(task, internalLockConfig(), nil)
-	entry, ok := h.startQueue.next(context.Background())
+	nextCtx, nextCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer nextCancel()
+	entry, ok := h.startQueue.next(nextCtx)
 	if !ok {
 		t.Fatal("expected a queued entry")
 	}
 
-	if h.runQueuedStart(context.Background(), entry) {
+	before := testutil.ToFloat64(
+		metrics.TaskEventsTotal.WithLabelValues("skipped_terminal_status"),
+	)
+	runCtx, runCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer runCancel()
+	if h.runQueuedStart(runCtx, entry) {
 		t.Fatal("expected the terminal task to be skipped")
 	}
 	if _, exists := h.queuedAtStamps[task.TaskIdentifier]; exists {
 		t.Fatal("queued_at stamp must be cleared when the deferred start is skipped")
+	}
+	if got := testutil.ToFloat64(
+		metrics.TaskEventsTotal.WithLabelValues("skipped_terminal_status"),
+	) - before; got != 1 {
+		t.Fatalf("skipped_terminal_status delta = %v, want 1 (the view skip must be observed)", got)
 	}
 	if manager.takeCount() != 0 || jobSpawner.spawned() != 0 {
 		t.Fatalf("takes=%d spawns=%d, want 0 and 0", manager.takeCount(), jobSpawner.spawned())

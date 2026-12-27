@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- test: **task-file lock review follow-ups from #333: README lock fields, lock-mode startup tests and deferred-skip counter.** `README.md` lists the five executor-written lock frontmatter fields (`lock_cluster`, `lock_job`, `lock_id`, `lock_valid_until`, `lock_keys`); `main_internal_test.go` pins the `LOCK_ENABLED` short-circuit in `createLockManager` and `validateClaimTransport` (off returns nil without reading a secret; on reads the named secret); the deferred-skip test in `pkg/handler/lock_spawn_internal_test.go` runs on a 5-minute context and asserts the `skipped_terminal_status` counter; `TestLockPreTakeDeadlineRefusesWithoutTake` runs two `t.Run` cases through `assertLockPreTakeRefused`; and lock-mode job-end tests cover a foreign succeeded or failed Job releasing by annotation and a pending release answered 404 being dropped without a repeat. Change set: `README.md`, `main_internal_test.go`, `pkg/handler/lock_spawn_internal_test.go`, `pkg/job_watcher_lock_test.go`, `pkg/lock/manager_test.go`, `CHANGELOG.md`.
+
 ## v0.77.0
 
 - chore: declare dockerhub + internal destinations for release-triggered image builds
