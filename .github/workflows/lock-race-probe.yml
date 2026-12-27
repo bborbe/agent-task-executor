@@ -1,13 +1,12 @@
-name: Lock Race Probe
+name: Lock Race Probe (throwaway bare remote)
 
-# Runs the task-file lock race (task DoD2) on a push to this branch only:
-# builds the released git-rest v0.51.0 and vault-api v0.96.0 from source, runs
-# two of each against one throwaway remote, and drives two executors running
-# this branch's v0.76.0 lock path (Job start is the existing test double).
+# Runs the task-file lock race against a throwaway bare remote (the 2026-12-25
+# and 2026-12-26 probe runs). The real GitHub test repo run lives in
+# bborbe/lock-race-test (.github/workflows/lock-race-probe.yml there), whose
+# own GITHUB_TOKEN can push to that repo. Kept dispatch-only so pushing the
+# harness branch does not start the local-bare run.
 on:
-  push:
-    branches:
-      - test/lock-race-probe
+  workflow_dispatch:
 
 permissions:
   contents: read

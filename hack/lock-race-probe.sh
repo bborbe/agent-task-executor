@@ -6,7 +6,15 @@
 # the existing test double; the lock path is real.
 #
 # Meant for a Linux CI runner (Go, git, curl, flock); never run on the Mac.
-# Inputs (env): GIT_REST_REF, VAULT_API_REF, VAULT_API_FIX_REF, WORKDIR.
+# Inputs (env): GIT_REST_REF, VAULT_API_REF, VAULT_API_FIX_REF, WORKDIR,
+# RACE_REMOTE_URL, RACE_BRANCH, GH_TOKEN.
+#
+# Real GitHub test repo: when RACE_REMOTE_URL is set (e.g.
+# https://github.com/bborbe/lock-race-test.git) the race fixture seeds
+# RACE_BRANCH there and both git-rest instances push their lock commits to
+# that branch; otherwise the race uses a throwaway bare remote. GH_TOKEN, when
+# set, authenticates the pushes through git's http extraheader, so the token
+# never appears in a URL or log line.
 
 set -euo pipefail
 
@@ -15,9 +23,18 @@ VAULT_API_REF="${VAULT_API_REF:-v0.97.2}"
 VAULT_API_FIX_REF="${VAULT_API_FIX_REF:-db54fe6486aaee7522a723dd4ccd7508426b9b81}"
 WORKDIR="${WORKDIR:-$(mktemp -d)}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+RACE_REMOTE_URL="${RACE_REMOTE_URL:-}"
+RACE_BRANCH="${RACE_BRANCH:-race-2026-12-27}"
+GH_TOKEN="${GH_TOKEN:-}"
 mkdir -p "$WORKDIR"
 PIDS=()
 FIXTURES=()
+
+if [ -n "$GH_TOKEN" ]; then
+  export GIT_CONFIG_COUNT=1
+  export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+  export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+fi
 
 log() { echo "== $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -97,14 +114,20 @@ start_pair() {
 dump_probe() {
   {
     for name in "${FIXTURES[@]}"; do
-      echo "== dump $name: origin log"
-      git -C "$WORKDIR/$name/origin.git" log --oneline -40 2>&1 || true
-      echo "== dump $name: task files at origin main"
-      for f in "$WORKDIR/$name"/seed/25\ Tasks/*.md; do
-        base="$(basename "$f")"
-        echo "--- 25 Tasks/$base"
-        git -C "$WORKDIR/$name/origin.git" show "main:25 Tasks/$base" 2>&1 || true
-      done
+      if [ -d "$WORKDIR/$name/origin.git" ]; then
+        echo "== dump $name: origin log"
+        git -C "$WORKDIR/$name/origin.git" log --oneline -40 2>&1 || true
+        echo "== dump $name: task files at origin main"
+        for f in "$WORKDIR/$name"/seed/25\ Tasks/*.md; do
+          base="$(basename "$f")"
+          echo "--- 25 Tasks/$base"
+          git -C "$WORKDIR/$name/origin.git" show "main:25 Tasks/$base" 2>&1 || true
+        done
+      else
+        echo "== dump $name: real remote $RACE_REMOTE_URL branch $RACE_BRANCH log"
+        git -C "$WORKDIR/$name/clone-A" fetch -q origin "$RACE_BRANCH" 2>&1 || true
+        git -C "$WORKDIR/$name/clone-A" log --format='%H %s' -80 FETCH_HEAD 2>&1 || true
+      fi
       for side in git-rest-a git-rest-b vault-api-a vault-api-b; do
         echo "== dump $name-$side.log"
         tail -150 "$WORKDIR/$name-$side.log" 2>&1 || true
@@ -130,11 +153,14 @@ if ! git -C "$WORKDIR/vault-api-src" checkout -q "$VAULT_API_FIX_REF" 2>/dev/nul
 fi
 (cd "$WORKDIR/vault-api-src" && go build -o "$WORKDIR/vault-api-fix" .)
 
-# 2. race fixture: one throwaway repository with 20 same-task files and
-# 20 pairs of pr-review files for one pull request each
+# 2. race fixture: one repository with 20 same-task files and 20 pairs of
+# pr-review files for one pull request each — RACE_REMOTE_URL when set, else
+# a throwaway bare remote
 RACE="$WORKDIR/race"
 mkdir -p "$RACE"
-git init -q --bare "$RACE/origin.git"
+if [ -z "$RACE_REMOTE_URL" ]; then
+  git init -q --bare "$RACE/origin.git"
+fi
 git init -q "$RACE/seed"
 git -C "$RACE/seed" config user.email probe@example.com
 git -C "$RACE/seed" config user.name probe
@@ -171,14 +197,27 @@ EOF
 done
 git -C "$RACE/seed" add -A
 git -C "$RACE/seed" commit -q -m seed
-git -C "$RACE/seed" remote add origin "$RACE/origin.git"
-git -C "$RACE/seed" push -q origin main
-git -C "$RACE/origin.git" symbolic-ref HEAD refs/heads/main
-for side in A B; do
-  git clone -q "$RACE/origin.git" "$RACE/clone-$side"
-  git -C "$RACE/clone-$side" config user.email probe@example.com
-  git -C "$RACE/clone-$side" config user.name probe
-done
+if [ -n "$RACE_REMOTE_URL" ]; then
+  # real GitHub test repo: seed RACE_BRANCH there and clone both sides from it
+  git -C "$RACE/seed" remote add origin "$RACE_REMOTE_URL"
+  git -C "$RACE/seed" push -q --force origin "HEAD:refs/heads/$RACE_BRANCH"
+  log "race remote: $RACE_REMOTE_URL branch $RACE_BRANCH"
+  for side in A B; do
+    git clone -q --branch "$RACE_BRANCH" --single-branch "$RACE_REMOTE_URL" "$RACE/clone-$side"
+    git -C "$RACE/clone-$side" config user.email probe@example.com
+    git -C "$RACE/clone-$side" config user.name probe
+  done
+else
+  git -C "$RACE/seed" remote add origin "$RACE/origin.git"
+  git -C "$RACE/seed" push -q origin main
+  git -C "$RACE/origin.git" symbolic-ref HEAD refs/heads/main
+  log "race remote: $RACE/origin.git (throwaway bare) branch main"
+  for side in A B; do
+    git clone -q "$RACE/origin.git" "$RACE/clone-$side"
+    git -C "$RACE/clone-$side" config user.email probe@example.com
+    git -C "$RACE/clone-$side" config user.name probe
+  done
+fi
 FIXTURES+=(race)
 start_pair race "$RACE" 19090 19091 19092 19093 "$WORKDIR/vault-api-v096"
 
@@ -301,6 +340,15 @@ log "run race + slow tests"
   LOCK_SLOW_B2_VAULT_B="http://127.0.0.1:19133" \
   LOCK_SLOW_B2_TASK="slow-b2-01" \
   go test -mod=mod -v -count=1 -timeout 20m ./pkg/handler \
-    -run 'TestLockRealRace$|TestLockRealOldCounterRepro$|TestLockRealSlowAWithout$|TestLockRealSlowAWith$|TestLockRealSlowBOrphan$|TestLockRealSlowBSecond$')
+    -run 'TestLockRealRace$|TestLockRealOldCounterRepro$|TestLockRealSlowAWithout$|TestLockRealSlowAWith$|TestLockRealSlowBOrphan$|TestLockRealSlowBSecond$' \
+    -args -logtostderr)
+
+if [ -n "$RACE_REMOTE_URL" ]; then
+  log "race remote probe: $RACE_REMOTE_URL branch $RACE_BRANCH"
+  git ls-remote "$RACE_REMOTE_URL" "refs/heads/$RACE_BRANCH" || true
+  git -C "$RACE/clone-A" fetch -q origin "$RACE_BRANCH" || true
+  echo "== race remote commits on $RACE_BRANCH:"
+  git -C "$RACE/clone-A" log --format='%H %s' -80 FETCH_HEAD || true
+fi
 
 log "LOCK RACE PROBE PASSED"
