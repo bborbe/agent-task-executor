@@ -10,7 +10,7 @@ import (
 
 	taskcmd "github.com/bborbe/agent/command/task"
 	cqrsmocks "github.com/bborbe/cqrs/mocks"
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 	"github.com/google/uuid"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"

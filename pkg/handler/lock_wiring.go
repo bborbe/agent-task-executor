@@ -12,7 +12,7 @@ import (
 	"time"
 
 	lib "github.com/bborbe/agent"
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 	"github.com/golang/glog"
 
 	pkg "github.com/bborbe/agent-task-executor/pkg"

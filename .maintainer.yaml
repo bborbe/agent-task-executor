@@ -10,3 +10,4 @@ dockerBuild:
   autoBuild: true
   destinations:
     - dockerhub
+    - internal

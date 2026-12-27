@@ -13,7 +13,7 @@ import (
 
 	lib "github.com/bborbe/agent"
 	taskcmd "github.com/bborbe/agent/command/task"
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	agentv1 "github.com/bborbe/agent-task-executor/k8s/apis/agent.benjamin-borbe.de/v1"

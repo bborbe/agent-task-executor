@@ -17,7 +17,7 @@ import (
 
 	lib "github.com/bborbe/agent"
 	libtime "github.com/bborbe/time"
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 	"github.com/golang/glog"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 

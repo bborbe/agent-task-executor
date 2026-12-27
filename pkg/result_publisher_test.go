@@ -18,7 +18,7 @@ import (
 	libkafka "github.com/bborbe/kafka"
 	libtime "github.com/bborbe/time"
 	libtimetest "github.com/bborbe/time/test"
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 	"github.com/google/uuid"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -1537,7 +1537,7 @@ var _ = Describe("ResultPublisher", func() {
 				"aborted_reason": pkg.AbortReasonBrokenSignature,
 				"gate_successor": "none",
 			})
-			Expect(fm.SetStatus(domain.TaskStatusAborted)).To(Succeed())
+			Expect(fm.SetStatus(ctx, domain.TaskStatusAborted)).To(Succeed())
 
 			// Without gate_successor the same values are rejected: that is why the
 			// key is not optional.
@@ -1545,7 +1545,7 @@ var _ = Describe("ResultPublisher", func() {
 				"status":         "aborted",
 				"aborted_reason": pkg.AbortReasonBrokenSignature,
 			})
-			Expect(withoutGate.SetStatus(domain.TaskStatusAborted)).NotTo(Succeed())
+			Expect(withoutGate.SetStatus(ctx, domain.TaskStatusAborted)).NotTo(Succeed())
 		})
 
 		It("publishes nothing when the task is already aborted", func() {

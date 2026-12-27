@@ -5,7 +5,7 @@
 package handler
 
 import (
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 )
 
 // terminalPhases is the set of phases that must never trigger a new spawn.

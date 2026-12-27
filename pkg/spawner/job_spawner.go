@@ -73,6 +73,11 @@ const (
 	LockIDEnvKey       = "LOCK_ID"
 	//nolint:gosec // this is the env var name, not a credential value.
 	LockCheckSecretEnvKey = "LOCK_CHECK_SECRET"
+	// LockCheckEnabledEnvKey is the per-agent Config env opt-in: only agents
+	// whose Config carries LOCK_CHECK_ENABLED=true receive the three lock check
+	// variables (and the gateway secret reference). Other agents never see the
+	// secret, because it allows writes to the openclaw vault.
+	LockCheckEnabledEnvKey = "LOCK_CHECK_ENABLED"
 )
 
 // lockCheckSecretDataKey is the data key inside the gateway secret the Job's
@@ -239,7 +244,7 @@ func (s *jobSpawner) SpawnJob(
 	applyAssigneeLabel(config.Assignee, job)
 	applyTaskPhaseAnnotation(taskPhaseString(task.Frontmatter), job)
 	applyLockAnnotations(lock, job)
-	applyLockCheckEnv(lock, job)
+	applyLockCheckEnv(lock, config, job)
 	applySecretEnvFrom(config, job)
 	applyEphemeralStorage(config, job)
 	s.applyKafkaCertVolumes(job)
@@ -661,10 +666,12 @@ func applyLockAnnotations(lock *LockInfo, job *batchv1.Job) {
 }
 
 // applyLockCheckEnv appends the lock check endpoint, lock id and optional
-// gateway-secret reference to the container env. The secret is always a
+// gateway-secret reference to the container env. Only an agent whose Config
+// opts in with LOCK_CHECK_ENABLED=true receives them, and the secret reference
+// is optional so a missing Secret never blocks the pod. The secret is always a
 // secretKeyRef, never a literal value.
-func applyLockCheckEnv(lock *LockInfo, job *batchv1.Job) {
-	if lock == nil {
+func applyLockCheckEnv(lock *LockInfo, config pkg.AgentConfiguration, job *batchv1.Job) {
+	if lock == nil || !lockCheckEnabled(config) {
 		return
 	}
 	container := &job.Spec.Template.Spec.Containers[0]
@@ -675,15 +682,24 @@ func applyLockCheckEnv(lock *LockInfo, job *batchv1.Job) {
 	if lock.SecretName == "" {
 		return
 	}
+	optional := true
 	container.Env = append(container.Env, corev1.EnvVar{
 		Name: LockCheckSecretEnvKey,
 		ValueFrom: &corev1.EnvVarSource{
 			SecretKeyRef: &corev1.SecretKeySelector{
 				LocalObjectReference: corev1.LocalObjectReference{Name: lock.SecretName},
 				Key:                  lockCheckSecretDataKey,
+				Optional:             &optional,
 			},
 		},
 	})
+}
+
+// lockCheckEnabled reports whether the agent's Config opts in to the lock check
+// environment. Only agents that understand the variables should receive the
+// gateway secret reference.
+func lockCheckEnabled(config pkg.AgentConfiguration) bool {
+	return strings.EqualFold(strings.TrimSpace(config.Env[LockCheckEnabledEnvKey]), "true")
 }
 
 // applyScheduling stamps the config's scheduling constraints — priorityClassName,

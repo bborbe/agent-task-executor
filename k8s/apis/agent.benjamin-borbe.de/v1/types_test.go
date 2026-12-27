@@ -11,7 +11,7 @@ import (
 
 	libk8s "github.com/bborbe/k8s"
 	"github.com/bborbe/validation"
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"

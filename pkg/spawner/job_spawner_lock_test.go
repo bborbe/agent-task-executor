@@ -60,6 +60,7 @@ var _ = Describe("JobSpawner Lock mode", func() {
 		config := pkg.AgentConfiguration{
 			Assignee: "claude",
 			Image:    "my-image:latest",
+			Env:      map[string]string{"LOCK_CHECK_ENABLED": "true"},
 		}
 		validUntil := time.Date(2026, 4, 3, 18, 5, 0, 0, time.UTC)
 		lockInfo := &spawner.LockInfo{
@@ -110,6 +111,7 @@ var _ = Describe("JobSpawner Lock mode", func() {
 		Expect(secretEnv.ValueFrom.SecretKeyRef).NotTo(BeNil())
 		Expect(secretEnv.ValueFrom.SecretKeyRef.Name).To(Equal("vault-api-gateway"))
 		Expect(secretEnv.ValueFrom.SecretKeyRef.Key).To(Equal("gateway-secret"))
+		Expect(secretEnv.ValueFrom.SecretKeyRef.Optional).To(Equal(ptrBool(true)))
 	})
 
 	It("Lock: omits LOCK_CHECK_SECRET when the secret name is empty", func() {
@@ -120,7 +122,11 @@ var _ = Describe("JobSpawner Lock mode", func() {
 				"phase":    "execution",
 			},
 		}
-		config := pkg.AgentConfiguration{Assignee: "claude", Image: "my-image:latest"}
+		config := pkg.AgentConfiguration{
+			Assignee: "claude",
+			Image:    "my-image:latest",
+			Env:      map[string]string{"LOCK_CHECK_ENABLED": "true"},
+		}
 		lockInfo := &spawner.LockInfo{
 			JobName:         "claude-lockjob-2",
 			ID:              "lock-id-456",
@@ -139,6 +145,38 @@ var _ = Describe("JobSpawner Lock mode", func() {
 		container := jobs.Items[0].Spec.Template.Spec.Containers[0]
 		for _, env := range container.Env {
 			Expect(env.Name).NotTo(Equal("LOCK_CHECK_SECRET"))
+		}
+	})
+
+	It("Lock: omits all lock check env for an agent without LOCK_CHECK_ENABLED=true", func() {
+		task := lib.Task{
+			TaskIdentifier: lib.TaskIdentifier("abc12345-rest"),
+			Frontmatter: lib.TaskFrontmatter{
+				"assignee": "other-agent",
+				"phase":    "execution",
+			},
+		}
+		config := pkg.AgentConfiguration{Assignee: "other-agent", Image: "my-image:latest"}
+		lockInfo := &spawner.LockInfo{
+			JobName:         "other-agent-lockjob-1",
+			ID:              "lock-id-789",
+			ValidUntil:      time.Date(2026, 4, 3, 18, 5, 0, 0, time.UTC),
+			TakeStatus:      "in_progress",
+			TakePhase:       "execution",
+			CheckURL:        "http://vault-api/api/v1/tasks/abc12345-rest/lock",
+			SecretName:      "vault-api-gateway",
+			DeadlineSeconds: 900,
+		}
+		_, err := jobSpawner.SpawnJob(ctx, task, config, "session-id", lockInfo)
+		Expect(err).To(BeNil())
+
+		jobs, err := fakeClient.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+		Expect(err).To(BeNil())
+		Expect(jobs.Items).To(HaveLen(1))
+		for _, env := range jobs.Items[0].Spec.Template.Spec.Containers[0].Env {
+			Expect(env.Name).NotTo(BeElementOf(
+				"LOCK_CHECK_URL", "LOCK_ID", "LOCK_CHECK_SECRET",
+			))
 		}
 	})
 
@@ -189,3 +227,5 @@ var _ = Describe("JobSpawner Lock mode", func() {
 })
 
 func ptrInt32(v int32) *int32 { return &v }
+
+func ptrBool(v bool) *bool { return &v }

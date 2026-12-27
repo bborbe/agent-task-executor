@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## v0.77.0
+
+- chore: declare dockerhub + internal destinations for release-triggered image builds
+- fix: **the lock check environment is opt-in per agent and its secret reference is optional.** Only an agent whose Config carries `LOCK_CHECK_ENABLED=true` receives `LOCK_CHECK_URL`, `LOCK_ID` and `LOCK_CHECK_SECRET`; other agents no longer receive the gateway secret reference, so a Job in a sandbox namespace without that Secret cannot fail `CreateContainerConfigError`, and the secret that allows writes to the openclaw vault is limited to the review agent. The `LOCK_CHECK_SECRET` secretKeyRef is marked `optional: true`, so a missing Secret never blocks the pod; the review agent then fails closed on the partial config instead. Change set: `pkg/spawner/job_spawner.go`, `pkg/spawner/job_spawner_lock_test.go`, `CHANGELOG.md`.
+- refactor: **switch vault domain types from github.com/bborbe/vault-cli/pkg/domain to github.com/bborbe/vault/pkg/domain and bump github.com/bborbe/agent to v0.159.1.** Change set: the 44 Go files listed in requirement 1, `go.mod`, `go.sum`, the regenerated `mocks/` files, `CHANGELOG.md`.
+
 ## v0.76.0
 
 - feat: **add the task-file lock core package `pkg/lock`.** The vault-api lock client takes, checks and releases a task-file lock with the lock's id, end time, keys and Job name; `DeriveKeys` derives the task, pull-request and repository lock keys from a task; and the held-lock manager keeps taken locks in memory, retries a failed release every 10 s until the lock's end, holds a succeeded Job's lock until the result lands (900 s success grace or the lock's end), and cleans up unresolved takes by polling until the lock is seen and released or a clear answer drops it. Adds `executor_lock_total{result}` with all 12 results pre-initialised. Change set: `pkg/lock/`, `pkg/metrics/metrics.go`, `pkg/metrics/metrics_test.go`, `mocks/lock_client.go`, `mocks/lock_manager.go`, `CHANGELOG.md`.

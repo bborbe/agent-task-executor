@@ -18,7 +18,7 @@ import (
 	"github.com/bborbe/cqrs/base"
 	libtime "github.com/bborbe/time"
 	libtimetest "github.com/bborbe/time/test"
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 	"github.com/golang/glog"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
