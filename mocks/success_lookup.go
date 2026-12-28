@@ -12,8 +12,11 @@ import (
 type FakeSuccessLookup struct {
 	LastSuccessStub        func(context.Context, lib.Task) (pkg.SucceededJob, bool, error)
 	lastSuccessMutex       sync.RWMutex
-	lastSuccessArgsForCall []FakeSuccessLookupLastSuccessArgs
-	lastSuccessReturns     struct {
+	lastSuccessArgsForCall []struct {
+		arg1 context.Context
+		arg2 lib.Task
+	}
+	lastSuccessReturns struct {
 		result1 pkg.SucceededJob
 		result2 bool
 		result3 error
@@ -25,33 +28,26 @@ type FakeSuccessLookup struct {
 	}
 	SpawnPhaseStub        func(lib.Task) string
 	spawnPhaseMutex       sync.RWMutex
-	spawnPhaseArgsForCall []FakeSuccessLookupSpawnPhaseArgs
-	spawnPhaseReturns     struct {
+	spawnPhaseArgsForCall []struct {
+		arg1 lib.Task
+	}
+	spawnPhaseReturns struct {
 		result1 string
 	}
 	spawnPhaseReturnsOnCall map[int]struct {
 		result1 string
 	}
 	invocations      map[string][][]interface{}
-	callOrder        []string
 	invocationsMutex sync.RWMutex
-}
-
-// FakeSuccessLookupLastSuccessArgs holds the arguments of one call to LastSuccess.
-type FakeSuccessLookupLastSuccessArgs struct {
-	Arg1 context.Context
-	Arg2 lib.Task
-}
-
-// FakeSuccessLookupSpawnPhaseArgs holds the arguments of one call to SpawnPhase.
-type FakeSuccessLookupSpawnPhaseArgs struct {
-	Arg1 lib.Task
 }
 
 func (fake *FakeSuccessLookup) LastSuccess(arg1 context.Context, arg2 lib.Task) (pkg.SucceededJob, bool, error) {
 	fake.lastSuccessMutex.Lock()
 	ret, specificReturn := fake.lastSuccessReturnsOnCall[len(fake.lastSuccessArgsForCall)]
-	fake.lastSuccessArgsForCall = append(fake.lastSuccessArgsForCall, FakeSuccessLookupLastSuccessArgs{arg1, arg2})
+	fake.lastSuccessArgsForCall = append(fake.lastSuccessArgsForCall, struct {
+		arg1 context.Context
+		arg2 lib.Task
+	}{arg1, arg2})
 	stub := fake.LastSuccessStub
 	fakeReturns := fake.lastSuccessReturns
 	fake.recordInvocation("LastSuccess", []interface{}{arg1, arg2})
@@ -81,15 +77,7 @@ func (fake *FakeSuccessLookup) LastSuccessArgsForCall(i int) (context.Context, l
 	fake.lastSuccessMutex.RLock()
 	defer fake.lastSuccessMutex.RUnlock()
 	argsForCall := fake.lastSuccessArgsForCall[i]
-	return argsForCall.Arg1, argsForCall.Arg2
-}
-
-func (fake *FakeSuccessLookup) LastSuccessArgs() []FakeSuccessLookupLastSuccessArgs {
-	fake.lastSuccessMutex.RLock()
-	defer fake.lastSuccessMutex.RUnlock()
-	args := make([]FakeSuccessLookupLastSuccessArgs, len(fake.lastSuccessArgsForCall))
-	copy(args, fake.lastSuccessArgsForCall)
-	return args
+	return argsForCall.arg1, argsForCall.arg2
 }
 
 func (fake *FakeSuccessLookup) LastSuccessReturns(result1 pkg.SucceededJob, result2 bool, result3 error) {
@@ -124,7 +112,9 @@ func (fake *FakeSuccessLookup) LastSuccessReturnsOnCall(i int, result1 pkg.Succe
 func (fake *FakeSuccessLookup) SpawnPhase(arg1 lib.Task) string {
 	fake.spawnPhaseMutex.Lock()
 	ret, specificReturn := fake.spawnPhaseReturnsOnCall[len(fake.spawnPhaseArgsForCall)]
-	fake.spawnPhaseArgsForCall = append(fake.spawnPhaseArgsForCall, FakeSuccessLookupSpawnPhaseArgs{arg1})
+	fake.spawnPhaseArgsForCall = append(fake.spawnPhaseArgsForCall, struct {
+		arg1 lib.Task
+	}{arg1})
 	stub := fake.SpawnPhaseStub
 	fakeReturns := fake.spawnPhaseReturns
 	fake.recordInvocation("SpawnPhase", []interface{}{arg1})
@@ -154,15 +144,7 @@ func (fake *FakeSuccessLookup) SpawnPhaseArgsForCall(i int) lib.Task {
 	fake.spawnPhaseMutex.RLock()
 	defer fake.spawnPhaseMutex.RUnlock()
 	argsForCall := fake.spawnPhaseArgsForCall[i]
-	return argsForCall.Arg1
-}
-
-func (fake *FakeSuccessLookup) SpawnPhaseArgs() []FakeSuccessLookupSpawnPhaseArgs {
-	fake.spawnPhaseMutex.RLock()
-	defer fake.spawnPhaseMutex.RUnlock()
-	args := make([]FakeSuccessLookupSpawnPhaseArgs, len(fake.spawnPhaseArgsForCall))
-	copy(args, fake.spawnPhaseArgsForCall)
-	return args
+	return argsForCall.arg1
 }
 
 func (fake *FakeSuccessLookup) SpawnPhaseReturns(result1 string) {
@@ -198,18 +180,9 @@ func (fake *FakeSuccessLookup) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
-func (fake *FakeSuccessLookup) CallOrder() []string {
-	fake.invocationsMutex.RLock()
-	defer fake.invocationsMutex.RUnlock()
-	order := make([]string, len(fake.callOrder))
-	copy(order, fake.callOrder)
-	return order
-}
-
 func (fake *FakeSuccessLookup) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
-	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

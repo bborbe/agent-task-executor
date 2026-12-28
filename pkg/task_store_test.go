@@ -93,4 +93,30 @@ var _ = Describe("TaskStore", func() {
 		Expect(oldOK).To(BeFalse())
 		Expect(newOK).To(BeTrue())
 	})
+
+	It("records a spawn and reports it", func() {
+		id := lib.TaskIdentifier("tid-spawn")
+		Expect(store.WasSpawnedHere(id)).To(BeFalse())
+		store.MarkSpawned(id, time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC))
+		Expect(store.WasSpawnedHere(id)).To(BeTrue())
+	})
+
+	It("keeps the spawn record after the task entry is deleted", func() {
+		id := lib.TaskIdentifier("tid-spawn-k")
+		store.Store(id, lib.Task{TaskIdentifier: id})
+		store.MarkSpawned(id, time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC))
+		store.Delete(id)
+		_, ok := store.Load(id)
+		Expect(ok).To(BeFalse())
+		Expect(store.WasSpawnedHere(id)).To(BeTrue())
+	})
+
+	It("prunes spawn records older than the cutoff", func() {
+		cutoff := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+		store.MarkSpawned("old", cutoff.Add(-time.Second))
+		store.MarkSpawned("new", cutoff)
+		store.PruneSpawnedBefore(cutoff)
+		Expect(store.WasSpawnedHere("old")).To(BeFalse())
+		Expect(store.WasSpawnedHere("new")).To(BeTrue())
+	})
 })

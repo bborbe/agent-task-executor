@@ -78,59 +78,54 @@ func TestParkSucceededWithoutPhaseMoveDoesNotParkATaskThatNeverRan(t *testing.T)
 // TestParkSucceededWithoutPhaseMoveParksWhenTheVaultLostTheSpawnMarker pins the
 // regression: the spawn notification's vault write can be lost during an outage,
 // leaving the fresh view with neither current_job nor job_started_at while the
-// in-memory entry storeSpawnedJob wrote still carries them. Without the
-// in-memory evidence the park was skipped and the task re-spawned on every pass.
+// local spawn record still says this executor spawned the task. Without the
+// local evidence the park was skipped and the task re-spawned on every pass.
 func TestParkSucceededWithoutPhaseMoveParksWhenTheVaultLostTheSpawnMarker(t *testing.T) {
 	h, publisher, task, now := parkFixture(t, "execution")
 	delete(task.Frontmatter, "current_job")
 	delete(task.Frontmatter, "job_started_at")
 	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
-
-	// What storeSpawnedJob leaves in memory when the spawn-notification write
-	// to the vault is lost.
-	stored := task
-	stored.Frontmatter = make(lib.TaskFrontmatter, len(task.Frontmatter))
-	for k, v := range task.Frontmatter {
-		stored.Frontmatter[k] = v
-	}
-	stored.Frontmatter["current_job"] = "agent-task-park"
-	stored.Frontmatter["job_started_at"] = now.Add(-longAgo).
-		UTC().
-		Format("2006-01-02T15:04:05Z07:00")
-	h.taskStore.Store(task.TaskIdentifier, stored)
+	h.taskStore.MarkSpawned(task.TaskIdentifier, now.Add(-longAgo))
 	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", now.Add(-longAgo))
 
 	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
-		t.Fatal("parkSucceededWithoutPhaseMove = false; want true with in-memory spawn evidence")
+		t.Fatal("parkSucceededWithoutPhaseMove = false; want true with local spawn evidence")
 	}
 	if got := len(publisher.parkedSucceeded); got != 1 {
 		t.Fatalf("park count = %d; want 1", got)
 	}
 }
 
-// An in-memory entry carrying only job_started_at is also prior-run evidence.
-func TestParkSucceededWithoutPhaseMoveParksWithOnlyInMemoryJobStartedAt(t *testing.T) {
+// The spawn record outlives the task entry the job watcher evicts on success:
+// handleSucceeded deletes the store entry seconds after completion, while the
+// park only runs past the 900 s write-back grace. With the view carrying no
+// marker and the task entry gone, the local spawn record must still park.
+func TestParkSucceededWithoutPhaseMoveParksAfterSuccessEviction(t *testing.T) {
 	h, publisher, task, now := parkFixture(t, "execution")
 	delete(task.Frontmatter, "current_job")
 	delete(task.Frontmatter, "job_started_at")
 	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
-
-	stored := task
-	stored.Frontmatter = make(lib.TaskFrontmatter, len(task.Frontmatter))
-	for k, v := range task.Frontmatter {
-		stored.Frontmatter[k] = v
-	}
-	stored.Frontmatter["job_started_at"] = now.Add(-longAgo).
-		UTC().
-		Format("2006-01-02T15:04:05Z07:00")
-	h.taskStore.Store(task.TaskIdentifier, stored)
+	h.taskStore.MarkSpawned(task.TaskIdentifier, now.Add(-longAgo))
+	// Simulate the job watcher's success eviction of the task entry.
+	h.taskStore.Delete(task.TaskIdentifier)
 	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", now.Add(-longAgo))
 
 	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
-		t.Fatal("parkSucceededWithoutPhaseMove = false; want true with job_started_at evidence")
+		t.Fatal("parkSucceededWithoutPhaseMove = false; want true after the success eviction")
 	}
 	if got := len(publisher.parkedSucceeded); got != 1 {
 		t.Fatalf("park count = %d; want 1", got)
+	}
+}
+
+// storeSpawnedJob must record the local spawn record so the park guard sees a
+// run this executor started even after the task entry is evicted.
+func TestStoreSpawnedJobRecordsTheLocalSpawnRecord(t *testing.T) {
+	h, _, task, _ := parkFixture(t, "execution")
+	h.storeSpawnedJob(task, "job-1")
+
+	if !h.taskStore.WasSpawnedHere(task.TaskIdentifier) {
+		t.Fatal("WasSpawnedHere = false; want true after storeSpawnedJob")
 	}
 }
 
