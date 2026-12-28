@@ -47,9 +47,7 @@ var _ = Describe("ZombieSweeper resolves the Job's namespace like the spawn path
 			k8sinformers.WithNamespace(namespace),
 		)
 		for _, pod := range pods {
-			Expect(
-				informerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod),
-			).To(Succeed())
+			Expect(informerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod)).To(Succeed())
 		}
 		fakeJobWatcher.PodListerReturns(informerFactory.Core().V1().Pods().Lister())
 	}
@@ -76,10 +74,7 @@ var _ = Describe("ZombieSweeper resolves the Job's namespace like the spawn path
 	}
 
 	notFound := func() error {
-		return apierrors.NewNotFound(
-			schema.GroupResource{Group: "batch", Resource: "jobs"},
-			"job-1",
-		)
+		return apierrors.NewNotFound(schema.GroupResource{Group: "batch", Resource: "jobs"}, "job-1")
 	}
 
 	newSweeper := func() pkg.ZombieSweeper {
@@ -144,26 +139,23 @@ var _ = Describe("ZombieSweeper resolves the Job's namespace like the spawn path
 		setPodLister("test-ns")
 	})
 
-	It(
-		"resolves the namespace by task_type when the assignee is empty and leaves a running Job alone",
-		func() {
-			addDarkFactoryConfig(60)
-			// 30 minutes in: past the 60 s deadline and past the default 1800 s
-			// deadline, so the old assignee-only resolution published watch_lost.
-			storeTask("", "dark-factory-implement", "job-1", "2026-06-01T11:30:00Z")
-			setPodLister("development-sandbox", podIn("development-sandbox", corev1.PodRunning))
-			fakeJobWatcher.GetJobReturns(jobIn("development-sandbox", true), nil)
+	It("resolves the namespace by task_type when the assignee is empty and leaves a running Job alone", func() {
+		addDarkFactoryConfig(60)
+		// 30 minutes in: past the 60 s deadline and past the default 1800 s
+		// deadline, so the old assignee-only resolution published watch_lost.
+		storeTask("", "dark-factory-implement", "job-1", "2026-06-01T11:30:00Z")
+		setPodLister("development-sandbox", podIn("development-sandbox", corev1.PodRunning))
+		fakeJobWatcher.GetJobReturns(jobIn("development-sandbox", true), nil)
 
-			Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
+		Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
 
-			Expect(fakeJobWatcher.GetJobCallCount()).To(Equal(1))
-			_, namespace, name := fakeJobWatcher.GetJobArgsForCall(0)
-			Expect(string(namespace)).To(Equal("development-sandbox"))
-			Expect(name).To(Equal("job-1"))
-			Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
-			Expect(fakeJobWatcher.EnqueueJobEndCallCount()).To(Equal(0))
-		},
-	)
+		Expect(fakeJobWatcher.GetJobCallCount()).To(Equal(1))
+		_, namespace, name := fakeJobWatcher.GetJobArgsForCall(0)
+		Expect(string(namespace)).To(Equal("development-sandbox"))
+		Expect(name).To(Equal("job-1"))
+		Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
+		Expect(fakeJobWatcher.EnqueueJobEndCallCount()).To(Equal(0))
+	})
 
 	It("classifies a gone Job in the namespace resolved by task_type", func() {
 		addDarkFactoryConfig(60)
@@ -246,20 +238,17 @@ var _ = Describe("ZombieSweeper resolves the Job's namespace like the spawn path
 		Expect(fakePublisher.PublishFailureCallCount()).To(Equal(2))
 	})
 
-	It(
-		"uses the resolved Config's deadline instead of the default when the assignee is empty",
-		func() {
-			addDarkFactoryConfig(7200)
-			// 30 minutes in: past the 1800 s default, inside the Config's 7200 s.
-			storeTask("", "dark-factory-implement", "job-1", "2026-06-01T11:30:00Z")
-			setPodLister("development-sandbox")
-			fakeJobWatcher.GetJobReturns(nil, notFound())
+	It("uses the resolved Config's deadline instead of the default when the assignee is empty", func() {
+		addDarkFactoryConfig(7200)
+		// 30 minutes in: past the 1800 s default, inside the Config's 7200 s.
+		storeTask("", "dark-factory-implement", "job-1", "2026-06-01T11:30:00Z")
+		setPodLister("development-sandbox")
+		fakeJobWatcher.GetJobReturns(nil, notFound())
 
-			Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
+		Expect(newSweeper().SweepOnce(ctx)).To(Succeed())
 
-			Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
-		},
-	)
+		Expect(fakePublisher.PublishFailureCallCount()).To(Equal(0))
+	})
 })
 
 var _ = Describe("ResolveConfigForTask", func() {
@@ -302,28 +291,25 @@ var _ = Describe("ResolveConfigForTask", func() {
 		Expect(cfg.JobNamespace).To(Equal("development-sandbox"))
 	})
 
-	It(
-		"returns ok=false for a non-empty assignee matching no Config even when task_type matches",
-		func() {
-			Expect(eventHandlerConfig.OnAdd(ctx, agentv1.Config{
-				ObjectMeta: metav1.ObjectMeta{Name: "cfg-dark-factory"},
-				Spec: agentv1.ConfigSpec{
-					Assignee:  "github-dark-factory-agent",
-					TaskTypes: []string{"dark-factory-implement"},
-				},
-			})).To(Succeed())
-			task := lib.Task{
-				TaskIdentifier: taskID,
-				Frontmatter: lib.TaskFrontmatter{
-					"assignee":  "human-reviewer",
-					"task_type": "dark-factory-implement",
-				},
-			}
+	It("returns ok=false for a non-empty assignee matching no Config even when task_type matches", func() {
+		Expect(eventHandlerConfig.OnAdd(ctx, agentv1.Config{
+			ObjectMeta: metav1.ObjectMeta{Name: "cfg-dark-factory"},
+			Spec: agentv1.ConfigSpec{
+				Assignee:  "github-dark-factory-agent",
+				TaskTypes: []string{"dark-factory-implement"},
+			},
+		})).To(Succeed())
+		task := lib.Task{
+			TaskIdentifier: taskID,
+			Frontmatter: lib.TaskFrontmatter{
+				"assignee":  "human-reviewer",
+				"task_type": "dark-factory-implement",
+			},
+		}
 
-			_, ok, err := pkg.ResolveConfigForTask(ctx, resolver, task)
+		_, ok, err := pkg.ResolveConfigForTask(ctx, resolver, task)
 
-			Expect(err).To(BeNil())
-			Expect(ok).To(BeFalse())
-		},
-	)
+		Expect(err).To(BeNil())
+		Expect(ok).To(BeFalse())
+	})
 })

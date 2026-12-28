@@ -659,11 +659,7 @@ func (w *jobWatcher) IsJobEndPending(namespace libk8s.Namespace, name string) bo
 // GetJob reads the Job from the API server. A missing Job returns the Kubernetes
 // NotFound error unchanged, so the caller can tell "really gone" from a failed
 // read.
-func (w *jobWatcher) GetJob(
-	ctx context.Context,
-	namespace libk8s.Namespace,
-	name string,
-) (*batchv1.Job, error) {
+func (w *jobWatcher) GetJob(ctx context.Context, namespace libk8s.Namespace, name string) (*batchv1.Job, error) {
 	return w.kubeClient.BatchV1().Jobs(namespace.String()).Get(ctx, name, metav1.GetOptions{})
 }
 
