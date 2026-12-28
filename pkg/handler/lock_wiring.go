@@ -363,7 +363,11 @@ func (h *taskEventHandler) finishLockTake(
 		metrics.LockTotal("stale_task").Inc()
 		return nil
 	}
-	expectedPhase := spawnPhase(task)
+	// The phase the spawn was decided for is the task view's current phase, not
+	// trigger_scope: that is the phase the previous Job was started for and lags
+	// a task that has advanced past planning. A real change between this
+	// decision and the take still differs from the remote phase and is refused.
+	expectedPhase := taskPhase(task)
 	if res.takePhase != expectedPhase {
 		glog.Infof(
 			"event=lock_phase_moved task=%s lock_id=%s phase=%s expected_phase=%s",
