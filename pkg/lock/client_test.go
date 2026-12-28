@@ -371,19 +371,13 @@ var _ = Describe("Client", func() {
 	})
 
 	Context("Lock response and id validation", func() {
-		It(
-			"Lock: a 200 take without lock_id is ErrLockUnavailable so the resolution check runs",
-			func() {
-				server.set(
-					http.StatusOK,
-					`{"task_id":"t","status":"in_progress","phase":"execution"}`,
-				)
+		It("Lock: a 200 take without lock_id is ErrLockUnavailable so the resolution check runs", func() {
+			server.set(http.StatusOK, `{"task_id":"t","status":"in_progress","phase":"execution"}`)
 
-				_, err := client.Take(ctx, "t-1", lock.Lock{ID: "lock-1", ValidUntil: valid})
+			_, err := client.Take(ctx, "t-1", lock.Lock{ID: "lock-1", ValidUntil: valid})
 
-				Expect(stderrors.Is(err, lock.ErrLockUnavailable)).To(BeTrue())
-			},
-		)
+			Expect(stderrors.Is(err, lock.ErrLockUnavailable)).To(BeTrue())
+		})
 
 		It("Lock: a 200 check without a lock stays valid", func() {
 			server.set(http.StatusOK, `{"task_id":"t","status":"in_progress","phase":"execution"}`)
@@ -410,39 +404,28 @@ var _ = Describe("Client", func() {
 	})
 
 	Context("Redirects", func() {
-		It(
-			"Lock: does not follow a redirect, so the gateway secret is never sent to another host",
-			func() {
-				var targetHits int
-				var targetMu sync.Mutex
-				target := httptest.NewServer(
-					http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						targetMu.Lock()
-						targetHits++
-						targetMu.Unlock()
-						w.WriteHeader(http.StatusOK)
-					}),
-				)
-				defer target.Close()
-				redirector := httptest.NewServer(
-					http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
-					}),
-				)
-				defer redirector.Close()
-				redirectClient := lock.NewClient(
-					redirector.URL,
-					gatewaySecret,
-					"agent-task-executor",
-				)
-
-				err := redirectClient.Release(ctx, "t-1", "lock-1")
-
-				Expect(stderrors.Is(err, lock.ErrLockUnavailable)).To(BeTrue())
+		It("Lock: does not follow a redirect, so the gateway secret is never sent to another host", func() {
+			var targetHits int
+			var targetMu sync.Mutex
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				targetMu.Lock()
-				defer targetMu.Unlock()
-				Expect(targetHits).To(Equal(0))
-			},
-		)
+				targetHits++
+				targetMu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer target.Close()
+			redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+			}))
+			defer redirector.Close()
+			redirectClient := lock.NewClient(redirector.URL, gatewaySecret, "agent-task-executor")
+
+			err := redirectClient.Release(ctx, "t-1", "lock-1")
+
+			Expect(stderrors.Is(err, lock.ErrLockUnavailable)).To(BeTrue())
+			targetMu.Lock()
+			defer targetMu.Unlock()
+			Expect(targetHits).To(Equal(0))
+		})
 	})
 })

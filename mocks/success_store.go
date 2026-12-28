@@ -12,11 +12,8 @@ import (
 type FakeSuccessStore struct {
 	LatestStub        func(context.Context, string) (string, time.DateTime, bool, error)
 	latestMutex       sync.RWMutex
-	latestArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-	}
-	latestReturns struct {
+	latestArgsForCall []FakeSuccessStoreLatestArgs
+	latestReturns     struct {
 		result1 string
 		result2 time.DateTime
 		result3 bool
@@ -30,12 +27,8 @@ type FakeSuccessStore struct {
 	}
 	LookupStub        func(context.Context, string, string) (time.DateTime, bool, error)
 	lookupMutex       sync.RWMutex
-	lookupArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}
-	lookupReturns struct {
+	lookupArgsForCall []FakeSuccessStoreLookupArgs
+	lookupReturns     struct {
 		result1 time.DateTime
 		result2 bool
 		result3 error
@@ -47,13 +40,8 @@ type FakeSuccessStore struct {
 	}
 	RecordStub        func(context.Context, string, string, time.DateTime) error
 	recordMutex       sync.RWMutex
-	recordArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 time.DateTime
-	}
-	recordReturns struct {
+	recordArgsForCall []FakeSuccessStoreRecordArgs
+	recordReturns     struct {
 		result1 error
 	}
 	recordReturnsOnCall map[int]struct {
@@ -61,12 +49,8 @@ type FakeSuccessStore struct {
 	}
 	RecordFailureStub        func(context.Context, string, time.DateTime) error
 	recordFailureMutex       sync.RWMutex
-	recordFailureArgsForCall []struct {
-		arg1 context.Context
-		arg2 string
-		arg3 time.DateTime
-	}
-	recordFailureReturns struct {
+	recordFailureArgsForCall []FakeSuccessStoreRecordFailureArgs
+	recordFailureReturns     struct {
 		result1 error
 	}
 	recordFailureReturnsOnCall map[int]struct {
@@ -74,10 +58,8 @@ type FakeSuccessStore struct {
 	}
 	SnapshotStub        func(context.Context) (map[string]map[string]time.DateTime, error)
 	snapshotMutex       sync.RWMutex
-	snapshotArgsForCall []struct {
-		arg1 context.Context
-	}
-	snapshotReturns struct {
+	snapshotArgsForCall []FakeSuccessStoreSnapshotArgs
+	snapshotReturns     struct {
 		result1 map[string]map[string]time.DateTime
 		result2 error
 	}
@@ -86,16 +68,47 @@ type FakeSuccessStore struct {
 		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
+}
+
+// FakeSuccessStoreLatestArgs holds the arguments of one call to Latest.
+type FakeSuccessStoreLatestArgs struct {
+	Arg1 context.Context
+	Arg2 string
+}
+
+// FakeSuccessStoreLookupArgs holds the arguments of one call to Lookup.
+type FakeSuccessStoreLookupArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+}
+
+// FakeSuccessStoreRecordArgs holds the arguments of one call to Record.
+type FakeSuccessStoreRecordArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 string
+	Arg4 time.DateTime
+}
+
+// FakeSuccessStoreRecordFailureArgs holds the arguments of one call to RecordFailure.
+type FakeSuccessStoreRecordFailureArgs struct {
+	Arg1 context.Context
+	Arg2 string
+	Arg3 time.DateTime
+}
+
+// FakeSuccessStoreSnapshotArgs holds the arguments of one call to Snapshot.
+type FakeSuccessStoreSnapshotArgs struct {
+	Arg1 context.Context
 }
 
 func (fake *FakeSuccessStore) Latest(arg1 context.Context, arg2 string) (string, time.DateTime, bool, error) {
 	fake.latestMutex.Lock()
 	ret, specificReturn := fake.latestReturnsOnCall[len(fake.latestArgsForCall)]
-	fake.latestArgsForCall = append(fake.latestArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-	}{arg1, arg2})
+	fake.latestArgsForCall = append(fake.latestArgsForCall, FakeSuccessStoreLatestArgs{arg1, arg2})
 	stub := fake.LatestStub
 	fakeReturns := fake.latestReturns
 	fake.recordInvocation("Latest", []interface{}{arg1, arg2})
@@ -125,7 +138,15 @@ func (fake *FakeSuccessStore) LatestArgsForCall(i int) (context.Context, string)
 	fake.latestMutex.RLock()
 	defer fake.latestMutex.RUnlock()
 	argsForCall := fake.latestArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2
+	return argsForCall.Arg1, argsForCall.Arg2
+}
+
+func (fake *FakeSuccessStore) LatestArgs() []FakeSuccessStoreLatestArgs {
+	fake.latestMutex.RLock()
+	defer fake.latestMutex.RUnlock()
+	args := make([]FakeSuccessStoreLatestArgs, len(fake.latestArgsForCall))
+	copy(args, fake.latestArgsForCall)
+	return args
 }
 
 func (fake *FakeSuccessStore) LatestReturns(result1 string, result2 time.DateTime, result3 bool, result4 error) {
@@ -163,11 +184,7 @@ func (fake *FakeSuccessStore) LatestReturnsOnCall(i int, result1 string, result2
 func (fake *FakeSuccessStore) Lookup(arg1 context.Context, arg2 string, arg3 string) (time.DateTime, bool, error) {
 	fake.lookupMutex.Lock()
 	ret, specificReturn := fake.lookupReturnsOnCall[len(fake.lookupArgsForCall)]
-	fake.lookupArgsForCall = append(fake.lookupArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-	}{arg1, arg2, arg3})
+	fake.lookupArgsForCall = append(fake.lookupArgsForCall, FakeSuccessStoreLookupArgs{arg1, arg2, arg3})
 	stub := fake.LookupStub
 	fakeReturns := fake.lookupReturns
 	fake.recordInvocation("Lookup", []interface{}{arg1, arg2, arg3})
@@ -197,7 +214,15 @@ func (fake *FakeSuccessStore) LookupArgsForCall(i int) (context.Context, string,
 	fake.lookupMutex.RLock()
 	defer fake.lookupMutex.RUnlock()
 	argsForCall := fake.lookupArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeSuccessStore) LookupArgs() []FakeSuccessStoreLookupArgs {
+	fake.lookupMutex.RLock()
+	defer fake.lookupMutex.RUnlock()
+	args := make([]FakeSuccessStoreLookupArgs, len(fake.lookupArgsForCall))
+	copy(args, fake.lookupArgsForCall)
+	return args
 }
 
 func (fake *FakeSuccessStore) LookupReturns(result1 time.DateTime, result2 bool, result3 error) {
@@ -232,12 +257,7 @@ func (fake *FakeSuccessStore) LookupReturnsOnCall(i int, result1 time.DateTime, 
 func (fake *FakeSuccessStore) Record(arg1 context.Context, arg2 string, arg3 string, arg4 time.DateTime) error {
 	fake.recordMutex.Lock()
 	ret, specificReturn := fake.recordReturnsOnCall[len(fake.recordArgsForCall)]
-	fake.recordArgsForCall = append(fake.recordArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 string
-		arg4 time.DateTime
-	}{arg1, arg2, arg3, arg4})
+	fake.recordArgsForCall = append(fake.recordArgsForCall, FakeSuccessStoreRecordArgs{arg1, arg2, arg3, arg4})
 	stub := fake.RecordStub
 	fakeReturns := fake.recordReturns
 	fake.recordInvocation("Record", []interface{}{arg1, arg2, arg3, arg4})
@@ -267,7 +287,15 @@ func (fake *FakeSuccessStore) RecordArgsForCall(i int) (context.Context, string,
 	fake.recordMutex.RLock()
 	defer fake.recordMutex.RUnlock()
 	argsForCall := fake.recordArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
+}
+
+func (fake *FakeSuccessStore) RecordArgs() []FakeSuccessStoreRecordArgs {
+	fake.recordMutex.RLock()
+	defer fake.recordMutex.RUnlock()
+	args := make([]FakeSuccessStoreRecordArgs, len(fake.recordArgsForCall))
+	copy(args, fake.recordArgsForCall)
+	return args
 }
 
 func (fake *FakeSuccessStore) RecordReturns(result1 error) {
@@ -296,11 +324,7 @@ func (fake *FakeSuccessStore) RecordReturnsOnCall(i int, result1 error) {
 func (fake *FakeSuccessStore) RecordFailure(arg1 context.Context, arg2 string, arg3 time.DateTime) error {
 	fake.recordFailureMutex.Lock()
 	ret, specificReturn := fake.recordFailureReturnsOnCall[len(fake.recordFailureArgsForCall)]
-	fake.recordFailureArgsForCall = append(fake.recordFailureArgsForCall, struct {
-		arg1 context.Context
-		arg2 string
-		arg3 time.DateTime
-	}{arg1, arg2, arg3})
+	fake.recordFailureArgsForCall = append(fake.recordFailureArgsForCall, FakeSuccessStoreRecordFailureArgs{arg1, arg2, arg3})
 	stub := fake.RecordFailureStub
 	fakeReturns := fake.recordFailureReturns
 	fake.recordInvocation("RecordFailure", []interface{}{arg1, arg2, arg3})
@@ -330,7 +354,15 @@ func (fake *FakeSuccessStore) RecordFailureArgsForCall(i int) (context.Context, 
 	fake.recordFailureMutex.RLock()
 	defer fake.recordFailureMutex.RUnlock()
 	argsForCall := fake.recordFailureArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3
+}
+
+func (fake *FakeSuccessStore) RecordFailureArgs() []FakeSuccessStoreRecordFailureArgs {
+	fake.recordFailureMutex.RLock()
+	defer fake.recordFailureMutex.RUnlock()
+	args := make([]FakeSuccessStoreRecordFailureArgs, len(fake.recordFailureArgsForCall))
+	copy(args, fake.recordFailureArgsForCall)
+	return args
 }
 
 func (fake *FakeSuccessStore) RecordFailureReturns(result1 error) {
@@ -359,9 +391,7 @@ func (fake *FakeSuccessStore) RecordFailureReturnsOnCall(i int, result1 error) {
 func (fake *FakeSuccessStore) Snapshot(arg1 context.Context) (map[string]map[string]time.DateTime, error) {
 	fake.snapshotMutex.Lock()
 	ret, specificReturn := fake.snapshotReturnsOnCall[len(fake.snapshotArgsForCall)]
-	fake.snapshotArgsForCall = append(fake.snapshotArgsForCall, struct {
-		arg1 context.Context
-	}{arg1})
+	fake.snapshotArgsForCall = append(fake.snapshotArgsForCall, FakeSuccessStoreSnapshotArgs{arg1})
 	stub := fake.SnapshotStub
 	fakeReturns := fake.snapshotReturns
 	fake.recordInvocation("Snapshot", []interface{}{arg1})
@@ -391,7 +421,15 @@ func (fake *FakeSuccessStore) SnapshotArgsForCall(i int) context.Context {
 	fake.snapshotMutex.RLock()
 	defer fake.snapshotMutex.RUnlock()
 	argsForCall := fake.snapshotArgsForCall[i]
-	return argsForCall.arg1
+	return argsForCall.Arg1
+}
+
+func (fake *FakeSuccessStore) SnapshotArgs() []FakeSuccessStoreSnapshotArgs {
+	fake.snapshotMutex.RLock()
+	defer fake.snapshotMutex.RUnlock()
+	args := make([]FakeSuccessStoreSnapshotArgs, len(fake.snapshotArgsForCall))
+	copy(args, fake.snapshotArgsForCall)
+	return args
 }
 
 func (fake *FakeSuccessStore) SnapshotReturns(result1 map[string]map[string]time.DateTime, result2 error) {
@@ -430,9 +468,18 @@ func (fake *FakeSuccessStore) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *FakeSuccessStore) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *FakeSuccessStore) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}
