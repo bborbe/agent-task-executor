@@ -1112,11 +1112,11 @@ func (h *taskEventHandler) storeSpawnedJob(task lib.Task, jobName string) {
 	for k, v := range task.Frontmatter {
 		stored.Frontmatter[k] = v
 	}
+	now := h.currentDateTime.Now()
 	stored.Frontmatter["current_job"] = jobName
-	stored.Frontmatter["job_started_at"] = h.currentDateTime.Now().
-		UTC().
-		Format("2006-01-02T15:04:05Z07:00")
+	stored.Frontmatter["job_started_at"] = now.UTC().Format("2006-01-02T15:04:05Z07:00")
 	h.taskStore.Store(task.TaskIdentifier, stored)
+	h.taskStore.MarkSpawned(task.TaskIdentifier, now.Time())
 }
 
 // stampQueueEntry returns the task carrying a queued_at value, writing that
@@ -1317,6 +1317,9 @@ func (h *taskEventHandler) ReconcileOnce(ctx context.Context) error {
 	// window would drop the record before any cadence could fire. Re-run
 	// detection is unaffected — recordTaskRerun applies its own 1 h check.
 	h.taskStore.PruneSucceededBefore(
+		h.currentDateTime.Now().Time().Add(-successRecordRetention),
+	)
+	h.taskStore.PruneSpawnedBefore(
 		h.currentDateTime.Now().Time().Add(-successRecordRetention),
 	)
 	owned := h.ownedTasksNotingParkLanded(passCtx, snapshot)

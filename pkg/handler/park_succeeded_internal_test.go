@@ -75,6 +75,92 @@ func TestParkSucceededWithoutPhaseMoveDoesNotParkATaskThatNeverRan(t *testing.T)
 	}
 }
 
+// TestParkSucceededWithoutPhaseMoveParksWhenTheVaultLostTheSpawnMarker pins the
+// regression: the spawn notification's vault write can be lost during an outage,
+// leaving the fresh view with neither current_job nor job_started_at while the
+// local spawn record still says this executor spawned the task. Without the
+// local evidence the park was skipped and the task re-spawned on every pass.
+func TestParkSucceededWithoutPhaseMoveParksWhenTheVaultLostTheSpawnMarker(t *testing.T) {
+	h, publisher, task, now := parkFixture(t, "execution")
+	delete(task.Frontmatter, "current_job")
+	delete(task.Frontmatter, "job_started_at")
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+	h.taskStore.MarkSpawned(task.TaskIdentifier, now.Add(-longAgo))
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", now.Add(-longAgo))
+
+	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("parkSucceededWithoutPhaseMove = false; want true with local spawn evidence")
+	}
+	if got := len(publisher.parkedSucceeded); got != 1 {
+		t.Fatalf("park count = %d; want 1", got)
+	}
+}
+
+// The spawn record outlives the task entry the job watcher evicts on success:
+// handleSucceeded deletes the store entry seconds after completion, while the
+// park only runs past the 900 s write-back grace. With the view carrying no
+// marker and the task entry gone, the local spawn record must still park.
+func TestParkSucceededWithoutPhaseMoveParksAfterSuccessEviction(t *testing.T) {
+	h, publisher, task, now := parkFixture(t, "execution")
+	delete(task.Frontmatter, "current_job")
+	delete(task.Frontmatter, "job_started_at")
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+	h.taskStore.MarkSpawned(task.TaskIdentifier, now.Add(-longAgo))
+	// Simulate the job watcher's success eviction of the task entry.
+	h.taskStore.Delete(task.TaskIdentifier)
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", now.Add(-longAgo))
+
+	if !h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("parkSucceededWithoutPhaseMove = false; want true after the success eviction")
+	}
+	if got := len(publisher.parkedSucceeded); got != 1 {
+		t.Fatalf("park count = %d; want 1", got)
+	}
+}
+
+// storeSpawnedJob must record the local spawn record so the park guard sees a
+// run this executor started even after the task entry is evicted.
+func TestStoreSpawnedJobRecordsTheLocalSpawnRecord(t *testing.T) {
+	h, _, task, _ := parkFixture(t, "execution")
+	h.storeSpawnedJob(task, "job-1")
+
+	if !h.taskStore.WasSpawnedHere(task.TaskIdentifier) {
+		t.Fatal("WasSpawnedHere = false; want true after storeSpawnedJob")
+	}
+}
+
+// With neither on-disk nor in-memory evidence the task still never parks.
+func TestParkSucceededWithoutPhaseMoveDoesNotParkWithoutAnyRunEvidence(t *testing.T) {
+	h, publisher, task, now := parkFixture(t, "execution")
+	delete(task.Frontmatter, "current_job")
+	delete(task.Frontmatter, "job_started_at")
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+	h.taskStore.MarkSucceeded(task.TaskIdentifier, "execution", now.Add(-longAgo))
+
+	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("parkSucceededWithoutPhaseMove = true; want false with no run evidence")
+	}
+	if got := len(publisher.parkedSucceeded); got != 0 {
+		t.Fatalf("park count = %d; want 0", got)
+	}
+}
+
+// A handler built bare without a task store must return false rather than panic.
+func TestParkSucceededWithoutPhaseMoveDoesNotPanicWithoutATaskStore(t *testing.T) {
+	h, publisher, task, _ := parkFixture(t, "execution")
+	delete(task.Frontmatter, "current_job")
+	delete(task.Frontmatter, "job_started_at")
+	h.view = &fakeTaskView{tasks: map[lib.TaskIdentifier]lib.Task{task.TaskIdentifier: task}}
+	h.taskStore = nil
+
+	if h.parkSucceededWithoutPhaseMove(context.Background(), task) {
+		t.Fatal("parkSucceededWithoutPhaseMove = true; want false without a task store")
+	}
+	if got := len(publisher.parkedSucceeded); got != 0 {
+		t.Fatalf("park count = %d; want 0", got)
+	}
+}
+
 // parkCase is one row of the park's result-status matrix.
 type parkCase struct {
 	name         string

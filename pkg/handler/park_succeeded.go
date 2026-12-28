@@ -170,10 +170,13 @@ func (h *taskEventHandler) parkSucceededWithoutPhaseMove(
 	// never ran — another cluster's success, or one whose Job this cluster never
 	// recorded. Parking on the record alone writes human_review onto a task with
 	// no run behind it, and the assignee clear the human_review chokepoint
-	// applies then makes it unspawnable. Judged on the fresh view, not the
-	// caller's snapshot. Measured on bborbe/github-releaser-agent#44 @ 28a4415b:
+	// applies then makes it unspawnable. The evidence may come from either
+	// source: the fresh view, or the in-memory task store for a spawn this
+	// executor started whose spawn-notification write the vault lost during an
+	// outage. A task with neither on-disk nor in-memory evidence still never
+	// parks. Measured on bborbe/github-releaser-agent#44 @ 28a4415b:
 	// no current_job, no job_started_at, `## Parked / Reason: parked_succeeded`.
-	if !taskShowsPriorRun(current) {
+	if !h.priorRunRecorded(current) {
 		return false
 	}
 	now := h.currentDateTime.Now().Time()
@@ -250,6 +253,25 @@ func (h *taskEventHandler) parkSucceededWithoutPhaseMove(
 		return false
 	}
 	return h.publishPark(ctx, task, current, succeeded, elapsed, now, parkedAtCap)
+}
+
+// priorRunRecorded reports whether some Job ran this task. The fresh view is
+// the first source: the spawn notification writes current_job and
+// job_started_at to the vault. The local spawn record is the second: it
+// outlives the task entry the job watcher evicts on success, and it is the
+// evidence the 900 s park needs when the vault lost the spawn marker — the
+// eviction happens seconds after completion, while the park only runs past the
+// write-back grace. Without it the park is skipped, the task is re-spawned,
+// and the re-run repeats (bounded only by the trigger cap, if any) — measured
+// 2026-12-28 on task a5fd457d-aafe-59f1-9d5b-e3217fcf91a5.
+func (h *taskEventHandler) priorRunRecorded(current lib.Task) bool {
+	if taskShowsPriorRun(current) {
+		return true
+	}
+	if h.taskStore == nil {
+		return false
+	}
+	return h.taskStore.WasSpawnedHere(current.TaskIdentifier)
 }
 
 // publishPark publishes the park for a succeeded task still at its succeeded

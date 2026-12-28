@@ -37,6 +37,11 @@ type TaskStore struct {
 	mu        sync.RWMutex
 	tasks     map[lib.TaskIdentifier]lib.Task
 	succeeded map[lib.TaskIdentifier]SucceededJob
+	// spawned records that this executor created a Job for the task, and when.
+	// It is deliberately not cleared by Delete: the job watcher evicts the task
+	// entry on success, seconds after completion, while the succeeded-task park
+	// only runs after the write-back grace and still needs the evidence.
+	spawned map[lib.TaskIdentifier]time.Time
 	// parked records the last park published for a task: which success it was
 	// for, and when it went out. Keyed by the success's completion time because
 	// that is the only part a re-mark by the informer cannot change.
@@ -81,6 +86,7 @@ func NewTaskStore() *TaskStore {
 	return &TaskStore{
 		tasks:        make(map[lib.TaskIdentifier]lib.Task),
 		succeeded:    make(map[lib.TaskIdentifier]SucceededJob),
+		spawned:      make(map[lib.TaskIdentifier]time.Time),
 		parked:       make(map[lib.TaskIdentifier]parkRecord),
 		parkLanded:   make(map[lib.TaskIdentifier]map[int64]struct{}),
 		parkRefused:  make(map[lib.TaskIdentifier]time.Time),
@@ -262,6 +268,35 @@ func (s *TaskStore) PruneSucceededBefore(cutoff time.Time) {
 	for id, job := range s.succeeded {
 		if job.CompletedAt.Before(cutoff) {
 			delete(s.succeeded, id)
+		}
+	}
+}
+
+// MarkSpawned records that this executor created a Job for the task at at.
+// The record is not cleared by Delete, because the job watcher evicts the task
+// entry on success while the park still needs the spawn evidence after the grace.
+func (s *TaskStore) MarkSpawned(id lib.TaskIdentifier, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.spawned[id] = at
+}
+
+// WasSpawnedHere reports whether a spawn record exists for the task.
+func (s *TaskStore) WasSpawnedHere(id lib.TaskIdentifier) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.spawned[id]
+	return ok
+}
+
+// PruneSpawnedBefore drops spawn records whose time is before the cutoff,
+// bounding the map to the tasks whose park may still need the evidence.
+func (s *TaskStore) PruneSpawnedBefore(cutoff time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, at := range s.spawned {
+		if at.Before(cutoff) {
+			delete(s.spawned, id)
 		}
 	}
 }
