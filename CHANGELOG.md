@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.77.2
 
 - fix: **a succeeded task's park evidence now survives the job watcher's success eviction.** `TaskStore` records each spawn in a `spawned` map (`MarkSpawned`, `WasSpawnedHere`, `PruneSpawnedBefore`) that `Delete` does not clear, `storeSpawnedJob` stamps it and the reconcile pass prunes it with the success record; `parkSucceededWithoutPhaseMove` reads it instead of the evicted task entry, so a task whose vault record lost its spawn marker still parks past the 900 s write-back grace. Change set: `pkg/task_store.go`, `pkg/task_store_test.go`, `pkg/handler/task_event_handler.go`, `pkg/handler/park_succeeded.go`, `pkg/handler/park_succeeded_internal_test.go`, `CHANGELOG.md`.
 - fix: **a succeeded task whose vault record lost its spawn marker is parked instead of re-spawned forever.** `parkSucceededWithoutPhaseMove` now accepts the executor's in-memory `taskStore` entry (`current_job` or `job_started_at`, stamped by `storeSpawnedJob`) as prior-run evidence when the fresh vault view carries neither — a spawn-notification write lost during a vault outage no longer makes the run invisible, while a task with neither on-disk nor in-memory evidence still never parks. Change set: `pkg/handler/park_succeeded.go`, `pkg/handler/park_succeeded_internal_test.go`, `CHANGELOG.md`.
