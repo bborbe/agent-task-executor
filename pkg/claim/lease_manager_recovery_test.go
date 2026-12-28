@@ -70,7 +70,8 @@ var _ = Describe("LeaseManager lost-response recovery", func() {
 		fake.Close()
 	})
 
-	DescribeTable("renew, create and takeover read-back",
+	DescribeTable(
+		"renew, create and takeover read-back",
 		func(run func()) {
 			run()
 		},
@@ -240,66 +241,72 @@ var _ = Describe("LeaseManager lost-response recovery", func() {
 		// earlier pod of the cluster shares. An unchanged token means the acquire
 		// did not land: the old expired claim is still the one on the ref, so the
 		// write must not be reported as recovered and no Job may start on it.
-		Entry("row 10: a takeover answered 500 over this cluster's own expired claim is an error", func() {
-			fake.Seed("refs/"+recoveryKey, "SX", "self", "t-old", rfc3339(leaseTestT0))
-			clock.SetNow(leaseTestT0.Add(claim.TakeoverGrace))
-			fake.SetFault(faultPut(http.StatusInternalServerError, false))
-			mgr := newTestManager(
-				"self",
-				claim.NewClaimRefClient(fake.URL(), "", ""),
-				job,
-				clock,
-			)
-			before := snapshotClaims()
-			result, err := mgr.Takeover(ctx, recoveryKey, "t-r")
-			Expect(result).To(BeNil())
-			Expect(err).To(HaveOccurred())
-			Expect(mgr.HeldClaims()).To(BeEmpty())
-			stored, ok := fake.Ref("refs/" + recoveryKey)
-			Expect(ok).To(BeTrue())
-			Expect(stored.Sha).To(Equal("SX"))
-			expectClaimDelta(before, snapshotClaims(), map[string]float64{"error": 1})
-		}),
+		Entry(
+			"row 10: a takeover answered 500 over this cluster's own expired claim is an error",
+			func() {
+				fake.Seed("refs/"+recoveryKey, "SX", "self", "t-old", rfc3339(leaseTestT0))
+				clock.SetNow(leaseTestT0.Add(claim.TakeoverGrace))
+				fake.SetFault(faultPut(http.StatusInternalServerError, false))
+				mgr := newTestManager(
+					"self",
+					claim.NewClaimRefClient(fake.URL(), "", ""),
+					job,
+					clock,
+				)
+				before := snapshotClaims()
+				result, err := mgr.Takeover(ctx, recoveryKey, "t-r")
+				Expect(result).To(BeNil())
+				Expect(err).To(HaveOccurred())
+				Expect(mgr.HeldClaims()).To(BeEmpty())
+				stored, ok := fake.Ref("refs/" + recoveryKey)
+				Expect(ok).To(BeTrue())
+				Expect(stored.Sha).To(Equal("SX"))
+				expectClaimDelta(before, snapshotClaims(), map[string]float64{"error": 1})
+			},
+		),
 		// The same case for a create: the pre-read misses the claim (a stale
 		// listing), the write does not land, and the read-back finds this
 		// cluster's old expired claim. Its lease is past, so it cannot be the
 		// write this call just made.
-		Entry("row 11: a create answered 500 over this cluster's expired claim is an error", func() {
-			fake.Seed("refs/"+recoveryKey, "SX", "self", "t-old", rfc3339(leaseTestT0))
-			var mu sync.Mutex
-			gets := 0
-			fake.SetFault(func(request fakeRequest) *fakeFault {
-				if request.Method == http.MethodGet {
-					mu.Lock()
-					gets++
-					first := gets == 1
-					mu.Unlock()
-					if first {
-						return &fakeFault{Status: http.StatusOK, Body: "[]"}
+		Entry(
+			"row 11: a create answered 500 over this cluster's expired claim is an error",
+			func() {
+				fake.Seed("refs/"+recoveryKey, "SX", "self", "t-old", rfc3339(leaseTestT0))
+				var mu sync.Mutex
+				gets := 0
+				fake.SetFault(func(request fakeRequest) *fakeFault {
+					if request.Method == http.MethodGet {
+						mu.Lock()
+						gets++
+						first := gets == 1
+						mu.Unlock()
+						if first {
+							return &fakeFault{Status: http.StatusOK, Body: "[]"}
+						}
+						return nil
+					}
+					if request.Method == http.MethodPut {
+						return &fakeFault{Status: http.StatusInternalServerError}
 					}
 					return nil
-				}
-				if request.Method == http.MethodPut {
-					return &fakeFault{Status: http.StatusInternalServerError}
-				}
-				return nil
-			})
-			mgr := newTestManager(
-				"self",
-				claim.NewClaimRefClient(fake.URL(), "", ""),
-				job,
-				clock,
-			)
-			before := snapshotClaims()
-			held, err := mgr.Claim(ctx, recoveryKey, "t-r")
-			Expect(held).To(BeNil())
-			Expect(err).To(HaveOccurred())
-			Expect(stderrors.Is(err, claim.ErrLeaseConflict)).To(BeFalse())
-			Expect(mgr.HeldClaims()).To(BeEmpty())
-			stored, ok := fake.Ref("refs/" + recoveryKey)
-			Expect(ok).To(BeTrue())
-			Expect(stored.Sha).To(Equal("SX"))
-			expectClaimDelta(before, snapshotClaims(), map[string]float64{"error": 1})
-		}),
+				})
+				mgr := newTestManager(
+					"self",
+					claim.NewClaimRefClient(fake.URL(), "", ""),
+					job,
+					clock,
+				)
+				before := snapshotClaims()
+				held, err := mgr.Claim(ctx, recoveryKey, "t-r")
+				Expect(held).To(BeNil())
+				Expect(err).To(HaveOccurred())
+				Expect(stderrors.Is(err, claim.ErrLeaseConflict)).To(BeFalse())
+				Expect(mgr.HeldClaims()).To(BeEmpty())
+				stored, ok := fake.Ref("refs/" + recoveryKey)
+				Expect(ok).To(BeTrue())
+				Expect(stored.Sha).To(Equal("SX"))
+				expectClaimDelta(before, snapshotClaims(), map[string]float64{"error": 1})
+			},
+		),
 	)
 })
