@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.77.3
 
 - fix: **a task that advanced past `planning` starts its next job instead of looping on its lock.** `finishLockTake` compares the take's remote phase with `taskPhase(task)` — the phase of the view the spawn was decided on — instead of `spawnPhase(task)`, which reads `trigger_scope`, the phase the previous Job was started for; a task whose file phase moved to `execution` or `ai_review` while `trigger_scope` stayed `planning:<ref>` was refused with `event=lock_phase_moved` on every reconcile pass. A phase that really changed between the decision and the take is still refused. Change set: `pkg/handler/lock_wiring.go`, `pkg/handler/lock_spawn_test.go`, `CHANGELOG.md`.
 
