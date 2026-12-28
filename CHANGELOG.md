@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **a task that advanced past `planning` starts its next job instead of looping on its lock.** `finishLockTake` compares the take's remote phase with `taskPhase(task)` — the phase of the view the spawn was decided on — instead of `spawnPhase(task)`, which reads `trigger_scope`, the phase the previous Job was started for; a task whose file phase moved to `execution` or `ai_review` while `trigger_scope` stayed `planning:<ref>` was refused with `event=lock_phase_moved` on every reconcile pass. A phase that really changed between the decision and the take is still refused. Change set: `pkg/handler/lock_wiring.go`, `pkg/handler/lock_spawn_test.go`, `CHANGELOG.md`.
+
 ## v0.77.2
 
 - fix: **a succeeded task's park evidence now survives the job watcher's success eviction.** `TaskStore` records each spawn in a `spawned` map (`MarkSpawned`, `WasSpawnedHere`, `PruneSpawnedBefore`) that `Delete` does not clear, `storeSpawnedJob` stamps it and the reconcile pass prunes it with the success record; `parkSucceededWithoutPhaseMove` reads it instead of the evicted task entry, so a task whose vault record lost its spawn marker still parks past the 900 s write-back grace. Change set: `pkg/task_store.go`, `pkg/task_store_test.go`, `pkg/handler/task_event_handler.go`, `pkg/handler/park_succeeded.go`, `pkg/handler/park_succeeded_internal_test.go`, `CHANGELOG.md`.

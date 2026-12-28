@@ -607,7 +607,7 @@ var _ = Describe("Lock spawn", func() {
 			expectBoundedFreshRelease(lh, lh.manager.lastTakeLockID())
 		})
 
-		It("Lock: take phase different from spawnPhase refuses the Job and releases once", func() {
+		It("Lock: take phase different from the task phase refuses the Job and releases once", func() {
 			lh := newLockHarness(nil)
 			lh.manager.takeHook = func(
 				_ context.Context,
@@ -625,6 +625,66 @@ var _ = Describe("Lock spawn", func() {
 			before := lockMetric("phase_moved")
 			_ = captureLockLog(func() {
 				Expect(lh.consume(lockTask("lock-task-4"))).To(Succeed())
+				Eventually(func() float64 {
+					return lockMetric("phase_moved") - before
+				}).Should(Equal(float64(1)))
+			})
+			Expect(lh.spawner.spawnCount()).To(Equal(0))
+			expectBoundedFreshRelease(lh, lh.manager.lastTakeLockID())
+		})
+
+		DescribeTable("Lock: a task whose file phase moved past trigger_scope starts its Job",
+			func(phase string) {
+				lh := newLockHarness(nil)
+				lh.manager.takeHook = func(
+					_ context.Context,
+					taskID string,
+					l lock.Lock,
+				) (*lock.HeldLock, error) {
+					return &lock.HeldLock{
+						TaskID: taskID, LockID: l.ID, ValidUntil: l.ValidUntil,
+						JobName: l.Job, TakeStatus: "in_progress", TakePhase: phase,
+					}, nil
+				}
+				lh.start()
+				defer lh.stop()
+
+				task := lockTask("lock-task-phase-" + phase)
+				task.Frontmatter["phase"] = phase
+				task.Frontmatter["trigger_scope"] = "planning:abc12345"
+				task.Frontmatter["ref"] = "abc12345deadbeef"
+				before := lockMetric("phase_moved")
+				Expect(lh.consume(task)).To(Succeed())
+				Eventually(lh.spawner.spawnCount).Should(Equal(1))
+				Expect(lockMetric("phase_moved") - before).To(Equal(float64(0)))
+				Expect(lh.spawner.spawnCall(0).lock.TakePhase).To(Equal(phase))
+			},
+			Entry("ai_review", "ai_review"),
+			Entry("execution", "execution"),
+		)
+
+		It("Lock: a phase changed between the decision and the take still refuses the Job", func() {
+			lh := newLockHarness(nil)
+			lh.manager.takeHook = func(
+				_ context.Context,
+				taskID string,
+				l lock.Lock,
+			) (*lock.HeldLock, error) {
+				return &lock.HeldLock{
+					TaskID: taskID, LockID: l.ID, ValidUntil: l.ValidUntil,
+					JobName: l.Job, TakeStatus: "in_progress", TakePhase: "ai_review",
+				}, nil
+			}
+			lh.start()
+			defer lh.stop()
+
+			task := lockTask("lock-task-phase-changed")
+			task.Frontmatter["phase"] = "execution"
+			task.Frontmatter["trigger_scope"] = "execution:abc12345"
+			task.Frontmatter["ref"] = "abc12345deadbeef"
+			before := lockMetric("phase_moved")
+			_ = captureLockLog(func() {
+				Expect(lh.consume(task)).To(Succeed())
 				Eventually(func() float64 {
 					return lockMetric("phase_moved") - before
 				}).Should(Equal(float64(1)))
