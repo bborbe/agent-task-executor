@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.78.0
 
 - feat: **the executor's spawn and job-end counters carry the `assignee` label.** `agent_executor_jobs_spawned_total` now has labels `namespace`, `assignee` (the resolved Config's `assignee`) and `executor_job_end_handled_total` has labels `result`, `assignee` (the Job's `agent.benjamin-borbe.de/assignee` label, empty when absent); both `init()` seeds register the new label set with the sentinel assignee `unresolved`. Change set: `pkg/metrics/metrics.go`, `pkg/metrics/metrics_test.go`, `pkg/handler/finish_spawn.go`, `pkg/handler/task_event_handler_test.go`, `pkg/job_watcher.go`, `pkg/job_watcher_assignee_label_test.go`, `docs/executor-metrics-contract.md`, `CHANGELOG.md`.
 
