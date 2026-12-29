@@ -1,8 +1,10 @@
 ---
-status: prompted
+status: completed
 approved: "2026-12-29T03:12:32Z"
 generating: "2026-12-29T03:16:21Z"
 prompted: "2026-12-29T03:34:10Z"
+verifying: "2026-12-29T04:03:01Z"
+completed: "2026-12-29T04:03:08Z"
 branch: dark-factory/executor-metrics-assignee-label
 task: b8b2afa1-88a4-5af2-b69e-d9b2fb913a75
 ---
