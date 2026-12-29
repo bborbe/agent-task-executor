@@ -66,19 +66,22 @@ var _ = Describe("LeaseManager takeover", func() {
 	// clusters still run the old ones. Both sides take the lease_until the
 	// holder wrote, never a duration derived from the taker's own constants, so
 	// a claim is takeable only after the holder's lease plus the taker's grace.
-	It("takes over an old-constant holder's 300 s lease only after its lease_until + grace", func() {
-		oldLeaseUntil := leaseTestT0.Add(300 * libtime.Second)
-		fake.Seed("refs/"+takeoverKey, "SX", "other", "t-old", rfc3339(oldLeaseUntil))
+	It(
+		"takes over an old-constant holder's 300 s lease only after its lease_until + grace",
+		func() {
+			oldLeaseUntil := leaseTestT0.Add(300 * libtime.Second)
+			fake.Seed("refs/"+takeoverKey, "SX", "other", "t-old", rfc3339(oldLeaseUntil))
 
-		clock.SetNow(oldLeaseUntil.Add(claim.TakeoverGrace - libtime.Second))
-		_, err := manager.Takeover(ctx, takeoverKey, "t-new")
-		Expect(stderrors.Is(err, claim.ErrLeaseNotExpired)).To(BeTrue())
+			clock.SetNow(oldLeaseUntil.Add(claim.TakeoverGrace - libtime.Second))
+			_, err := manager.Takeover(ctx, takeoverKey, "t-new")
+			Expect(stderrors.Is(err, claim.ErrLeaseNotExpired)).To(BeTrue())
 
-		clock.SetNow(oldLeaseUntil.Add(claim.TakeoverGrace))
-		result, err := manager.Takeover(ctx, takeoverKey, "t-new")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(result.TaskID).To(Equal("t-new"))
-	})
+			clock.SetNow(oldLeaseUntil.Add(claim.TakeoverGrace))
+			result, err := manager.Takeover(ctx, takeoverKey, "t-new")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.TaskID).To(Equal("t-new"))
+		},
+	)
 
 	It("respects a new-constant holder's lease_until instead of its own 300 s", func() {
 		// The holder's lease_until is the new 1200 s. A taker whose own constants
@@ -103,13 +106,16 @@ var _ = Describe("LeaseManager takeover", func() {
 		Expect(result.TaskID).To(Equal("t-new"))
 	})
 
-	It("leaves at least 100 s between the new fence point and an old-constant taker's grace", func() {
-		fencePoint := claim.LeaseDuration - claim.FenceMargin - claim.FenceLead
-		oldTakerEarliest := claim.LeaseDuration + 30*libtime.Second
-		Expect(int(oldTakerEarliest - fencePoint)).To(
-			BeNumerically(">=", int(100*libtime.Second)),
-		)
-	})
+	It(
+		"leaves at least 100 s between the new fence point and an old-constant taker's grace",
+		func() {
+			fencePoint := claim.LeaseDuration - claim.FenceMargin - claim.FenceLead
+			oldTakerEarliest := claim.LeaseDuration + 30*libtime.Second
+			Expect(int(oldTakerEarliest - fencePoint)).To(
+				BeNumerically(">=", int(100*libtime.Second)),
+			)
+		},
+	)
 
 	It("lets exactly one of two concurrent takeovers win", func() {
 		fake.Seed("refs/"+takeoverKey, "SX", "other", "t-old", rfc3339(leaseTestT0))

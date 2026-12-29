@@ -275,6 +275,37 @@ var _ = Describe("TaskEventHandler", func() {
 			Expect(config.Image).To(Equal("my-image:latest"))
 		})
 
+		It("labels the spawn counter with the resolved namespace and config assignee", func() {
+			fakeSpawner.IsJobActiveReturns(false, nil)
+			fakeSpawner.SpawnJobReturns("sentry-analyzer-job-1", nil)
+			fakeResolver.ResolveReturns(
+				pkg.AgentConfiguration{
+					Assignee: "sentry-analyzer-agent",
+					Image:    "my-image:latest",
+				},
+				nil,
+			)
+			task := lib.Task{
+				TaskIdentifier: lib.TaskIdentifier("test-task-uuid-1234"),
+				Frontmatter: lib.TaskFrontmatter{
+					"status":   "in_progress",
+					"phase":    string(domain.TaskPhaseAIReview),
+					"assignee": "sentry-analyzer-agent",
+					"stage":    "prod",
+				},
+			}
+
+			before := testutil.ToFloat64(
+				metrics.JobsSpawnedTotal.WithLabelValues("dev", "sentry-analyzer-agent"),
+			)
+			err := h.ConsumeMessage(ctx, buildMsg(task))
+			Expect(err).To(BeNil())
+			Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
+			Expect(testutil.ToFloat64(
+				metrics.JobsSpawnedTotal.WithLabelValues("dev", "sentry-analyzer-agent"),
+			)).To(Equal(before + 1))
+		})
+
 		It("returns error when the active-Job lookup fails", func() {
 			fakeSpawner.ListActiveJobsReturns(nil, errors.Errorf(ctx, "k8s unavailable"))
 			task := lib.Task{

@@ -607,31 +607,34 @@ var _ = Describe("Lock spawn", func() {
 			expectBoundedFreshRelease(lh, lh.manager.lastTakeLockID())
 		})
 
-		It("Lock: take phase different from the task phase refuses the Job and releases once", func() {
-			lh := newLockHarness(nil)
-			lh.manager.takeHook = func(
-				_ context.Context,
-				taskID string,
-				l lock.Lock,
-			) (*lock.HeldLock, error) {
-				return &lock.HeldLock{
-					TaskID: taskID, LockID: l.ID, ValidUntil: l.ValidUntil,
-					JobName: l.Job, TakeStatus: "in_progress", TakePhase: "planning",
-				}, nil
-			}
-			lh.start()
-			defer lh.stop()
+		It(
+			"Lock: take phase different from the task phase refuses the Job and releases once",
+			func() {
+				lh := newLockHarness(nil)
+				lh.manager.takeHook = func(
+					_ context.Context,
+					taskID string,
+					l lock.Lock,
+				) (*lock.HeldLock, error) {
+					return &lock.HeldLock{
+						TaskID: taskID, LockID: l.ID, ValidUntil: l.ValidUntil,
+						JobName: l.Job, TakeStatus: "in_progress", TakePhase: "planning",
+					}, nil
+				}
+				lh.start()
+				defer lh.stop()
 
-			before := lockMetric("phase_moved")
-			_ = captureLockLog(func() {
-				Expect(lh.consume(lockTask("lock-task-4"))).To(Succeed())
-				Eventually(func() float64 {
-					return lockMetric("phase_moved") - before
-				}).Should(Equal(float64(1)))
-			})
-			Expect(lh.spawner.spawnCount()).To(Equal(0))
-			expectBoundedFreshRelease(lh, lh.manager.lastTakeLockID())
-		})
+				before := lockMetric("phase_moved")
+				_ = captureLockLog(func() {
+					Expect(lh.consume(lockTask("lock-task-4"))).To(Succeed())
+					Eventually(func() float64 {
+						return lockMetric("phase_moved") - before
+					}).Should(Equal(float64(1)))
+				})
+				Expect(lh.spawner.spawnCount()).To(Equal(0))
+				expectBoundedFreshRelease(lh, lh.manager.lastTakeLockID())
+			},
+		)
 
 		DescribeTable("Lock: a task whose file phase moved past trigger_scope starts its Job",
 			func(phase string) {

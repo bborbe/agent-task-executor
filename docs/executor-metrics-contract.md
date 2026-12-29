@@ -1,8 +1,10 @@
 # Executor metrics contract
 
-Two contracts live here: `executor_config_accepted`, the right-hand half of the
-cross-repo `unreachable-phase` join, and `executor_spawn_claim_total`, the
-spawn-claim decision. Each section is independent.
+Three contracts live here: `executor_config_accepted`, the right-hand half of
+the cross-repo `unreachable-phase` join; `executor_spawn_claim_total`, the
+spawn-claim decision; and the executor job counters (`agent_executor_jobs_spawned_total`
+and `executor_job_end_handled_total`), which carry the `assignee` label. Each
+section is independent.
 
 ## `executor_config_accepted`
 
@@ -132,8 +134,9 @@ series. The counter carries only `result`; it never labels the pairs.
 
 ## Cardinality
 
-Cardinality is bounded by Configs × trigger phases × task types. No task id,
-assignee, Config name or namespace is ever a label value. The `vault` label is
+Cardinality is bounded by Configs × trigger phases × task types. For
+`executor_config_accepted`, no task id, assignee, Config name or namespace is
+ever a label value. The `vault` label is
 the one per-instance dimension, and its cardinality is the number of executor
 deployments, not the number of tasks.
 
@@ -204,5 +207,67 @@ can ever move, which reads as evidence a branch exists when it does not.
 
 ### Cardinality
 
-Fourteen pairs, fixed at compile time. No task id, claim key, assignee, repo or
-cluster is ever a label value — the same rule `executor_claim_total` carries.
+Fourteen pairs, fixed at compile time. For `executor_spawn_claim_total`, no task
+id, claim key, assignee, repo or cluster is ever a label value — the same rule
+`executor_claim_total` carries.
+
+## Executor job counters: assignee label
+
+The executor's spawn counter and its finished-Job handling counter both carry an
+`assignee` label, so the per-agent view available on
+`agent_executor_deferred_concurrency_cap_total` is also available on spawns and
+failures.
+
+### Shape
+
+| Metric | Labels (declaration order) | Value sources |
+|---|---|---|
+| `agent_executor_jobs_spawned_total` | `namespace`, `assignee` | `namespace` is the resolved job namespace (`ResolveJobNamespace`); `assignee` is the resolved Config's `assignee` |
+| `executor_job_end_handled_total` | `result`, `assignee` | `result` is one of `succeeded`, `failed`, `retry`, `dropped`; `assignee` is the Job's `agent.benjamin-borbe.de/assignee` label value |
+
+The label names and their order are frozen: `agent_executor_jobs_spawned_total`
+carries `namespace`, `assignee`; `executor_job_end_handled_total` carries
+`result`, `assignee`.
+
+### Empty assignee
+
+A Job that carries no `agent.benjamin-borbe.de/assignee` label yields
+`assignee=""` and the increment is still counted — no panic, no skip. A spawn
+whose resolved Config has an empty `assignee` likewise counts under
+`assignee=""`. The empty series is the signal that the Job predates the label or
+that the Config has no assignee.
+
+### Seeding
+
+Both families are registered in `init()` before the first event, so a missing
+series means the metric is no longer exported, not "nothing happened yet".
+
+- `agent_executor_jobs_spawned_total` is seeded once with
+  `namespace="unresolved"` and `assignee="unresolved"`.
+- `executor_job_end_handled_total` is seeded once per outcome (`succeeded`,
+  `failed`, `retry`, `dropped`), each with `assignee="unresolved"`.
+
+The `unresolved` sentinel is the one bounded value on each dimension; the real
+namespace and assignee vocabularies come from runtime Configs and cannot be
+enumerated at init time.
+
+### Additive labels
+
+The `assignee` label is additive. Existing queries that aggregate without naming
+`assignee` — for example
+`sum by (cluster) (increase(agent_executor_jobs_spawned_total[1h]))` — keep
+working because a selector without the label matches every value. Alerts that
+match a bare series now evaluate per assignee.
+
+### Cardinality and trust
+
+The `assignee` value is passed through verbatim. Its cardinality is bounded by
+the number of configured agent assignees, and no task identifier is a label
+value.
+
+### Scope of the other cardinality rules
+
+The statements that "no assignee is ever a label value" in the
+`executor_config_accepted` and `executor_spawn_claim_total` sections are scoped
+to those two metrics only. The two job counters documented here do carry
+`assignee`, bounded by the configured agent assignees.

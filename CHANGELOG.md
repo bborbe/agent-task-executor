@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **the executor's spawn and job-end counters carry the `assignee` label.** `agent_executor_jobs_spawned_total` now has labels `namespace`, `assignee` (the resolved Config's `assignee`) and `executor_job_end_handled_total` has labels `result`, `assignee` (the Job's `agent.benjamin-borbe.de/assignee` label, empty when absent); both `init()` seeds register the new label set with the sentinel assignee `unresolved`. Change set: `pkg/metrics/metrics.go`, `pkg/metrics/metrics_test.go`, `pkg/handler/finish_spawn.go`, `pkg/handler/task_event_handler_test.go`, `pkg/job_watcher.go`, `pkg/job_watcher_assignee_label_test.go`, `docs/executor-metrics-contract.md`, `CHANGELOG.md`.
+
 ## v0.77.3
 
 - fix: **a task that advanced past `planning` starts its next job instead of looping on its lock.** `finishLockTake` compares the take's remote phase with `taskPhase(task)` — the phase of the view the spawn was decided on — instead of `spawnPhase(task)`, which reads `trigger_scope`, the phase the previous Job was started for; a task whose file phase moved to `execution` or `ai_review` while `trigger_scope` stayed `planning:<ref>` was refused with `event=lock_phase_moved` on every reconcile pass. A phase that really changed between the decision and the take is still refused. Change set: `pkg/handler/lock_wiring.go`, `pkg/handler/lock_spawn_test.go`, `CHANGELOG.md`.
