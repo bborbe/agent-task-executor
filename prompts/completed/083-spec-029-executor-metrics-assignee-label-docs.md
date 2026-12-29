@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [029-executor-metrics-assignee-label]
+summary: Documented the assignee label sets, value sources, empty-assignee rule, init seeding, additive behavior, cardinality, and scoped cardinality statements in docs/executor-metrics-contract.md, and extended the existing Unreleased CHANGELOG bullet's change set with the contract doc.
+execution_id: b8b2afa1-88a4-5af2-b69e-d9b2fb913a75-exec-083-spec-029-executor-metrics-assignee-label-docs
+dark-factory-version: dev
 created: "2026-12-29T03:21:07Z"
 queued: "2026-12-29T03:53:20Z"
+started: "2026-12-29T03:59:17Z"
+completed: "2026-12-29T04:03:01Z"
 branch: dark-factory/executor-metrics-assignee-label
 task: b8b2afa1-88a4-5af2-b69e-d9b2fb913a75
 ---
