@@ -188,8 +188,9 @@ const (
 )
 
 const (
-	jobWatcherResyncPeriod = 5 * time.Minute
-	jobWatcherTaskIDLabel  = "agent.benjamin-borbe.de/task-id"
+	jobWatcherResyncPeriod  = 5 * time.Minute
+	jobWatcherTaskIDLabel   = "agent.benjamin-borbe.de/task-id"
+	jobWatcherAssigneeLabel = "agent.benjamin-borbe.de/assignee"
 )
 
 // jobWatcherNamespaceReresolveInterval is how often the watched namespace set
@@ -659,7 +660,11 @@ func (w *jobWatcher) IsJobEndPending(namespace libk8s.Namespace, name string) bo
 // GetJob reads the Job from the API server. A missing Job returns the Kubernetes
 // NotFound error unchanged, so the caller can tell "really gone" from a failed
 // read.
-func (w *jobWatcher) GetJob(ctx context.Context, namespace libk8s.Namespace, name string) (*batchv1.Job, error) {
+func (w *jobWatcher) GetJob(
+	ctx context.Context,
+	namespace libk8s.Namespace,
+	name string,
+) (*batchv1.Job, error) {
 	return w.kubeClient.BatchV1().Jobs(namespace.String()).Get(ctx, name, metav1.GetOptions{})
 }
 
@@ -682,20 +687,24 @@ func (w *jobWatcher) runJobEndWorker(ctx context.Context) error {
 		switch outcome {
 		case jobEndCompleted:
 			if result := jobEndResult(job); result != "" {
-				metrics.JobEndHandledTotal.WithLabelValues(result).Inc()
+				metrics.JobEndHandledTotal.WithLabelValues(result, jobEndAssignee(job)).Inc()
 			}
 		case jobEndRetrying:
 			glog.Warningf(
 				"job-end handling for %s/%s failed, retrying: %v",
 				key.Namespace, key.Name, err,
 			)
-			metrics.JobEndHandledTotal.WithLabelValues(metrics.JobEndResultRetry).Inc()
+			metrics.JobEndHandledTotal.WithLabelValues(
+				metrics.JobEndResultRetry, jobEndAssignee(job),
+			).Inc()
 		case jobEndDropped:
 			glog.Errorf(
 				"job-end handling for %s/%s failed and the retry window (%s) is spent, dropped: %v",
 				key.Namespace, key.Name, jobEndRetryWindow, err,
 			)
-			metrics.JobEndHandledTotal.WithLabelValues(metrics.JobEndResultDropped).Inc()
+			metrics.JobEndHandledTotal.WithLabelValues(
+				metrics.JobEndResultDropped, jobEndAssignee(job),
+			).Inc()
 		case jobEndForgotten:
 			glog.V(2).Infof(
 				"job-end handling for %s/%s finished after the Job was deleted",
@@ -716,6 +725,12 @@ func jobEndResult(job *batchv1.Job) string {
 	default:
 		return ""
 	}
+}
+
+// jobEndAssignee returns the Job's agent assignee label value, or "" when the
+// Job carries no assignee label (an older or foreign Job).
+func jobEndAssignee(job *batchv1.Job) string {
+	return job.Labels[jobWatcherAssigneeLabel]
 }
 
 // jobEndCompletedAt returns when the Job ended: its CompletionTime, else the

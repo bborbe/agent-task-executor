@@ -50,7 +50,7 @@ func (h *taskEventHandler) finishSpawn(
 		task.TaskIdentifier, task.Frontmatter.Assignee(), config.Image, sessionID, jobName,
 	)
 	metrics.TaskEventsTotal.WithLabelValues("spawned").Inc()
-	metrics.JobsSpawnedTotal.WithLabelValues(h.spawnedNamespace(ctx, config)).Inc()
+	metrics.JobsSpawnedTotal.WithLabelValues(h.spawnedNamespace(ctx, config), config.Assignee).Inc()
 	h.recordTaskRerun(task, spawnAt)
 	h.recordRedriveSpawn(task)
 	return nil

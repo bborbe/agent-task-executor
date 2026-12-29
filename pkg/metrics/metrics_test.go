@@ -341,7 +341,109 @@ var _ = Describe("Metrics", func() {
 			gatherLabels(mfs, "executor_redrive_capped_total", "phase"),
 		).To(ContainElement("probe-phase"))
 	})
+
+	It("labels the spawn and job-end counters with assignee", func() {
+		metrics.JobsSpawnedTotal.WithLabelValues("probe-ns", "probe-assignee").Inc()
+		metrics.JobEndHandledTotal.WithLabelValues(
+			metrics.JobEndResultSucceeded, "probe-assignee",
+		).Inc()
+
+		mfs, err := prometheus.DefaultGatherer.Gather()
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(sampleLabelNames(mfs, "agent_executor_jobs_spawned_total", map[string]string{
+			"namespace": "probe-ns",
+			"assignee":  "probe-assignee",
+		})).To(ConsistOf("namespace", "assignee"))
+
+		Expect(sampleLabelNames(mfs, "executor_job_end_handled_total", map[string]string{
+			"result":   metrics.JobEndResultSucceeded,
+			"assignee": "probe-assignee",
+		})).To(ConsistOf("result", "assignee"))
+
+		for _, mf := range mfs {
+			if mf.GetName() != "agent_executor_task_events_total" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				names := make([]string, 0, len(m.GetLabel()))
+				for _, lp := range m.GetLabel() {
+					names = append(names, lp.GetName())
+				}
+				Expect(names).To(ConsistOf("result"))
+			}
+		}
+	})
+
+	It("seeds the spawn and job-end counter families with the unresolved assignee", func() {
+		mfs, err := prometheus.DefaultGatherer.Gather()
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(sampleLabelNames(mfs, "agent_executor_jobs_spawned_total", map[string]string{
+			"namespace": "unresolved",
+			"assignee":  "unresolved",
+		})).To(ConsistOf("namespace", "assignee"))
+		Expect(testutil.ToFloat64(
+			metrics.JobsSpawnedTotal.WithLabelValues("unresolved", "unresolved"),
+		)).To(Equal(float64(0)))
+
+		for _, outcome := range []string{
+			metrics.JobEndResultSucceeded,
+			metrics.JobEndResultFailed,
+			metrics.JobEndResultRetry,
+			metrics.JobEndResultDropped,
+		} {
+			Expect(sampleLabelNames(mfs, "executor_job_end_handled_total", map[string]string{
+				"result":   outcome,
+				"assignee": "unresolved",
+			})).To(ConsistOf("result", "assignee"), "result=%s", outcome)
+			Expect(testutil.ToFloat64(
+				metrics.JobEndHandledTotal.WithLabelValues(outcome, "unresolved"),
+			)).To(Equal(float64(0)), "result=%s", outcome)
+		}
+	})
 })
+
+// sampleLabelNames returns the label names of the sample in metricName whose
+// labels match every entry in want, or nil when no such sample exists.
+func sampleLabelNames(
+	mfs []*dto.MetricFamily,
+	metricName string,
+	want map[string]string,
+) []string {
+	for _, mf := range mfs {
+		if mf.GetName() != metricName {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			if !sampleLabelsMatch(m, want) {
+				continue
+			}
+			names := make([]string, 0, len(m.GetLabel()))
+			for _, lp := range m.GetLabel() {
+				names = append(names, lp.GetName())
+			}
+			return names
+		}
+	}
+	return nil
+}
+
+func sampleLabelsMatch(m *dto.Metric, want map[string]string) bool {
+	for name, value := range want {
+		matched := false
+		for _, lp := range m.GetLabel() {
+			if lp.GetName() == name && lp.GetValue() == value {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
 
 func gatherLabels(mfs []*dto.MetricFamily, metricName string, labelName string) []string {
 	for _, mf := range mfs {
