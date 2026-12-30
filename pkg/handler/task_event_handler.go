@@ -1799,6 +1799,14 @@ func (h *taskEventHandler) reconcileTask(
 	if IsTerminal(*phase) {
 		return h.refuseReconcile(task, metrics.ReconcileRefusedGateTerminalPhase)
 	}
+	// A task waiting for a person is never restored or re-driven: its latest
+	// saved result is needs_input and no operator re-delegation has changed it
+	// since. The gate sits before the parked-assignee restore branch so the
+	// floor cannot write the routing value back onto it and re-spawn it every
+	// grace period. See waitingForNeedsInput.
+	if waitingForNeedsInput(task) {
+		return h.refuseReconcile(task, metrics.ReconcileRefusedGateNeedsInput)
+	}
 	// A parked task (empty routing value) is eligible when its declared
 	// task_type resolved to a Config on this floor-only path. resolveConfig
 	// returns no Config for an empty assignee, so a non-nil config here means

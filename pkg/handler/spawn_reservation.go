@@ -232,6 +232,22 @@ func (h *taskEventHandler) reserveSpawnSlot(
 		return false, spawnOutcomeSuppressed, nil
 	}
 
+	// A task waiting for a person is not started again: its latest saved result
+	// is needs_input and no operator re-delegation has changed it since. This
+	// sits on every spawn path (Kafka event, reconcile, deferred respawn) and
+	// before the park matrix, whose needs_input row assumes the cleared assignee
+	// alone stops the spawn. See waitingForNeedsInput.
+	if waitingForNeedsInput(task) {
+		glog.V(2).Infof(
+			"event=skip_needs_input task=%s phase=%s trigger_count=%d",
+			task.TaskIdentifier,
+			taskPhase(task),
+			task.Frontmatter.TriggerCount(),
+		)
+		metrics.TaskEventsTotal.WithLabelValues("skipped_needs_input").Inc()
+		return false, spawnOutcomeSuppressed, nil
+	}
+
 	// Suppress inside the write-back grace, park past it — one clock, one call.
 	if h.suppressOrPark(ctx, task) {
 		return false, spawnOutcomeSuppressed, nil

@@ -1317,6 +1317,85 @@ var _ = Describe("TaskEventHandler reconcile loop", func() {
 		Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(0))
 	})
 
+	// A task whose latest saved result is needs_input waits for a person. The
+	// deliverer clears the assignee on needs_input so the task surfaces in the
+	// operator inbox, and the spawn funnel assumes that clear stops the spawn
+	// ("the deliverer has already cleared the assignee, so the spawn funnel skips
+	// the task"). The reconcile floor's parked-assignee restore put the routing
+	// value back and the task re-spawned after its 900 s grace — measured
+	// 2026-12-30 on 18dc2cb8, 1d6550ad and ee1c7f07, each burning 3 to 5 Jobs at
+	// ~15 minute gaps.
+	Describe("needs_input waits for a person", func() {
+		It("does not restore a parked task whose latest result is needs_input", func() {
+			fakeResolver.ResolveByTaskTypeReturns(restoreConfig, nil)
+			task := parkedTask(domain.TaskPhaseExecution, "github-update-go")
+			task.Frontmatter["last_result_status"] = string(lib.AgentStatusNeedsInput)
+			task.Frontmatter["trigger_count"] = 2
+			fakeView.SnapshotReturns([]lib.Task{task})
+
+			before := testutil.ToFloat64(
+				metrics.ReconcileRefusedTotal.WithLabelValues("needs_input"),
+			)
+			Expect(h.ReconcileOnce(ctx)).To(Succeed())
+			Expect(fakeResultPublisher.PublishRestoreAssigneeCallCount()).To(Equal(0))
+			Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(0))
+			Expect(testutil.ToFloat64(
+				metrics.ReconcileRefusedTotal.WithLabelValues("needs_input"),
+			)).To(Equal(before + 1))
+		})
+
+		It("does not re-drive a named-assignee task whose latest result is needs_input", func() {
+			// An agent build whose needs_input payload still carries the named
+			// assignee leaves the controller's ownership guard keeping the on-disk
+			// name, and the floor re-drove that task after the grace.
+			task := eligibleTask(domain.TaskPhaseExecution)
+			task.Frontmatter["last_result_status"] = string(lib.AgentStatusNeedsInput)
+			task.Frontmatter["trigger_count"] = 2
+			fakeView.SnapshotReturns([]lib.Task{task})
+
+			Expect(h.ReconcileOnce(ctx)).To(Succeed())
+			Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(0))
+		})
+
+		It("starts a needs_input task again after an operator re-delegation", func() {
+			// A person re-delegates by writing the assignee back; the controller
+			// scanner reads the empty -> named transition as an operator
+			// re-delegation and resets trigger_count to 0. That reset is the change
+			// signal: the task may start again.
+			task := eligibleTask(domain.TaskPhaseExecution)
+			task.Frontmatter["last_result_status"] = string(lib.AgentStatusNeedsInput)
+			task.Frontmatter["trigger_count"] = 0
+			fakeView.SnapshotReturns([]lib.Task{task})
+
+			Expect(h.ReconcileOnce(ctx)).To(Succeed())
+			Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
+		})
+
+		It("still re-drives a task whose latest result is failed", func() {
+			// SC2 regression: a saved failed result is a transient failure the
+			// executor retries.
+			task := eligibleTask(domain.TaskPhaseExecution)
+			task.Frontmatter["last_result_status"] = string(lib.AgentStatusFailed)
+			task.Frontmatter["trigger_count"] = 1
+			fakeView.SnapshotReturns([]lib.Task{task})
+
+			Expect(h.ReconcileOnce(ctx)).To(Succeed())
+			Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
+		})
+
+		It("still starts the next phase of a PR review whose previous phase succeeded", func() {
+			// SC2 regression: a PR review that advanced from planning to execution
+			// starts its second phase at once.
+			task := eligibleTask(domain.TaskPhaseExecution)
+			task.Frontmatter["last_result_status"] = string(lib.AgentStatusDone)
+			task.Frontmatter["trigger_count"] = 1
+			fakeView.SnapshotReturns([]lib.Task{task})
+
+			Expect(h.ReconcileOnce(ctx)).To(Succeed())
+			Expect(fakeSpawner.SpawnJobCallCount()).To(Equal(1))
+		})
+	})
+
 	Describe("configurable reconcile timing", func() {
 		newTimedHandler := func(passTimeout, interval time.Duration) handler.TaskEventHandler {
 			return handler.NewTaskEventHandler(
