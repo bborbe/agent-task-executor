@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.78.1
 
 - fix: **a task whose latest saved result is `needs_input` is no longer started again until a person or a new trigger changes it.** The deliverer clears the assignee on a `needs_input` result so the task waits in the operator inbox, but the reconcile floor's parked-assignee restore wrote the routing value back onto the empty-assignee task and the task re-spawned after its 900 s grace every ~15 minutes; a `needs_input` result whose payload still carried the named assignee was likewise re-driven by the floor. `waitingForNeedsInput` now refuses the task at a new `needs_input` reconcile gate (`executor_reconcile_refused_total{gate="needs_input"}`) and suppresses it on every spawn path (`agent_executor_task_events_total{result="skipped_needs_input"}`, `event=skip_needs_input`). An operator re-delegation (the controller scanner resets `trigger_count` to 0 on the empty -> named assignee transition) still starts the task again, and a saved `failed` result and a PR review's next phase still start. Change set: `pkg/handler/needs_input_wait.go`, `pkg/handler/task_event_handler.go`, `pkg/handler/spawn_reservation.go`, `pkg/handler/park_succeeded.go`, `pkg/handler/task_reconcile_test.go`, `pkg/handler/needs_input_wait_test.go`, `pkg/metrics/metrics.go`, `pkg/metrics/metrics_test.go`, `docs/claim-lease-protocol.md`, `CHANGELOG.md`.
 
