@@ -131,6 +131,7 @@ var _ = Describe("Metrics", func() {
 			"deferred_respawn_spawn_failed",
 			"deferred_respawn_refusal_write_failed",
 			"event_refusal_write_failed",
+			"skipped_needs_input",
 		))
 	})
 
@@ -224,7 +225,7 @@ var _ = Describe("Metrics", func() {
 		}
 	})
 
-	It("pre-initialises exactly the ten reconcile-refusal gates at zero", func() {
+	It("pre-initialises exactly the eleven reconcile-refusal gates at zero", func() {
 		mfs, err := prometheus.DefaultGatherer.Gather()
 		Expect(err).NotTo(HaveOccurred())
 
@@ -241,6 +242,7 @@ var _ = Describe("Metrics", func() {
 			"no_routing",
 			"index_terminal",
 			"type_mismatch",
+			"needs_input",
 		))
 
 		// The series are pre-initialised, so ToFloat64 on the bare collector
@@ -256,6 +258,7 @@ var _ = Describe("Metrics", func() {
 			metrics.ReconcileRefusedGateNoRouting,
 			metrics.ReconcileRefusedGateIndexTerminal,
 			metrics.ReconcileRefusedGateTypeMismatch,
+			metrics.ReconcileRefusedGateNeedsInput,
 		} {
 			Expect(testutil.ToFloat64(
 				metrics.ReconcileRefusedTotal.WithLabelValues(gate),

@@ -110,9 +110,11 @@ func (h *taskEventHandler) suppressOrPark(ctx context.Context, task lib.Task) bo
 //     bound. Parking it would stop every multi-run task in the fleet at its
 //     first non-advancing run, which is a far larger blast radius than this
 //     defect and not reversible without another release.
-//   - needs_input — the agent asked for a human. Re-drive is harmless because
-//     the deliverer has already cleared the assignee, so the spawn funnel skips
-//     the task; it surfaces in the operator inbox either way.
+//   - needs_input — the agent asked for a human. The task waits for a person
+//     and the spawn funnel refuses it outright (waitingForNeedsInput), because
+//     the cleared assignee alone did not stop the reconcile floor from
+//     restoring the routing value and re-spawning it every grace period; it
+//     surfaces in the operator inbox either way.
 //   - absent or unrecognised — unknown: an older agent, or a run that died
 //     before delivering. Re-drive, because parking is the irreversible direction.
 //

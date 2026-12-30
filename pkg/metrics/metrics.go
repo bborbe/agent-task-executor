@@ -296,6 +296,10 @@ const (
 	// did not apply — so a record with no task_type was refused there and
 	// spawned here.
 	ReconcileRefusedGateTypeMismatch = "type_mismatch"
+	// ReconcileRefusedGateNeedsInput means the task's latest saved result is
+	// needs_input and no operator re-delegation has changed it since: the task
+	// waits for a person and is neither restored nor re-driven.
+	ReconcileRefusedGateNeedsInput = "needs_input"
 )
 
 // ReconcileRefusedTotal counts spawn refusals by the eligibility gate that
@@ -614,6 +618,9 @@ func seedDeferredAndRefusalOutcomes() {
 	// suppressed under the spawn reservation; seed its series for the same
 	// reason as the rest of the closed outcome set.
 	TaskEventsTotal.WithLabelValues("skipped_start_in_flight").Add(0)
+	// A task waiting for a person (latest saved result needs_input) is not
+	// started again; seed the series for the same closed-set reason.
+	TaskEventsTotal.WithLabelValues("skipped_needs_input").Add(0)
 	seedWindowStartGateSeries()
 }
 
@@ -633,6 +640,7 @@ func initReconcileRefusedGateSeries() {
 		ReconcileRefusedGateNoRouting,
 		ReconcileRefusedGateIndexTerminal,
 		ReconcileRefusedGateTypeMismatch,
+		ReconcileRefusedGateNeedsInput,
 	} {
 		ReconcileRefusedTotal.WithLabelValues(gate).Add(0)
 	}

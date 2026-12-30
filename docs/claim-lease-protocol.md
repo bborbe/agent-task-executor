@@ -528,6 +528,28 @@ the same write because vault-cli's lint flags `hold` beside an active phase
 re-scopes `trigger_count`, so a re-armed run starts with a fresh re-drive budget
 rather than the spent one.
 
+### A task waiting for a person (`needs_input`)
+
+A `needs_input` result is a task-level escalation: the agent ran cleanly but the
+task is wrong or underspecified, so the deliverer clears the assignee (recording
+it in `previous_assignee`) and the task waits in the operator inbox. The
+executor must not start it again on its own — neither the reconcile floor's
+parked-assignee restore nor the spawn funnel — because the restored assignee
+made the task re-spawn after the 900 s grace every ~15 minutes (measured
+2026-12-30 on 18dc2cb8, 1d6550ad and ee1c7f07). The reconcile floor refuses it
+at the `needs_input` eligibility gate
+(`executor_reconcile_refused_total{gate="needs_input"}`), and the spawn funnel
+suppresses it on every spawn path
+(`agent_executor_task_events_total{result="skipped_needs_input"}`,
+`event=skip_needs_input`).
+
+A person re-delegates by writing the assignee back (runbook: Agent - Re-Drive
+Parked Tasks). The controller's vault scanner reads that empty -> named assignee
+transition as an operator re-delegation and resets `trigger_count` to 0; that
+reset is the change signal the executor reads (`waitingForNeedsInput`), so a
+re-delegated task starts again while an untouched `needs_input` task with a
+named assignee stays refused.
+
 ### A park the complete gate refuses
 
 A succeeded-Job park can be refused by vault-api's complete gate: the park
