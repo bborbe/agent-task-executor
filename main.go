@@ -434,6 +434,7 @@ func (a *application) Run(ctx context.Context, sentryClient libsentry.Client) er
 		publisherClaimRefClientFactory,
 		pkg.NewPodLogReader(kubeClient),
 		pkg.WithResultPublisherLogCapture(logCapture),
+		pkg.WithResultPublisherCluster(a.Cluster),
 	)
 	taskStore := pkg.NewTaskStore()
 
