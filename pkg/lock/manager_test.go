@@ -592,8 +592,42 @@ var _ = Describe("Manager", func() {
 			expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{})
 		})
 
-		It("releases on the poll where the status changed", func() {
-			server.setCheck(http.StatusOK, stateJSON("lock-1", "done", "execution"))
+		It(
+			"holds through the #342 intermediate phase write and releases after the final verdict",
+			func() {
+				// 2026-12-29, bborbe/agent-task-executor#342: the Job took the lock at
+				// in_progress/execution, the task was written to phase ai_review
+				// (status still in_progress), and the final verdict (status completed,
+				// phase done) landed 9 s later. Releasing on the intermediate phase
+				// write let sun start the task again before the verdict landed.
+				server.queueCheck(http.StatusOK, stateJSON("lock-1", "in_progress", "ai_review"))
+				server.queueCheck(http.StatusOK, stateJSON("lock-1", "completed", "done"))
+				Expect(mgr.ReleaseFromJob(
+					ctx, "t-1", "lock-1", lockTestT0.Add(2*time.Hour),
+					"in_progress", "execution", true, lockTestT0,
+				)).To(Succeed())
+
+				clock.SetNow(libtime.DateTime(lockTestT0.Add(lock.PollInterval.Duration())))
+				Expect(mgr.Tick(ctx)).To(Succeed())
+				Expect(server.releaseLockIDs()).To(BeEmpty())
+				held, ok := mgr.Held("t-1")
+				Expect(ok).To(BeTrue())
+				Expect(held.LockID).To(Equal("lock-1"))
+
+				before := snapshotLockResults()
+				clock.SetNow(libtime.DateTime(lockTestT0.Add(2 * lock.PollInterval.Duration())))
+				Expect(mgr.Tick(ctx)).To(Succeed())
+				Expect(server.releaseLockIDs()).To(Equal([]string{"lock-1"}))
+				_, ok = mgr.Held("t-1")
+				Expect(ok).To(BeFalse())
+				expectLockResultsDelta(before, snapshotLockResults(), map[string]float64{
+					"released": 1,
+				})
+			},
+		)
+
+		It("releases on the poll where the status became completed", func() {
+			server.setCheck(http.StatusOK, stateJSON("lock-1", "completed", "execution"))
 			Expect(mgr.ReleaseFromJob(
 				ctx, "t-1", "lock-1", lockTestT0.Add(2*time.Hour),
 				"in_progress", "execution", true, lockTestT0,
@@ -611,8 +645,8 @@ var _ = Describe("Manager", func() {
 			})
 		})
 
-		It("releases on the poll where the phase changed", func() {
-			server.setCheck(http.StatusOK, stateJSON("lock-1", "in_progress", "review"))
+		It("releases on the poll where the phase became terminal", func() {
+			server.setCheck(http.StatusOK, stateJSON("lock-1", "in_progress", "human_review"))
 			Expect(mgr.ReleaseFromJob(
 				ctx, "t-1", "lock-1", lockTestT0.Add(2*time.Hour),
 				"in_progress", "execution", true, lockTestT0,
@@ -633,7 +667,7 @@ var _ = Describe("Manager", func() {
 		It("keeps polling after two failed checks and releases on the third", func() {
 			server.queueCheck(http.StatusServiceUnavailable, `{}`)
 			server.queueCheck(http.StatusServiceUnavailable, `{}`)
-			server.queueCheck(http.StatusOK, stateJSON("lock-1", "done", "execution"))
+			server.queueCheck(http.StatusOK, stateJSON("lock-1", "completed", "done"))
 			Expect(mgr.ReleaseFromJob(
 				ctx, "t-1", "lock-1", lockTestT0.Add(2*time.Hour),
 				"in_progress", "execution", true, lockTestT0,
@@ -737,7 +771,7 @@ var _ = Describe("Manager", func() {
 		It(
 			"keeps a succeeded hold pending when its release answers 503 and retries on Tick",
 			func() {
-				server.setCheck(http.StatusOK, stateJSON("lock-1", "done", "execution"))
+				server.setCheck(http.StatusOK, stateJSON("lock-1", "completed", "done"))
 				server.queueRelease(http.StatusServiceUnavailable, `{}`)
 				server.queueRelease(http.StatusOK, releaseOKBody)
 				Expect(mgr.ReleaseFromJob(

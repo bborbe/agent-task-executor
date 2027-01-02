@@ -13,6 +13,7 @@ import (
 
 	"github.com/bborbe/errors"
 	libtime "github.com/bborbe/time"
+	"github.com/bborbe/vault/pkg/domain"
 	"github.com/golang/glog"
 
 	"github.com/bborbe/agent-task-executor/pkg/metrics"
@@ -567,7 +568,40 @@ func (m *manager) processSuccessHolds(ctx context.Context) {
 	}
 }
 
-// processSuccessHold evaluates one succeeded lock's hold.
+// terminalStatuses and terminalPhases are the task states after which no
+// cluster spawns the task again. They mirror the executor's own terminal sets
+// (pkg/handler/task_event_handler.go terminalStatuses and
+// pkg/handler/task_event_handler_phases.go terminalPhases).
+//
+// A succeeded Job's lock is released only when the fetched task state is one of
+// these, never on an arbitrary status or phase change: an intermediate result
+// write (e.g. phase ai_review while status is still in_progress) is not the
+// Job's last write, and releasing there let another cluster start the task
+// again before the final verdict landed (2026-12-29, bborbe/agent-task-executor
+// #342: release 08:46:28Z, final verdict 08:46:37Z, sun's next lock 08:46:47Z).
+var terminalStatuses = map[domain.TaskStatus]struct{}{
+	domain.TaskStatusCompleted: {},
+	domain.TaskStatusAborted:   {},
+}
+
+var terminalPhases = map[domain.TaskPhase]struct{}{
+	domain.TaskPhaseHumanReview: {},
+	domain.TaskPhaseDone:        {},
+}
+
+// isTerminalTaskState reports whether the fetched task state is one the
+// executor never spawns again: a terminal status or a terminal phase.
+func isTerminalTaskState(state *State) bool {
+	if _, ok := terminalStatuses[domain.TaskStatus(state.Status)]; ok {
+		return true
+	}
+	_, ok := terminalPhases[domain.TaskPhase(state.Phase)]
+	return ok
+}
+
+// processSuccessHold evaluates one succeeded lock's hold. It releases the lock
+// only once the fetched task state is terminal (the Job's last result write is
+// on the remote), or when the SuccessGrace or ValidUntil upper limit is reached.
 func (m *manager) processSuccessHold(ctx context.Context, snapshot HeldLock) {
 	now := m.currentDateTime.Now().Time()
 	if !snapshot.ValidUntil.IsZero() && !now.Before(snapshot.ValidUntil) {
@@ -589,7 +623,7 @@ func (m *manager) processSuccessHold(ctx context.Context, snapshot HeldLock) {
 	if state == nil {
 		return
 	}
-	if state.Status != snapshot.TakeStatus || state.Phase != snapshot.TakePhase {
+	if isTerminalTaskState(state) {
 		m.releaseSnapshot(ctx, snapshot)
 	}
 }
