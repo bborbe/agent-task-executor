@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: a spawn that stamps `claude_session_id` also records `claude_session_host: k8s/<cluster>` from `CLUSTER`, so an operator can see why the id cannot be resumed on a laptop. A later spawn that keeps an existing id names no host, and an executor without `CLUSTER` records none. Deploy a vault API and a task controller that admit the field first. Task: 8f46f9fd-0394-4bc2-9bfd-46078640db6e
+
 ## v0.78.2
 
 - chore: update github.com/IBM/sarama to v1.62.0, github.com/bborbe/cqrs to v0.6.21, github.com/bborbe/cron to v1.9.15, github.com/bborbe/errors to v1.7.5, github.com/bborbe/http to v1.29.3, github.com/bborbe/k8s to v1.17.3, github.com/bborbe/kafka to v1.31.0, github.com/bborbe/log to v1.7.13, github.com/bborbe/metrics to v0.6.19, github.com/bborbe/run to v1.13.3, github.com/bborbe/sentry to v1.11.5, github.com/bborbe/service to v1.12.5, github.com/bborbe/validation to v1.5.16, github.com/bborbe/vault to v0.13.1, github.com/onsi/ginkgo/v2 to v2.41.1, github.com/onsi/gomega to v1.47.7, k8s.io/api to v0.39.0-alpha.0, k8s.io/apiextensions-api to v0.39.0-alpha.0, k8s.io/apimachinery to v0.39.0-alpha.0, k8s.io/client-go to v0.39.0-alpha.0

@@ -332,6 +332,19 @@ func WithResultPublisherLogCapture(capture LogCapture) ResultPublisherOption {
 	return func(p *resultPublisher) { p.logCapture = capture }
 }
 
+// WithResultPublisherCluster makes a spawn that stamps claude_session_id also
+// record where that session runs, as claude_session_host: k8s/<cluster>. The
+// session's transcript never leaves the Job's pod, so the field tells an operator
+// why the id cannot be resumed on a laptop. An empty cluster records no host,
+// which reads as unknown.
+func WithResultPublisherCluster(cluster string) ResultPublisherOption {
+	return func(p *resultPublisher) {
+		if cluster != "" {
+			p.sessionHost = "k8s/" + cluster
+		}
+	}
+}
+
 // ttlDedupe implements a minimal TTL'd LRU with RWMutex for publish-layer dedupe.
 // The eviction order is tracked via a separate []string so map lookups never
 // hold stale slice indices after the oldest entry is shifted out.
@@ -422,6 +435,9 @@ type resultPublisher struct {
 	// container is terminated and the API refuses the read. Nil means no capture
 	// is wired and every publish behaves exactly as before.
 	logCapture LogCapture
+	// sessionHost is written next to a claude_session_id this executor stamps.
+	// Empty when the executor's cluster is not configured.
+	sessionHost string
 	// reasonStoreOnce guards the lazy construction below. PublishFailure is
 	// called from more than one goroutine (the Job and Pod informers), and the
 	// precommit gate runs with -race=false, so an unguarded nil-check would ship
@@ -654,6 +670,9 @@ func (p *resultPublisher) PublishSpawnNotification(
 	// session id; later spawns keep the one the task already carries.
 	if !hasValidSessionUUID(task) {
 		updates["claude_session_id"] = sessionID
+		if p.sessionHost != "" {
+			updates["claude_session_host"] = p.sessionHost
+		}
 	}
 	cmd := taskcmd.UpdateFrontmatterCommand{
 		TaskIdentifier: task.TaskIdentifier,

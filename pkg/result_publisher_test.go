@@ -193,6 +193,49 @@ var _ = Describe("ResultPublisher", func() {
 			Expect(cmd.Body).To(BeNil())
 		})
 
+		Describe("with a configured cluster", func() {
+			spawn := func(frontmatter lib.TaskFrontmatter) taskcmd.UpdateFrontmatterCommand {
+				publisher = pkg.NewResultPublisher(
+					producer,
+					base.TopicPrefix("develop"),
+					currentDateTime,
+					nil,
+					nil,
+					pkg.WithResultPublisherCluster("nukedev"),
+				)
+				Expect(publisher.PublishSpawnNotification(
+					ctx,
+					lib.Task{
+						TaskIdentifier: lib.TaskIdentifier("test-task-session-host"),
+						Frontmatter:    frontmatter,
+						Content:        lib.TaskContent("do the work"),
+					},
+					"claude-20260418120000",
+					"11111111-2222-3333-4444-555555555555",
+				)).To(Succeed())
+				Expect(producer.messages).To(HaveLen(1))
+				_, cmd := decodeUpdateFrontmatterCommand(producer.messages[0])
+				return cmd
+			}
+
+			It("records the cluster as the host of the session it stamps", func() {
+				cmd := spawn(lib.TaskFrontmatter{"status": "in_progress"})
+				Expect(cmd.Updates["claude_session_id"]).
+					To(Equal("11111111-2222-3333-4444-555555555555"))
+				Expect(cmd.Updates["claude_session_host"]).To(Equal("k8s/nukedev"))
+				Expect(cmd.Updates["current_job"]).To(Equal("claude-20260418120000"))
+			})
+
+			It("names no host for a session another machine created", func() {
+				cmd := spawn(lib.TaskFrontmatter{
+					"status":            "in_progress",
+					"claude_session_id": "99999999-8888-7777-6666-555555555555",
+				})
+				Expect(cmd.Updates).NotTo(HaveKey("claude_session_id"))
+				Expect(cmd.Updates).NotTo(HaveKey("claude_session_host"))
+			})
+		})
+
 		It("keeps an existing valid claude_session_id out of the updates", func() {
 			task := lib.Task{
 				TaskIdentifier: lib.TaskIdentifier("test-task-session-immutable"),
