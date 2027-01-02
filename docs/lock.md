@@ -166,12 +166,18 @@ superseded Job does not release the lock.
   invented.
 - Succeeded Job with a `CompletionTime`: hold the lock until the result is in
   the remote task file. Every 10 s the executor calls the check (the real
-  fetch, not the 30 s index) and releases as soon as the fetched `status` or
-  `phase` differs from the Job's `lock-take-status` / `lock-take-phase`
-  annotations. A failed check (`503`, timeout, transport error) keeps the hold
-  pending and polling. The upper limits are `completedAt + 900 s`, released
-  when that is before `lock_valid_until`, and `lock_valid_until` itself, where
-  expiry drops the lock with no release call.
+  fetch, not the 30 s index) and releases only when the fetched task state is
+  terminal — `status: completed` or `status: aborted`, or `phase: done` or
+  `phase: human_review`, the same terminal sets the executor never spawns from.
+  Any other `status` or `phase` change is an intermediate result write (e.g.
+  `phase: ai_review` while `status` is still `in_progress`) and keeps the hold:
+  releasing on it let another cluster start the task again before the final
+  verdict landed (2026-12-29, `bborbe/agent-task-executor#342`). The Job's
+  `lock-take-status` / `lock-take-phase` annotations are still carried but no
+  longer decide the release. A failed check (`503`, timeout, transport error)
+  keeps the hold pending and polling. The upper limits are
+  `completedAt + 900 s`, released when that is before `lock_valid_until`, and
+  `lock_valid_until` itself, where expiry drops the lock with no release call.
 - A re-delivered terminal Job for a `lock_id` already released sends no second
   `DELETE` and does not re-enter the hold.
 
