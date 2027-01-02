@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.79.1
 
 - fix: **a succeeded Job's lock is released only once the task's result is terminal, not on an intermediate phase write.** The success hold released the lock as soon as the fetched `status` or `phase` differed from the Job's `lock-take-status` / `lock-take-phase`, so a task written to `phase: ai_review` while `status` was still `in_progress` freed the lock before the final verdict landed and another cluster started the task again (36 starts 2026-12-29 to 2026-12-31; example `bborbe/agent-task-executor#342`: release 08:46:28Z, final verdict 08:46:37Z, sun's next lock 08:46:47Z). The hold now releases only when the fetched state is terminal — `status: completed` or `aborted`, or `phase: done` or `human_review` — with the `completedAt + 900 s` and `lock_valid_until` upper limits unchanged. Change set: `pkg/lock/manager.go`, `pkg/lock/manager_test.go`, `docs/lock.md`, `CHANGELOG.md`.
 
