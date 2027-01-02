@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.79.0
 
 - feat: a spawn that stamps `claude_session_id` also records `claude_session_host: k8s/<cluster>` from `CLUSTER`, so an operator can see why the id cannot be resumed on a laptop. A later spawn that keeps an existing id names no host, and an executor without `CLUSTER` records none. Deploy a vault API and a task controller that admit the field first. Task: 8f46f9fd-0394-4bc2-9bfd-46078640db6e
 
